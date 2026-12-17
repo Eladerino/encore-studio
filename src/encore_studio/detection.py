@@ -1,0 +1,335 @@
+"""Folder detection and the setup checklist.
+
+The Studio library is on the PC, under Documents by default (see
+library.py), never on the card. A layout carries the card folders and the
+PC library root together, and refuses a library root that overlaps the
+card, so a change can never mistake one volume for the other. This module
+never creates folders and never writes.
+
+Own-game check: presence, names, counts and sizes only. The game is
+never read, hashed, supplied, downloaded or deleted, and no supported
+version or region is ever claimed. The records establish .iso as the
+disc image extension; no other extension is invented here, and final
+tree confirmation of that constant is still owed.
+"""
+from __future__ import annotations
+
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .adx import MAX_ACTIVE_TRACKS, is_adx_leaf, is_listable_adx, verify_adx
+from .common import (Refusal, ascii_fold, find_child, human_bytes, is_within,
+                     sha256_file)
+from .library import default_library_dir
+
+GAME_FOLDER = "jsrf-encore"
+OLD_FOLDER = "jsrf-unleashed"
+NRO_NAME = "jsrf-encore.nro"
+
+OLD_FOLDER_MESSAGE = (
+    "The old jsrf-unleashed folder is still here. Studio will not rename, "
+    "merge or fix it. Put the card back in your Switch and start JSRF "
+    "Encore once. It will bring your game, saves and settings over by "
+    "itself. Then come back here. Nothing will be staged before that "
+    "first launch."
+)
+
+
+@dataclass(frozen=True)
+class Layout:
+    understood: str  # "sd_root", "switch" or "game"
+    understood_text: str
+    switch_dir: Path
+    game_dir: Path
+    old_folder: Path | None = None
+    # The PC library root. Injectable for tests and a user-chosen
+    # location; the default is Documents/Encore Studio. It is a path
+    # only here: detection never creates it.
+    library_dir: Path = field(default_factory=default_library_dir)
+
+    @property
+    def sd_root(self) -> Path:
+        return self.switch_dir.parent
+
+    @property
+    def custom_tracks(self) -> Path:
+        return self.game_dir / "custom_tracks"
+
+    @property
+    def game_data_dir(self) -> Path:
+        return self.game_dir / "game"
+
+    @property
+    def staging_refusal(self) -> str | None:
+        if self.old_folder is not None:
+            return OLD_FOLDER_MESSAGE
+        return None
+
+
+def _layout(understood: str, text: str, switch_dir: Path, game_dir: Path,
+            library_base: str | Path | None = None) -> Layout:
+    library = default_library_dir(library_base)
+    if (is_within(library, switch_dir.parent)
+            or is_within(switch_dir.parent, library)):
+        raise Refusal(
+            "The Studio library belongs on this PC, under Documents by "
+            "default, and that library folder overlaps the SD card folder. "
+            "Choose a library folder on the PC, away from the card. "
+            "Nothing has been written.", code="library_on_card")
+    old = find_child(switch_dir, OLD_FOLDER)
+    return Layout(understood, text, switch_dir, game_dir,
+                  old if old is not None and old.is_dir() else None, library)
+
+
+def detect_layout(path: str | Path,
+                  library_base: str | Path | None = None) -> Layout:
+    """Accept an SD root, a switch folder, or switch/jsrf-encore itself.
+
+    library_base is the exact PC library root when given. Without it the
+    root is Documents/Encore Studio. Detection writes nothing either way.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise Refusal(f"That folder does not exist: {p}", code="missing")
+    if not p.is_dir():
+        raise Refusal("That is a file, not a folder. Choose the SD card, "
+                      "its switch folder, or switch/jsrf-encore.", code="not_a_folder")
+    name = ascii_fold(p.name)
+
+    if name == OLD_FOLDER:
+        raise Refusal(OLD_FOLDER_MESSAGE, code="old_folder")
+    if name == "custom_tracks":
+        raise Refusal("That is the tracks folder inside Encore. Choose the "
+                      "SD card, its switch folder, or switch/jsrf-encore instead.",
+                      code="too_deep")
+    if name == GAME_FOLDER:
+        return _layout("game", "This is the JSRF Encore folder itself.", p.parent, p,
+                       library_base)
+
+    # A switch folder: jsrf-encore directly inside it.
+    game = find_child(p, GAME_FOLDER)
+    if game is not None and game.is_dir():
+        return _layout("switch", "This looks like the switch folder on your SD card.", p, game,
+                       library_base)
+    # An SD root: switch/jsrf-encore inside it.
+    switch = find_child(p, "switch")
+    if switch is not None and switch.is_dir():
+        game = find_child(switch, GAME_FOLDER)
+        if game is not None and game.is_dir():
+            return _layout("sd_root", "This looks like the root of your SD card.", switch, game,
+                           library_base)
+        old = find_child(switch, OLD_FOLDER)
+        if old is not None and old.is_dir():
+            raise Refusal(OLD_FOLDER_MESSAGE, code="old_folder")
+        raise Refusal("This card has a switch folder, but no jsrf-encore folder "
+                      "in it. Install JSRF Encore first, then come back. Studio "
+                      "will not invent an install here.", code="no_encore")
+    old = find_child(p, OLD_FOLDER)
+    if old is not None and old.is_dir():
+        raise Refusal(OLD_FOLDER_MESSAGE, code="old_folder")
+    if name == "switch":
+        raise Refusal("This switch folder has no jsrf-encore folder in it. "
+                      "Install JSRF Encore first, then come back.", code="no_encore")
+    raise Refusal("This does not look like an SD card, a switch folder, or the "
+                  "JSRF Encore folder, so Studio will not create anything in it. "
+                  "Choose the card itself, its switch folder, or switch/jsrf-encore.",
+                  code="misclick")
+
+
+@dataclass(frozen=True)
+class GameClassification:
+    state: str  # "extracted", "one_image", "missing", "multiple_images"
+    detail: str
+    image_names: tuple[str, ...] = ()
+    image_sizes: tuple[int, ...] = ()
+    media_present: bool = False
+    media_empty: bool = False
+
+
+def classify_own_game(game_data_dir: str | Path) -> GameClassification:
+    """Mirror the port classify step as recorded. Names and sizes only."""
+    d = Path(game_data_dir)
+    note = (" Studio cannot tell whether it is the supported version or "
+            "region; if the game does not start, that is the first thing to check.")
+    if not d.is_dir():
+        return GameClassification(
+            "missing",
+            f"There is no game folder at {d} yet. The game does not come with "
+            "the port or with Studio. Copy your own copy there: default.xbe "
+            "plus the Media folder, or a single .iso.")
+    entries = list(d.iterdir())
+    media = find_child(d, "Media")
+    media_present = media is not None and media.is_dir()
+    media_empty = bool(media_present and not any(media.iterdir()))
+    xbe = find_child(d, "default.xbe")
+    images = sorted(
+        (e for e in entries if e.is_file() and len(e.name) > 4
+         and e.name.lower().endswith(".iso")),
+        key=lambda e: ascii_fold(e.name))
+    names = tuple(e.name for e in images)
+    sizes = tuple(e.stat().st_size for e in images)
+    if xbe is not None and xbe.is_file():
+        return GameClassification(
+            "extracted",
+            "default.xbe found. Your game is in the right place." + note,
+            names, sizes, media_present, media_empty)
+    if len(images) == 1:
+        return GameClassification(
+            "one_image",
+            f"One disc image found ({names[0]}, {human_bytes(sizes[0])}). "
+            "Warning, estimate only (a heuristic, not a requirement): the "
+            "first launch may unpack it, which takes a while and may need "
+            "roughly the size of the image again in free space. Studio "
+            "does not unpack your game." + note,
+            names, sizes, media_present, media_empty)
+    if len(images) > 1:
+        return GameClassification(
+            "multiple_images",
+            f"{len(images)} disc images found ({', '.join(names)}). Leave a "
+            "single one in the game folder. Studio will not delete a disc image.",
+            names, sizes, media_present, media_empty)
+    return GameClassification(
+        "missing",
+        f"No game found in {d}. The game does not come with the port or with "
+        "Studio. Copy your own copy there: default.xbe plus the Media "
+        "folder, or a single .iso. A Media folder on its own is not enough.",
+        names, sizes, media_present, media_empty)
+
+
+@dataclass
+class CheckLine:
+    id: str
+    status: str  # "pass", "warning" or "fail"
+    title: str
+    detail: str
+    data: dict = field(default_factory=dict)
+
+
+def active_track_files(layout: Layout) -> list[Path]:
+    d = layout.custom_tracks
+    if not d.is_dir():
+        return []
+    return sorted((e for e in d.iterdir() if e.is_file() and is_adx_leaf(e.name)),
+                  key=lambda e: ascii_fold(e.name))
+
+
+def checklist(layout: Layout, free_bytes: int | None = None) -> list[CheckLine]:
+    lines: list[CheckLine] = []
+    lines.append(CheckLine("folder", "pass", "Folder", layout.understood_text,
+                           {"understood": layout.understood}))
+    if layout.old_folder is not None:
+        lines.append(CheckLine("old_folder", "fail", "Old folder", OLD_FOLDER_MESSAGE))
+
+    nros = sorted((e for e in layout.game_dir.iterdir()
+                   if e.is_file() and e.name.lower().endswith(".nro")),
+                  key=lambda e: ascii_fold(e.name)) if layout.game_dir.is_dir() else []
+    nro = find_child(layout.game_dir, NRO_NAME)
+    if nro is None or not nro.is_file():
+        found = ", ".join(e.name for e in nros) or "none"
+        lines.append(CheckLine(
+            "nro", "fail", "JSRF Encore",
+            f"{NRO_NAME} was not found in the Encore folder (NRO files here: {found})."))
+    else:
+        size = nro.stat().st_size
+        digest = sha256_file(nro)
+        lines.append(CheckLine(
+            "nro", "pass", "JSRF Encore",
+            f"{nro.name}, {human_bytes(size)} ({size} bytes), SHA-256 {digest}. "
+            "Studio shows the size and hash for support. It does not claim a "
+            "version, and a hash alone does not prove where a file came from.",
+            {"name": nro.name, "size": size, "sha256": digest}))
+        others = [e.name for e in nros if ascii_fold(e.name) != ascii_fold(NRO_NAME)]
+        if others:
+            lines.append(CheckLine(
+                "second_nro", "warning", "Extra NRO",
+                "There is another NRO beside Encore (" + ", ".join(others) +
+                "). That is an easy way to launch the wrong thing by mistake.",
+                {"others": others}))
+
+    game = classify_own_game(layout.game_data_dir)
+    status = "pass" if game.state in ("extracted", "one_image") else "fail"
+    lines.append(CheckLine("own_game", status, "Your game", game.detail,
+                           {"state": game.state, "images": list(game.image_names)}))
+    if game.state == "extracted" and (not game.media_present or game.media_empty):
+        lines.append(CheckLine(
+            "media", "warning", "Media folder",
+            "The game normally has a Media folder beside default.xbe, and "
+            "Studio cannot see one with anything in it. This is Studio's own "
+            "observation, not a rule the port checks."))
+
+    free = shutil.disk_usage(layout.switch_dir).free if free_bytes is None else free_bytes
+    lines.append(CheckLine("free_space", "pass" if free > 0 else "fail", "Free space",
+                           f"{human_bytes(free)} free on this card.",
+                           {"free_bytes": free}))
+
+    tracks = active_track_files(layout)
+    # Only valid listable ADX consume a slot. Invalid .adx and non-.adx
+    # sidecars do not, however many of them sit in the folder.
+    count = sum(1 for t in tracks if is_listable_adx(t))
+    invalid = len(tracks) - count
+    if count > MAX_ACTIVE_TRACKS:
+        lines.append(CheckLine(
+            "tracks", "fail", "Custom tracks",
+            f"{count} valid tracks are on the card, but Encore lists at most "
+            f"{MAX_ACTIVE_TRACKS}, and which ones it lists past that is not "
+            "alphabetical or predictable; the cap follows arbitrary FAT "
+            "directory order before sorting. Disable some tracks so 64 "
+            "or fewer valid tracks remain.",
+            {"count": count, "invalid": invalid, "cap": MAX_ACTIVE_TRACKS}))
+    elif count == MAX_ACTIVE_TRACKS:
+        lines.append(CheckLine(
+            "tracks", "warning", "Custom tracks",
+            f"{count} of {MAX_ACTIVE_TRACKS} valid tracks. The folder is full; "
+            "one more track would push something out of the list unpredictably.",
+            {"count": count, "invalid": invalid, "cap": MAX_ACTIVE_TRACKS}))
+    else:
+        lines.append(CheckLine(
+            "tracks", "pass", "Custom tracks",
+            f"{count} of {MAX_ACTIVE_TRACKS} valid tracks in custom_tracks"
+            + (f", plus {invalid} invalid .adx file(s) Encore skips and "
+               "which take no slot" if invalid else "") + ".",
+            {"count": count, "invalid": invalid, "cap": MAX_ACTIVE_TRACKS}))
+    checked = [(t, verify_adx(t)) for t in tracks]
+    bad = [(t.name, r.reason) for t, r in checked if not r.ok]
+    if bad:
+        lines.append(CheckLine(
+            "track_health", "warning", "Track health",
+            "Studio-strict health, separate from the 64 count (a track can "
+            "be listable by Encore and still fail this): " +
+            "; ".join(f"{n} ({r})" for n, r in bad),
+            {"bad": [n for n, _ in bad]}))
+    return lines
+
+
+@dataclass(frozen=True)
+class UnpackNote:
+    """The labelled unpack heuristic with the space beside it.
+
+    heuristic is always True and may_not_fit is an estimate against
+    roughly the image size again, never a requirement, a refusal or
+    a promise. Names and sizes only; the game is never read.
+    """
+    state: str
+    detail: str
+    image_name: str | None
+    image_bytes: int | None
+    free_bytes: int | None
+    may_not_fit: bool | None
+    heuristic: bool = True
+
+
+def unpack_note(layout: Layout, free_bytes: int | None = None) -> UnpackNote:
+    game = classify_own_game(layout.game_data_dir)
+    if game.state != "one_image":
+        return UnpackNote(game.state, game.detail, None, None, free_bytes, None)
+    free = (shutil.disk_usage(layout.switch_dir).free
+            if free_bytes is None else free_bytes)
+    size = game.image_sizes[0]
+    detail = game.detail + (f" {human_bytes(free)} is free on this card.")
+    if free < size:
+        detail += (" By that estimate only, the first launch may not "
+                   "have room to unpack; Studio does not know the real "
+                   "figure and will not invent one.")
+    return UnpackNote(game.state, detail, game.image_names[0], size, free,
+                      free < size)

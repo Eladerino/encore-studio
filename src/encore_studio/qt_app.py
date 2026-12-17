@@ -1,0 +1,3780 @@
+"""Encore Studio desktop UI (PySide6), built from Claude's 23 boards.
+
+Authority: checkpoints/claude-base-ui-spec-2026-12-17.md. Visual shell and
+copy follow the boards; section 6 (accepted v1 cuts + unbuilt core) wins
+where they disagree. Nothing here fakes a core feature: no drive scan, no
+save backup or restore (the core gate is shown in words), no eject, no
+Checked tier, no joined tracks, no partial zip import, and progress is
+only what the core really reports: recorded step counts for a journalled
+change, the encoded timeline for a conversion, indeterminate otherwise.
+
+Fonts: Inter + Sedgwick Ave Display are bundled under assets/fonts/
+(OFL-1.1, licence texts beside them; downloaded Dec 17, 2026 from the
+official google/fonts repository, hashes in the checkpoint) and loaded with
+QFontDatabase.addApplicationFont. The app itself downloads nothing. If a
+bundled file is missing or fails to load it falls back to the closest
+installed sans (heavy italic wordmark, never a system cursive, per spec
+section 7) and records that in ``FONT_VERDICT``.
+
+Artwork: assets/encore-icon.svg and encore-banner.svg are copied from the
+board project for local use. Their licence/provenance (board says GPL-3.0,
+separate from the MIT code) was unverified in the reconciliation, so
+bundling them in a release stays gated on confirming it.
+
+Shell: startup clamped to the logical work area, keyboard order and
+focus restoration, accessible names on the painted widgets, and real
+worker-thread progress (real counts or an honest indeterminate bar;
+cancel exists only for conversion, where the core has a safe stop).
+Windows high contrast (board F3) is a real no-custom-paint mode, not a
+recolour: when Windows high contrast is on at startup (or the
+``ENCORE_STUDIO_HIGH_CONTRAST=1`` environment variable or the
+``--high-contrast`` flag asks for it), every colour token is replaced
+in place by the system palette, the system font replaces the bundled
+faces, and the painted widgets draw plain rectangles: no gradients,
+halftone, slants, drips, shadows or wordmark artwork, and every status
+keeps its word. Detection and the mode are covered in the finish-pass
+checkpoint; a live theme change after startup needs a restart, which
+About says in words.
+"""
+from __future__ import annotations
+
+import html
+import math
+import os
+import random
+import shutil
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+
+from PySide6.QtCore import (QByteArray, QObject, QRectF, QSize, Qt, QThread,
+                            QUrl, Signal)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
+                           QFontMetrics, QLinearGradient, QPainter, QPalette,
+                           QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
+                           QKeySequence, QCursor)
+from PySide6.QtCore import QPointF
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QProgressBar, QScrollArea,
+                               QSizePolicy, QStyle,
+                               QVBoxLayout, QWidget)
+
+from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
+                  verify_adx)
+from .common import (JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
+                     human_bytes)
+from .converter import (ConvertOptions, convert_track_no_loop,
+                        ffmpeg_override, ffmpeg_status, probe_audio,
+                        set_ffmpeg_path)
+from .detection import checklist, detect_layout, unpack_note
+from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
+                       list_graffiti_shelves, plan_graffiti_import)
+from .library import default_library_dir, nearest_existing
+from .manifest import manifest_summary
+from .transactions import (apply_missing_folder_repair, apply_plan,
+                           apply_recovery, apply_undo_plan, assess_recovery,
+                           copy_recovery_evidence, display_path, list_tracks,
+                           plan_adopt_unmanaged, plan_install_tracks,
+                           plan_missing_folder_repair,
+                           plan_remove_library_tracks, plan_rename_track,
+                           plan_track_changes, plan_undo_last,
+                           prepare_zip_track_import, recovery_options,
+                           save_backup_status, source_problem,
+                           transaction_history)
+
+# ------------------------------------------------------------------ tokens
+INK = QColor("#0c0c12"); W = QColor("#f8f8f2"); DIM = QColor("#b9bdcc")
+DIM2 = QColor("#9a9daa"); Y1 = QColor("#ffe646"); Y2 = QColor("#f6ac00")
+C1 = QColor("#7ceeff"); C2 = QColor("#10ace2"); RED = QColor("#ff4d5e")
+PINK = QColor("#ff5fa2"); PANEL = QColor("#0f0f14"); LINE = QColor("#24252e")
+WELL = QColor("#0a0a0e"); WELL2 = QColor("#09090c"); BLACK = QColor("#060609")
+RAIL = QColor("#0a0a0d"); RAILTX = QColor("#d4d7e0"); DIV = QColor("#1c1d25")
+TBORD = QColor("#2a2b33"); FBORD = QColor("#3a3c46"); CARD = QColor("#121218")
+DIMROW = QColor("#787b88"); DISBG = QColor("#16161c"); DISTX = QColor("#7d808c")
+SEL_SUB = QColor("#3b3000"); TRACK = QColor("#22232c"); KBD = QColor("#2a2b35")
+BTNTX = QColor("#f8f8f2"); TX = QColor("#f8f8f2")
+ASSETS = Path(__file__).resolve().parent / "assets"
+
+# ------------------------------------------------------- high contrast
+# Board F3: system colours and font, custom paint off. The tokens above
+# are module-level QColor objects shared by reference (default arguments,
+# class tables, stylesheets built at call time), so high contrast mutates
+# them in place from the live system palette instead of rebinding names.
+HC = False
+HC_FONT_FAMILY = ""
+HC_VERDICT = "off; board colours and bundled fonts"
+
+
+def windows_high_contrast() -> bool:
+    """True when Windows reports a high contrast theme (SPI flag)."""
+    try:
+        import ctypes
+
+        class _HIGHCONTRAST(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint),
+                        ("dwFlags", ctypes.c_ulong),
+                        ("lpszDefaultScheme", ctypes.c_wchar_p)]
+
+        hc = _HIGHCONTRAST()
+        hc.cbSize = ctypes.sizeof(_HIGHCONTRAST)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x0042, hc.cbSize, ctypes.byref(hc), 0)  # SPI_GETHIGHCONTRAST
+        return bool(ok and (hc.dwFlags & 0x00000001))  # HCF_HIGHCONTRASTON
+    except Exception:
+        return False
+
+
+def high_contrast_requested(argv=()) -> bool:
+    if os.environ.get("ENCORE_STUDIO_HIGH_CONTRAST") == "1":
+        return True
+    if "--high-contrast" in list(argv):
+        return True
+    return windows_high_contrast()
+
+
+def apply_high_contrast(palette, font_family) -> str:
+    """Replace every board token with a system palette colour, in place.
+
+    Must run before any window is visible: painted widgets read tokens
+    at paint time, but stylesheets and fonts bake token values in at
+    construction, so applying this late would silently half-convert the
+    UI. Pairs are kept inside their palette role pairs (Button with
+    ButtonText, Base with Text, Highlight with HighlightedText), which
+    is where the system contrast guarantee lives."""
+    app = QApplication.instance()
+    if app is not None and any(w.isVisible() for w in app.topLevelWidgets()):
+        raise RuntimeError(
+            "high contrast must be applied before any window is shown")
+    global HC, HC_FONT_FAMILY, HC_VERDICT
+    HC = True
+    HC_FONT_FAMILY = font_family or ""
+
+    def role(r, fallback, group=QPalette.ColorGroup.Active):
+        c = palette.color(group, r)
+        return c if c.isValid() else fallback
+
+    R = QPalette.ColorRole
+    D = QPalette.ColorGroup.Disabled
+    win = role(R.Window, QColor("#ffffff"))
+    wtext = role(R.WindowText, QColor("#000000"))
+    base = role(R.Base, win)
+    text = role(R.Text, wtext)
+    button = role(R.Button, win)
+    btext = role(R.ButtonText, wtext)
+    hi = role(R.Highlight, QColor("#0000ff"))
+    hitext = role(R.HighlightedText, QColor("#ffffff"))
+    mid = role(R.Mid, wtext)
+    dim = role(R.WindowText, wtext, D)
+    disbg = role(R.Button, button, D)
+    distx = role(R.ButtonText, dim, D)
+    mapping = ((INK, hitext), (W, wtext), (DIM, wtext), (DIM2, dim),
+               (Y1, hi), (Y2, hi), (C1, hi), (C2, hi), (RED, hi),
+               (PINK, hi), (PANEL, win), (LINE, mid), (WELL, base),
+               (WELL2, win), (BLACK, win), (RAIL, win), (RAILTX, wtext),
+               (DIV, mid), (TBORD, mid), (FBORD, mid), (CARD, win),
+               (DIMROW, dim), (DISBG, disbg), (DISTX, distx),
+               (SEL_SUB, hitext), (TRACK, base), (KBD, button),
+               (BTNTX, btext), (TX, text))
+    for token, value in mapping:
+        token.setRgb(value.rgb())
+    HC_VERDICT = ("on; system palette and system font, custom paint off "
+                  "(board F3). Restart Studio after changing the Windows "
+                  "theme.")
+    return HC_VERDICT
+
+
+FONT = "Segoe UI"
+DISPLAY = "Segoe UI"
+FONT_VERDICT = "not checked yet"
+_WEIGHTS = {400: QFont.Weight.Normal, 500: QFont.Weight.Medium,
+            600: QFont.Weight.DemiBold, 700: QFont.Weight.Bold,
+            800: QFont.Weight.ExtraBold, 900: QFont.Weight.Black}
+
+
+def init_fonts() -> str:
+    """Load the bundled board faces; never download. Returns the verdict."""
+    global FONT, DISPLAY, FONT_VERDICT
+    loaded = []
+    fonts_dir = ASSETS / "fonts"
+    if fonts_dir.is_dir():
+        for path in sorted(fonts_dir.glob("*.ttf")):
+            font_id = QFontDatabase.addApplicationFont(str(path))
+            if font_id >= 0:
+                loaded.extend(QFontDatabase.applicationFontFamilies(font_id))
+    fams = set(QFontDatabase.families()) | set(loaded)
+    FONT = next((f for f in ("Inter", "Segoe UI", "Arial") if f in fams),
+                "Sans Serif")
+    DISPLAY = "Sedgwick Ave Display" if "Sedgwick Ave Display" in fams else FONT
+    missing = [f for f in ("Inter", "Sedgwick Ave Display") if f not in fams]
+    FONT_VERDICT = ("Inter + Sedgwick Ave Display bundled (OFL-1.1)"
+                    if not missing else
+                    f"missing {', '.join(missing)}; using {FONT} "
+                    "(heavy italic wordmark).")
+    return FONT_VERDICT
+
+
+def F(size=14, weight=500, italic=False, ls=0.0, mono=False, display=False):
+    if HC:  # board F3: the system font, no bundled or mono faces
+        f = QFont(HC_FONT_FAMILY or FONT)
+        f.setPixelSize(int(round(size)))
+        f.setWeight(_WEIGHTS.get(weight, QFont.Weight.Normal))
+        f.setItalic(italic)
+        return f
+    f = QFont("Consolas" if mono else DISPLAY if display else FONT)
+    f.setPixelSize(int(round(size)))
+    f.setWeight(_WEIGHTS.get(weight, QFont.Weight.Normal))
+    f.setItalic(italic)
+    if ls:
+        f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100 + ls * 100)
+    return f
+
+
+def L(text, size=14, color=W, weight=500, italic=False, wrap=False, ls=0.0,
+      mono=False, align=None):
+    lab = QLabel(str(text))
+    # Plain unless a caller opts into rich text: a file name or core
+    # refusal must never be read as markup.
+    lab.setTextFormat(Qt.TextFormat.PlainText)
+    lab.setFont(F(size, weight, italic, ls, mono))
+    lab.setStyleSheet(f"color:{color.name()};background:transparent;border:0;")
+    lab.setWordWrap(wrap)
+    if align is not None:
+        lab.setAlignment(align)
+    return lab
+
+
+# Icon path data copied from the board kit (kit.py ICONS, 24 viewBox).
+ICONS = {
+ "ok": '<path d="M5 12.5l4 4 10-10"/>',
+ "bad": '<path d="M6 6l12 12M18 6L6 18"/>',
+ "warn": '<path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/>',
+ "info": '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+ "lock": '<rect x="5" y="11" width="14" height="9" rx="1"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+ "card": '<path d="M7 3h8l4 4v14H7z"/><path d="M10 7v3M13 7v3M16 9v1"/>',
+ "pc": '<rect x="3" y="4" width="18" height="12" rx="1"/><path d="M8 20h8M12 16v4"/>',
+ "loop": '<path d="M4 12a6 6 0 0 1 6-6h8l-3-3M20 12a6 6 0 0 1-6 6H6l3 3"/>',
+ "once": '<path d="M4 12h12M12 8l4 4-4 4"/><path d="M20 6v12"/>',
+ "join": '<path d="M4 7h6l4 5-4 5H4M14 12h6"/>',
+ "dot": '<circle cx="12" cy="12" r="4" fill="COLOR"/>',
+ "copy": '<rect x="8" y="8" width="12" height="12" rx="1"/><path d="M4 16V4h12"/>',
+ "folder": '<path d="M3 6h6l2 2h10v11H3z"/>',
+ "undo": '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
+ "help": '<circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/>',
+ "search": '<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+ "plus": '<path d="M12 5v14M5 12h14"/>',
+ "arrow": '<path d="M5 12h14M13 6l6 6-6 6"/>',
+ "pulse": '<path d="M3 12h4l2-5 4 10 2-5h6"/>',
+}
+_ICON_CACHE = {}
+
+
+def icon_pm(name, color, size=16):
+    key = (name, color.name(), size)
+    if key not in _ICON_CACHE:
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" '
+               f'height="{size}" viewBox="0 0 24 24" fill="none" '
+               f'stroke="{color.name()}" stroke-width="2.2" '
+               f'stroke-linecap="round" stroke-linejoin="round">'
+               + ICONS[name].replace("COLOR", color.name()) + "</svg>")
+        pm = QPixmap(size * 2, size * 2)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        QSvgRenderer(QByteArray(svg.encode())).render(p)
+        p.end()
+        pm.setDevicePixelRatio(2)
+        _ICON_CACHE[key] = pm
+    return _ICON_CACHE[key]
+
+
+def svg_pm(path, width, height):
+    pm = QPixmap(width * 2, height * 2)
+    pm.fill(Qt.GlobalColor.transparent)
+    if Path(path).is_file():
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        QSvgRenderer(str(path)).render(p, QRectF(0, 0, width * 2, height * 2))
+        p.end()
+    pm.setDevicePixelRatio(2)
+    return pm
+
+
+def grad(x0, y0, x1, y1, a, b):
+    g = QLinearGradient(x0, y0, x1, y1)
+    g.setColorAt(0, a); g.setColorAt(1, a if HC else b)  # F3: no gradients
+    return g
+
+
+def skew_poly(w, h, deg):
+    """CSS skewX(-deg) silhouette: top edge shifted right."""
+    s = math.tan(math.radians(deg)) * h
+    return QPolygonF([QPointF(s, 0), QPointF(w, 0),
+                      QPointF(w - s, h), QPointF(0, h)]), s
+
+
+def focus_ring(p, rect):
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(W, 3)); p.drawRect(rect.adjusted(1, 1, -1, -1))
+    p.setPen(QPen(INK, 2)); p.drawRect(rect.adjusted(4, 4, -4, -4))
+
+
+# ------------------------------------------------- keyboard / focus bases
+_KB_REASONS = (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+               Qt.FocusReason.ShortcutFocusReason)
+
+
+class _Button(QAbstractButton):
+    """Custom-painted button base: Enter selects (the footer promise;
+    QAbstractButton alone answers Space only), and the painted focus ring
+    shows for keyboard focus, not after a mouse click."""
+
+    _kb_focus = False
+
+    def focusInEvent(self, e):
+        self._kb_focus = e.reason() in _KB_REASONS
+        super().focusInEvent(e); self.update()
+
+    def focusOutEvent(self, e):
+        self._kb_focus = False
+        super().focusOutEvent(e); self.update()
+
+    def show_focus(self):
+        return self.hasFocus() and self._kb_focus
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.isEnabled():
+            self.click(); e.accept(); return
+        super().keyPressEvent(e)
+
+
+class _Focusable(QWidget):
+    """Clickable custom widget base (rows, previews): Tab reaches it,
+    Enter or Space activates it, Up and Down move within its kind."""
+
+    _kb_focus = False
+
+    def focusInEvent(self, e):
+        self._kb_focus = e.reason() in _KB_REASONS
+        super().focusInEvent(e); self.update()
+
+    def focusOutEvent(self, e):
+        self._kb_focus = False
+        super().focusOutEvent(e); self.update()
+
+    def show_focus(self):
+        return self.hasFocus() and self._kb_focus
+
+    def _activate(self):
+        pass
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self._activate(); e.accept(); return
+        if e.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            peers = [w for w in self.window().findChildren(type(self))
+                     if w.focusPolicy() != Qt.FocusPolicy.NoFocus
+                     and w.isVisible() and w.isEnabled()]
+            if self in peers and len(peers) > 1:
+                step = 1 if e.key() == Qt.Key.Key_Down else -1
+                peers[(peers.index(self) + step) % len(peers)].setFocus(
+                    Qt.FocusReason.TabFocusReason)
+                e.accept(); return
+        super().keyPressEvent(e)
+
+
+class ElideLabel(QLabel):
+    """Board F2: long names elide in the middle, full name in the tooltip
+    and the screen-reader description, never hard-clipped."""
+
+    def __init__(self, text):
+        super().__init__(str(text))
+        self.full = str(text)
+        self.setToolTip(self.full)
+        self.setAccessibleName(self.full)
+        self.setAccessibleDescription(self.full)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Preferred)
+
+    def minimumSizeHint(self):
+        return QSize(48, self.fontMetrics().height())
+
+    def sizeHint(self):
+        return QSize(self.fontMetrics().horizontalAdvance(self.full) + 4,
+                     self.fontMetrics().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        shown = self.fontMetrics().elidedText(
+            self.full, Qt.TextElideMode.ElideMiddle, max(self.width(), 24))
+        if shown != self.text():
+            self.setText(shown)
+
+
+def elide(text, size=14, color=W, weight=500):
+    lab = ElideLabel(text)
+    lab.setFont(F(size, weight))
+    lab.setStyleSheet(f"color:{color.name()};background:transparent;border:0;")
+    return lab
+
+
+class ScaledSvg(QWidget):
+    """Board banner at up to its design width, shrinking with the window
+    instead of forcing a sideways scroll at desktop scaling."""
+
+    def __init__(self, path, design_w=620, design_h=171):
+        super().__init__()
+        self.path, self.design_w, self.design_h = path, design_w, design_h
+        self._cache = {}
+        self.setAccessibleName("JSRF Encore banner")
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding,
+                             QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setMaximumWidth(design_w)
+
+    def heightForWidth(self, w):
+        return round(min(w, self.design_w) * self.design_h / self.design_w)
+
+    def sizeHint(self):
+        return QSize(self.design_w, self.design_h)
+
+    def minimumSizeHint(self):
+        return QSize(220, self.heightForWidth(220))
+
+    def paintEvent(self, _):
+        w = max(min(self.width(), self.design_w), 1)
+        h = max(self.heightForWidth(w), 1)
+        if (w, h) not in self._cache:
+            self._cache = {(w, h): svg_pm(self.path, w, h)}
+        QPainter(self).drawPixmap(0, 0, self._cache[(w, h)])
+
+
+# ------------------------------------------------------------ paint widgets
+class Chip(QWidget):
+    KINDS = {"ok": (C1, "ok"), "bad": (RED, "bad"), "warn": (Y1, "warn"),
+             "info": (C1, "info"), "mute": (DIM, "dot"), "y": (Y1, "dot"),
+             "pink": (PINK, "info")}
+
+    def __init__(self, text, kind="mute", icon=None):
+        super().__init__()
+        self.text = text.upper()
+        self.color, default = self.KINDS[kind]
+        self.icon = icon or default
+        self.setAccessibleName(text)
+        self.setFixedHeight(23)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def sizeHint(self):
+        return QSize(QFontMetrics(F(11, 800, ls=.04)).horizontalAdvance(self.text) + 38, 23)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), WELL)
+        p.drawPixmap(7, 5, icon_pm(self.icon, self.color, 14))
+        p.setFont(F(11, 800, ls=.04)); p.setPen(self.color)
+        p.drawText(QRectF(25, 0, self.width() - 28, 23),
+                   Qt.AlignmentFlag.AlignVCenter, self.text)
+
+
+class Btn(_Button):
+    """Board button: gradient, italic 900, primary = yellow, 13px cut, shadow."""
+
+    def __init__(self, text, kind="", icon=None, small=False, on_click=None,
+                 focus_id=None, desc=None):
+        super().__init__()
+        self.setText(text if kind in ("ghost","raw") else text.upper())
+        self.kind = kind; self.icon = icon
+        self.small = small
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(34 if small else 44)
+        self.setAccessibleName(text)
+        if desc:
+            self.setAccessibleDescription(desc); self.setToolTip(desc)
+        self.setProperty("focus_id", focus_id or f"btn:{text}")
+        if on_click:
+            self.clicked.connect(on_click)
+
+    def _font(self):
+        return F(11.5 if self.small else 13, 900, italic=True, ls=.06)
+
+    def sizeHint(self):
+        w = QFontMetrics(self._font()).horizontalAdvance(self.text())
+        return QSize(w + (24 if self.small else 36) + (24 if self.icon else 0)
+                     + (3 if self.kind == "primary" else 0),
+                     34 if self.small else 44)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        on = self.isEnabled()
+        if self.kind == "hlink":
+            p.setFont(F(13, 900, True, .06)); p.setPen(W)
+            p.drawText(QRectF(4, 0, w - 4, h), Qt.AlignmentFlag.AlignVCenter, self.text())
+            if self.show_focus():
+                focus_ring(p, QRectF(0, 2, w, h - 4))
+            return
+        if self.kind == "ghost":
+            color = C1 if on else DISTX
+            p.setFont(F(13, 700)); p.setPen(color)
+            p.drawText(QRectF(4, 0, w - 4, h), Qt.AlignmentFlag.AlignVCenter, self.text())
+            if self.show_focus():
+                focus_ring(p, QRectF(0, 2, w, h - 4))
+            return
+        if HC:  # F3: plain system rectangles, no cut, shadow or gradient
+            primary = self.kind == "primary" and on
+            p.setBrush(Y1 if primary else DISBG if not on else KBD)
+            p.setPen(QPen(LINE, 1)); p.drawRect(QRectF(1, 1, w - 2, h - 2))
+            color = INK if primary else BTNTX if on else DISTX
+            x = 12 if self.small else 18
+            if self.icon:
+                p.drawPixmap(x, (h - 16) // 2, icon_pm(self.icon, color, 16))
+                x += 24
+            p.setFont(self._font()); p.setPen(color)
+            p.drawText(QRectF(x, 0, w - x - 6, h),
+                       Qt.AlignmentFlag.AlignVCenter, self.text())
+            if self.show_focus():
+                focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+            return
+        if self.kind == "primary" and on:
+            w -= 3; h -= 3
+            cut = 13
+            poly = QPolygonF([QPointF(0, 0), QPointF(w - cut, 0), QPointF(w, cut),
+                              QPointF(w, h), QPointF(0, h)])
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(INK)
+            p.drawPolygon(poly.translated(3, 3))
+            p.setBrush(grad(0, 0, 0, h, Y1, Y2)); p.setPen(QPen(INK, 2))
+            p.drawPolygon(poly)
+            color = INK
+        elif not on:
+            p.setBrush(DISBG); p.setPen(QPen(TBORD, 2))
+            p.drawRect(QRectF(1, 1, w - 2, h - 2)); color = DISTX
+        else:
+            p.setBrush(grad(0, 0, 0, h, QColor("#262631"), QColor("#16161e")))
+            p.setPen(QPen(FBORD, 2)); p.drawRect(QRectF(1, 1, w - 2, h - 2))
+            color = W
+        x = 12 if self.small else 18
+        if self.icon:
+            p.drawPixmap(x, (h - 16) // 2, icon_pm(self.icon, color, 16)); x += 24
+        p.setFont(self._font()); p.setPen(color)
+        p.drawText(QRectF(x, 0, w - x - 6, h), Qt.AlignmentFlag.AlignVCenter, self.text())
+        if self.show_focus():
+            focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+
+
+class TabBtn(_Button):
+    def __init__(self, text, on=False, mini=None, att=False, on_click=None):
+        super().__init__()
+        self.setText(text.upper()); self.on = on; self.mini = mini; self.att = att
+        self.setFixedHeight(43); self.setCursor(Qt.CursorShape.PointingHandCursor)
+        said = [text] + (["prep only"] if mini else []) \
+            + (["needs you"] if att else []) + (["selected"] if on else [])
+        self.setAccessibleName(", ".join(said))
+        self.setProperty("focus_id", f"tab:{text}")
+        if on_click:
+            self.clicked.connect(on_click)
+
+    def sizeHint(self):
+        w = QFontMetrics(F(15, 900, True, .08)).horizontalAdvance(self.text()) + 54
+        if self.mini:
+            w += QFontMetrics(F(10, 800, True, .06)).horizontalAdvance(self.mini) + 22
+        if self.att:
+            w += 96
+        return QSize(w, 43)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if HC:  # F3: rectangular tabs, system colours, state in words too
+            p.setBrush(Y1 if self.on else KBD); p.setPen(QPen(LINE, 1))
+            p.drawRect(QRectF(1, 1, self.width() - 2, 38))
+            p.setFont(F(15, 900, True, .08))
+            p.setPen(INK if self.on else BTNTX)
+            p.drawText(QRectF(20, 0, self.width() - 24, 40),
+                       Qt.AlignmentFlag.AlignVCenter, self.text())
+            if self.show_focus():
+                focus_ring(p, QRectF(0, 0, self.width(), 40))
+            return
+        poly, s = skew_poly(self.width() - 3, 40, 14)
+        if self.on:
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(INK)
+            p.drawPolygon(poly.translated(3, 3))
+            p.setBrush(grad(0, 0, 0, 40, Y1, Y2)); p.setPen(Qt.PenStyle.NoPen)
+        else:
+            p.setBrush(WELL2); p.setPen(QPen(TBORD, 1))
+        p.drawPolygon(poly)
+        color = INK if self.on else W
+        x = s / 2 + 20
+        p.setFont(F(15, 900, True, .08)); p.setPen(color)
+        p.drawText(QRectF(x, 0, self.width(), 40), Qt.AlignmentFlag.AlignVCenter, self.text())
+        x += QFontMetrics(F(15, 900, True, .08)).horizontalAdvance(self.text()) + 9
+        tag, bg, fg = ((self.mini, INK if self.on else KBD, Y1 if self.on else DIM)
+                       if self.mini else ("NEEDS YOU", RED, INK) if self.att else (None, None, None))
+        if tag:
+            tw = QFontMetrics(F(10, 800, True, .06)).horizontalAdvance(tag) + 12
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(bg)
+            p.drawRect(QRectF(x, 12, tw, 16))
+            p.setFont(F(10, 800, True, .06)); p.setPen(fg)
+            p.drawText(QRectF(x, 12, tw, 16), Qt.AlignmentFlag.AlignCenter, tag)
+        if self.show_focus():
+            focus_ring(p, QRectF(0, 0, self.width(), 40))
+
+
+class Pill(QWidget):
+    def __init__(self, icon, segments, alert=False):
+        super().__init__()
+        self.icon, self.segments, self.alert = icon, segments, alert
+        self.setAccessibleName("".join(t for t, _b in segments).strip())
+        self.setFixedHeight(36)
+
+    def sizeHint(self):
+        w = sum(QFontMetrics(F(12.5, 700 if b else 500)).horizontalAdvance(t)
+                for t, b in self.segments)
+        return QSize(w + 52, 36)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        poly, s = skew_poly(self.width(), 36, 6)
+        p.setBrush(WELL); p.setPen(QPen(RED if self.alert else QColor("#2c2d36"), 1))
+        if HC:
+            p.setPen(QPen(LINE, 1)); p.drawRect(QRectF(1, 1, self.width() - 2, 34))
+            s = 0
+        else:
+            p.drawPolygon(poly)
+        p.drawPixmap(int(s / 2 + 11), 10,
+                     icon_pm(self.icon, RED if self.alert else C1, 16))
+        x = s / 2 + 35
+        for text, bold in self.segments:
+            f = F(12.5, 700 if bold else 500)
+            p.setFont(f); p.setPen(TX if bold else DIM)
+            p.drawText(QRectF(x, 0, self.width(), 36), Qt.AlignmentFlag.AlignVCenter, text)
+            x += QFontMetrics(f).horizontalAdvance(text)
+
+
+class Strip(QWidget):
+    """/// section label with the 12px top-right slant."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.text = text.upper(); self.setFixedHeight(26)
+        self.setAccessibleName(text)
+
+    def sizeHint(self):
+        return QSize(QFontMetrics(F(12.5, 900, True, .1)).horizontalAdvance(self.text) + 58, 26)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), 26
+        if HC:  # F3: a plain labelled strip, no slashes or slant
+            p.fillRect(self.rect(), WELL)
+            p.setFont(F(12.5, 900, True, .1)); p.setPen(W)
+            p.drawText(QRectF(8, 0, w - 8, h), Qt.AlignmentFlag.AlignVCenter,
+                       self.text)
+            return
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(BLACK)
+        p.drawPolygon(QPolygonF([QPointF(0, 0), QPointF(w - 12, 0),
+                                 QPointF(w, h), QPointF(0, h)]))
+        p.setBrush(W)
+        for i in range(3):
+            x = 10 + i * 5
+            p.drawPolygon(QPolygonF([QPointF(x + 3, 7), QPointF(x + 6, 7),
+                                     QPointF(x + 3, 19), QPointF(x, 19)]))
+        p.setFont(F(12.5, 900, True, .1)); p.setPen(W)
+        p.drawText(QRectF(32, 0, w - 32, h), Qt.AlignmentFlag.AlignVCenter, self.text)
+
+
+class DripRule(QWidget):
+    """kit.py drip_rule(), same seed and points, recomputed per width."""
+
+    def __init__(self):
+        super().__init__(); self.setFixedHeight(32); self._cache = {}
+
+    def paintEvent(self, _):
+        w = self.width()
+        if HC:  # F3: one plain system-highlight rule, no drips
+            QPainter(self).fillRect(QRectF(0, 14, w, 3), C1)
+            return
+        if w not in self._cache:
+            pm = QPixmap(max(w, 1) * 2, 64); pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm); p.scale(2, 2)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            r = random.Random(7); top, bot, x = [], [], 0
+            while x <= w:
+                top.append(QPointF(x, 5 + r.uniform(-1.6, 1.6)))
+                bot.append(QPointF(x, 12 + r.uniform(-1.8, 1.8))); x += 6
+            poly = QPolygonF(top + bot[::-1])
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(C1); p.drawPolygon(poly)
+            deep = QColor(C2); deep.setAlphaF(.35); p.setBrush(deep)
+            p.drawPolygon(poly.translated(0, 3))
+            for dx in (92, 430, 455, 810, 1140, 1290):
+                if dx > w:
+                    continue
+                length = r.randint(8, 16)
+                pen = QPen(C2, 2.4); pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                p.setPen(pen); p.drawLine(QPointF(dx, 10), QPointF(dx, 12 + length))
+                p.setPen(Qt.PenStyle.NoPen); p.setBrush(C2)
+                p.drawEllipse(QPointF(dx, 13 + length), 2.4, 2.4)
+            p.end(); pm.setDevicePixelRatio(2); self._cache = {w: pm}
+        QPainter(self).drawPixmap(0, 0, self._cache[w])
+
+
+class Row(_Focusable):
+    """List row; selected = graffiti yellow bar only (no outline box,
+    Dec 17), plus drips and the spray can."""
+
+    def __init__(self, sel=False, seed=3, on_click=None, min_h=42,
+                 name="", desc=""):
+        super().__init__()
+        self.sel, self.seed, self.on_click = sel, seed, on_click
+        self.box = QHBoxLayout(self)
+        self.box.setContentsMargins(22 if sel else 12, 6, 12, 16 if sel else 6)
+        self.box.setSpacing(12)
+        self.setMinimumHeight(min_h + (12 if sel else 0))
+        if name:
+            self.setAccessibleName(name + (", selected" if sel else ""))
+            self.setProperty("focus_id", f"row:{name}")
+        if desc:
+            self.setAccessibleDescription(desc)
+        if on_click:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def _activate(self):
+        if self.on_click:
+            self.on_click()
+
+    def mousePressEvent(self, e):
+        if self.on_click and e.button() == Qt.MouseButton.LeftButton:
+            self.on_click()
+        super().mousePressEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if not self.sel:
+            p.setPen(QPen(DIV, 1))
+            p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+            if self.show_focus():  # keyboard focus ring, not selection
+                focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+            return
+        if HC:  # F3: selection is the system highlight, word kept in name
+            p.fillRect(self.rect(), Y1)
+            if self.show_focus():
+                focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+            return
+        x, w, h = 10, self.width() - 10, self.height() - 12
+        p.setBrush(grad(x, 0, x + w, 0, Y1, Y2))
+        p.setPen(Qt.PenStyle.NoPen)  # just the graffiti yellow bar, no box
+        p.drawRect(QRectF(x, 1, w, h - 1))
+        r = random.Random(self.seed)  # kit.py sel_drips()
+        for dx in (40, 150, 260, 420, 560, 700):
+            if dx > w - 10:
+                continue
+            length = r.randint(4, 10)
+            pen = QPen(Y2, 2.6); pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen); p.drawLine(QPointF(x + dx, h), QPointF(x + dx, h + length))
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(Y2)
+            p.drawEllipse(QPointF(x + dx, h + length + 1), 2.6, 2.6)
+        cy = h / 2  # spray can, 14x30 at the left edge
+        p.setBrush(Y1); p.setPen(QPen(INK, 2))
+        p.drawRect(QRectF(2, cy - 21, 10, 5))
+        p.setBrush(grad(0, cy - 15, 0, cy + 15, Y1, Y2))
+        p.drawRect(QRectF(0, cy - 15, 14, 30))
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(INK)
+        p.drawRect(QRectF(2, cy - 6, 10, 4))
+        if self.show_focus():  # keyboard focus only; selection is the bar
+            focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+
+
+class Meter(QWidget):
+    def __init__(self, frac, yellow=False, h=10, label=""):
+        super().__init__(); self.frac = max(0.0, min(1.0, frac))
+        self.yellow = yellow; self.setFixedHeight(h)
+        if label:
+            self.setAccessibleName(label)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.fillRect(self.rect(), TRACK)
+        a, b = (Y1, Y2) if self.yellow else (C1, C2)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad(0, 0, self.width(), 0, a, b))
+        p.drawRect(QRectF(0, 0, self.width() * self.frac, self.height()))
+
+
+class SegBar(QWidget):
+    """32 slanted cells for 64 places; lights round(count/2), never the
+    board's wrong 9-of-32-for-9-of-64 proportion."""
+
+    def __init__(self, count):
+        super().__init__(); self.count = count; self.setFixedSize(32 * 12, 30)
+        self.setAccessibleName(f"{count} of {MAX_ACTIVE_TRACKS} places used")
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        lit = round(self.count / 2)
+        for i in range(32):
+            x = i * 12
+            if HC:  # F3: plain cells with a system border
+                p.setBrush(Y1 if i < lit else KBD); p.setPen(QPen(LINE, 1))
+                p.drawRect(QRectF(x + 1, 1, 9, 12))
+                continue
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(grad(0, 0, 0, 14, Y1, Y2) if i < lit else KBD)
+            p.drawPolygon(QPolygonF([QPointF(x + 3.5, 0), QPointF(x + 12.5, 0),
+                                     QPointF(x + 9, 14), QPointF(x, 14)]))
+        p.setFont(F(12.5, 700)); p.setPen(Y1)
+        p.drawText(QRectF(0, 15, 30, 15), Qt.AlignmentFlag.AlignVCenter, str(self.count))
+        p.setFont(F(12.5, 500)); p.setPen(DIM2)
+        w = QFontMetrics(F(12.5, 700)).horizontalAdvance(str(self.count))
+        p.drawText(QRectF(w + 4, 15, 200, 15), Qt.AlignmentFlag.AlignVCenter,
+                   f"of {MAX_ACTIVE_TRACKS} places used")
+
+
+class Toggle(_Button):
+    def __init__(self, on, sel=False, on_click=None, label="", desc=""):
+        super().__init__(); self.on, self.sel = on, sel
+        self.setFixedSize(68, 26); self.setCursor(Qt.CursorShape.PointingHandCursor)
+        state = "on" if on else "off"
+        self.setAccessibleName(f"{label}: {state}" if label else state.title())
+        if desc:
+            self.setAccessibleDescription(desc)
+        self.setProperty("focus_id", f"toggle:{label}")
+        if on_click:
+            self.clicked.connect(on_click)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setBrush(C1 if self.on else KBD)
+        p.setPen(QPen(INK if self.sel else C1 if self.on else FBORD, 1))
+        p.drawRect(QRectF(0, 2, 22, 22))
+        if self.on:
+            p.drawPixmap(4, 6, icon_pm("ok", INK, 14))
+        p.setFont(F(12, 800, ls=.06))
+        p.setPen(INK if self.sel else W if self.on else DIM)
+        p.drawText(QRectF(30, 0, 38, 26), Qt.AlignmentFlag.AlignVCenter,
+                   "ON" if self.on else "OFF")
+        if self.show_focus():
+            focus_ring(p, QRectF(0, 0, 68, 26))
+
+
+class SkewChip(_Button):
+    """Jump / step chips."""
+
+    def __init__(self, text, on=False, done=False, on_click=None, focus_id=None):
+        super().__init__(); self.setText(text.upper()); self.on = on; self.done = done
+        self.setFixedHeight(24)
+        self.setAccessibleName(text + (", selected" if on and on_click else
+                                       ", current step" if on else
+                                       ", done" if done else ""))
+        self.setProperty("focus_id", focus_id or f"chip:{text}")
+        if on_click:
+            self.clicked.connect(on_click); self.setCursor(Qt.CursorShape.PointingHandCursor)
+        else:  # a label or step marker is not a control; keep it out of Tab
+            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def sizeHint(self):
+        return QSize(QFontMetrics(F(10.5, 800, True, .08)).horizontalAdvance(self.text()) + 26, 24)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        poly, s = skew_poly(self.width(), 24, 12)
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(C1 if self.on else WELL2)
+        if HC:
+            p.setPen(QPen(LINE, 1))
+            p.drawRect(QRectF(1, 1, self.width() - 2, 22)); s = 0
+        else:
+            p.drawPolygon(poly)
+        p.setFont(F(10.5, 800, True, .08))
+        p.setPen(INK if self.on else C1 if self.done else W)
+        p.drawText(QRectF(s / 2, 0, self.width() - s, 24),
+                   Qt.AlignmentFlag.AlignCenter, self.text())
+        if self.show_focus():  # slanted paint, rectangular ring (board F2)
+            focus_ring(p, QRectF(0, 0, self.width(), 24))
+
+
+class Mark(QWidget):
+    """Icon (rotated -4) + wordmark with the two hard shadows + STUDIO chip."""
+
+    def __init__(self):
+        super().__init__(); self.setFixedSize(330, 58)
+        self.setAccessibleName("Encore Studio")
+        self.icon = svg_pm(ASSETS / "encore-icon.svg", 48, 48)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if HC:  # F3: plain system text, no artwork, shadows or rotation
+            p.setFont(F(26, 700)); p.setPen(W)
+            p.drawText(QRectF(4, 0, self.width() - 8, self.height()),
+                       Qt.AlignmentFlag.AlignVCenter, "Encore STUDIO")
+            return
+        p.save(); p.translate(24, 30); p.rotate(-4)
+        p.drawPixmap(-24, -24, self.icon); p.restore()
+        real = DISPLAY == "Sedgwick Ave Display"
+        word = "Encore" if real else "ENCORE"
+        font = F(44, 400 if real else 900, italic=not real, display=True,
+                 ls=0 if real else -0.02)
+        p.setFont(font)
+        for dx, dy, color in ((4, 4, INK), (2, 2, C2), (0, 0, Y1)):
+            p.setPen(color)
+            p.drawText(QRectF(58 + dx, 4 + dy, 210, 52),
+                       Qt.AlignmentFlag.AlignVCenter, word)
+        x = 62 + QFontMetrics(font).horizontalAdvance(word)
+        p.save(); p.translate(x, 30)
+        poly, _s = skew_poly(82, 22, 10)
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(C1); p.drawPolygon(poly)
+        p.setFont(F(13, 900, True, .16)); p.setPen(INK)
+        p.drawText(QRectF(2, 0, 82, 22), Qt.AlignmentFlag.AlignCenter, "STUDIO")
+        p.restore()
+
+
+# ------------------------------------------------------------------- layout
+def vbox(parent=None, margins=(0, 0, 0, 0), spacing=6):
+    b = QVBoxLayout(parent); b.setContentsMargins(*margins); b.setSpacing(spacing)
+    return b
+
+
+def hbox(parent=None, margins=(0, 0, 0, 0), spacing=10):
+    b = QHBoxLayout(parent); b.setContentsMargins(*margins); b.setSpacing(spacing)
+    return b
+
+
+def panel(bg=PANEL, border=LINE):
+    f = QFrame()
+    f.setStyleSheet(f"QFrame{{background:{bg.name()};border:1px solid {border.name()};}}")
+    return f
+
+
+def section(title, right=None, right_widget=None):
+    w = QWidget(); b = hbox(w, spacing=10); b.setContentsMargins(0, 8, 0, 2)
+    b.addWidget(Strip(title), 0, Qt.AlignmentFlag.AlignVCenter); b.addStretch(1)
+    if right_widget is not None:
+        b.addWidget(right_widget)
+    elif right:
+        b.addWidget(L(right, 12.5, DIM2), 0, Qt.AlignmentFlag.AlignVCenter)
+    return w
+
+
+def note(text, size=12.5, color=DIM2):
+    return L(text, size, color, wrap=True)
+
+
+def card_box(title, body, title_color=DIM2):
+    f = panel(CARD); b = vbox(f, (16, 12, 16, 12), 5)
+    if title:
+        b.addWidget(L(title.upper(), 11, title_color, 800, True, ls=.08))
+    b.addWidget(L(body, 14, W, wrap=True) if isinstance(body, str) else body)
+    return f
+
+
+def banner(kind, title, body):
+    colors = {"red": ("#1d0f14", RED, "warn"), "y": ("#1f1a0b", Y1, "warn"),
+              "c": ("#0b1a1f", C1, "info")}
+    bg, accent, icon = colors[kind]
+    if HC:  # F3: no hard-coded dark ground; system Base with Highlight edge
+        bg = WELL.name()
+    f = QFrame()
+    f.setStyleSheet(f"QFrame{{background:{bg};border:1px solid {accent.name()};"
+                    f"border-left:6px solid {accent.name()};}}")
+    b = hbox(f, (14, 10, 14, 10), 14)
+    ic = QLabel(); ic.setPixmap(icon_pm(icon, accent, 22)); ic.setFixedSize(22, 22)
+    ic.setStyleSheet("background:transparent;border:0;")
+    b.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
+    col = vbox(spacing=2)
+    col.addWidget(L(title.upper(), 14, accent, 900, True, ls=.03))
+    col.addWidget(L(body, 13.5, TX, wrap=True))
+    b.addLayout(col, 1)
+    return f
+
+
+def help_rail(title, paras, extra=None):
+    # 372 is the board width at design size; below it the rail gives room
+    # back instead of squeezing the list off a scaled desktop.
+    f = panel(RAIL); f.setMinimumWidth(260); f.setMaximumWidth(372)
+    b = vbox(f, (18, 16, 18, 16), 10)
+    chip = SkewChip("Help", on=True); chip.setFixedWidth(58)
+    b.addWidget(chip, 0, Qt.AlignmentFlag.AlignLeft)
+    b.addWidget(L(title.upper(), 16, Y1, 900, True, wrap=True, ls=.06))
+    # Text scrolls, actions stay pinned: at short/narrow sizes the
+    # paragraphs otherwise squeeze the buttons off the rail.
+    scroll = QScrollArea(); scroll.setWidgetResizable(True)
+    scroll.setHorizontalScrollBarPolicy(
+        Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    scroll.setFrameShape(QFrame.Shape.NoFrame)
+    scroll.setStyleSheet(
+        "QScrollArea{background:transparent;border:0;}"
+        f"QScrollBar:vertical{{background:{WELL.name()};width:10px;}}"
+        f"QScrollBar::handle:vertical{{background:{FBORD.name()};}}"
+        "QScrollBar::add-line,QScrollBar::sub-line{height:0;}")
+    inner = QWidget(); inner.setStyleSheet("background:transparent;")
+    ib = vbox(inner, (0, 0, 12, 0), 10)
+    for text in paras:
+        lab = L(text, 13.5, RAILTX, wrap=True)
+        lab.setTextFormat(Qt.TextFormat.RichText)
+        ib.addWidget(lab)
+    ib.addStretch(1); scroll.setWidget(inner); b.addWidget(scroll, 1)
+    if extra is not None:
+        b.addWidget(extra)
+    return f
+
+
+def actionbar(*items):
+    f = panel(WELL, TBORD); b = hbox(f, (12, 10, 12, 10), 12)
+    for it in items:
+        if it is None:
+            b.addStretch(1)
+        elif isinstance(it, str):
+            b.addWidget(note(it), 1)
+        else:
+            b.addWidget(it, 0, Qt.AlignmentFlag.AlignVCenter)
+    return f
+
+
+def field(text="", placeholder="", width=None, mono=False, name=""):
+    e = QLineEdit(text); e.setPlaceholderText(placeholder)
+    e.setFont(F(13 if mono else 14, 500, mono=mono)); e.setMinimumHeight(38)
+    e.setStyleSheet(f"QLineEdit{{background:{WELL.name()};border:1px solid "
+                    f"{FBORD.name()};color:{TX.name()};padding:0 10px;}}"
+                    f"QLineEdit:focus{{border:2px solid {TX.name()};}}")
+    if width:  # a ceiling, not a hard width that clips a narrow window
+        e.setMinimumWidth(min(150, width)); e.setMaximumWidth(width)
+    if name:
+        e.setAccessibleName(name); e.setProperty("focus_id", f"field:{name}")
+    return e
+
+
+def empty_box(title, body):
+    """One honest empty state: what is not here, and the real next step."""
+    f = panel(CARD); b = vbox(f, (16, 14, 16, 14), 5)
+    b.addWidget(L(title, 14.5, W, 700, wrap=True))
+    b.addWidget(L(body, 13.5, DIM, wrap=True))
+    return f
+
+
+def busy_bar():
+    """Indeterminate, and only while a worker thread is really running,
+    for core calls that report no counts. Never a time remaining."""
+    bar = QProgressBar()
+    bar.setRange(0, 0); bar.setTextVisible(False); bar.setFixedHeight(14)
+    bar.setAccessibleName("Working. Studio does not know a percentage.")
+    bar.setStyleSheet(
+        f"QProgressBar{{background:{TRACK.name()};border:0;}}"
+        "QProgressBar::chunk{background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+        f"stop:0 {Y1.name()},stop:1 {Y2.name()});}}")
+    return bar
+
+
+def lbl(text):
+    return L(text.upper(), 11, DIM2, 800, True, ls=.08)
+
+
+def dur(seconds):
+    if seconds is None:
+        return "-"
+    t = int(round(seconds)); return f"{t // 60}:{t % 60:02d}"
+
+
+def free_of(path):
+    try:
+        u = shutil.disk_usage(nearest_existing(Path(path)))
+        return u.free, u.total
+    except OSError:
+        return 0, 0
+
+
+def esc(text):
+    """Dynamic names and core text inside the help rail's rich text."""
+    return html.escape(str(text))
+
+
+def when_text(created_utc):
+    """A real record time in local time, or the record's own text."""
+    if not created_utc:
+        return "Time not recorded"
+    try:
+        return datetime.fromisoformat(
+            str(created_utc).replace("Z", "+00:00")).astimezone().strftime(
+                "%Y-%m-%d %H:%M")
+    except ValueError:
+        return str(created_utc)
+
+
+def progress_bar(name):
+    """Determinate bar, 0 to 1000, driven only by a core callback."""
+    bar = busy_bar()
+    bar.setRange(0, 1000); bar.setValue(0); bar.setAccessibleName(name)
+    return bar
+
+
+class Ground(QWidget):
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if HC:  # F3: flat system window colour, no halftone
+            p.fillRect(self.rect(), PANEL)
+            return
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad(0, 0, self.width(), self.height(),
+                        QColor("#1a1b23"), QColor("#0b0b10")))
+        p.drawRect(self.rect())
+        p.setBrush(QColor("#25262f"))  # halftone, margin only (frame covers rest)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for y in range(6, self.height(), 13):
+            for x in range(6, self.width(), 13):
+                p.drawEllipse(QPointF(x, y), 1.5, 1.5)
+
+
+class Frame(QWidget):
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        if HC:  # F3: a plain rectangle in the system window colour
+            p.setBrush(PANEL); p.setPen(QPen(LINE, 1))
+            p.drawRect(QRectF(1, 1, w - 2, h - 2))
+            return
+        poly = QPolygonF([QPointF(0, 0), QPointF(w - 22, 0), QPointF(w, 22),
+                          QPointF(w, h), QPointF(0, h)])
+        p.setBrush(QColor("#141419")); p.setPen(QPen(QColor("#2c2d36"), 1))
+        p.drawPolygon(poly)
+
+
+class _Worker(QObject):
+    """One real core call off the GUI thread. Progress crosses back as a
+    Qt signal, so the core callback never touches a widget: the worker
+    thread emits, the GUI thread paints. Cancel exists only where the
+    core offers it (conversion); a journalled change has no safe stop."""
+
+    finished = Signal(object)
+    failed = Signal(str)
+    progress = Signal(object)
+
+    def __init__(self, fn, wants_progress=False):
+        super().__init__(); self._fn = fn; self._wants = wants_progress
+
+    def run(self):
+        try:
+            self.finished.emit(self._fn(self.progress.emit)
+                               if self._wants else self._fn())
+        except Exception as exc:  # reported in words on the GUI thread
+            self.failed.emit(str(exc) or type(exc).__name__)
+
+
+class StudioWindow(QMainWindow):
+    def __init__(self, card_path=None, library_dir=None):
+        super().__init__()
+        init_fonts()
+        self.setWindowTitle("Encore Studio")
+        self._fit_startup()
+        self.library_base = Path(library_dir) if library_dir else None
+        self.layout = None
+        self.refusal = ""
+        self.page = "card"
+        self.queue = {}            # name -> "on" / "off"
+        self.sel_track = None
+        self.sel_check = "nro"
+        self.plan = None; self.plan_back = "tracks"; self.repair = None
+        self.done_text = ""; self.error = ""
+        self.jump = "All"; self.g_jump = "All"; self.preview = "Checker"
+        self.shelf = "m"; self.sel_png = None; self.png_note = ""
+        self.convert_source = None; self.convert_name = ""
+        self.convert_start = "0.0"; self.convert_end = ""
+        self.convert_fade = "2.0"
+        self.search = ""
+        self.review_kind = ""       # "" / "undo" / "zip"
+        self.zip_import = None      # kept until apply or abandon, then closed
+        self.zip_name = ""
+        self.rename_for = None; self.rename_name = ""
+        self.b_jump = "Changes"; self.sel_change = None
+        self.recovery_id = ""; self.recovery_action = ""
+        self.convert_ack = False; self.convert_probe = None
+        self.convert_probe_note = ""
+        self.done_title = "WRITTEN"; self.done_undo = True
+        self._needs_attention = False
+        self._p_bar = None; self._p_text = None; self._p_cancel = None
+        self.busy = False; self._work = {}; self._thread = None
+        self._worker = None; self._close_refused = False
+        self._about_return = "card"; self._bucket = None
+        if card_path:
+            try:
+                self.layout = detect_layout(card_path, self.library_base)
+            except Refusal as exc:
+                self.refusal = str(exc)
+        # The footer keys, really bound: Tab moves (explicit order in
+        # render), Enter selects (the button and row bases), Esc backs
+        # out, F1 opens help. Ctrl+1 to 4 jump between tabs, listed in
+        # About rather than crowding the footer.
+        for keys, fn in (("F1", lambda: self.go("about")),
+                         ("Escape", self._escape)):
+            QShortcut(QKeySequence(keys), self, activated=fn)
+        for i, page in enumerate(("card", "tracks", "graffiti", "backups"), 1):
+            QShortcut(QKeySequence(f"Ctrl+{i}"), self,
+                      activated=lambda pg=page: self.go(pg))
+        self.render()
+
+    def _fit_startup(self):
+        """Design size 1440x900, clamped to the work area of the screen
+        the pointer is on. Qt reports logical pixels, so desktop scaling
+        and the taskbar are already accounted for; the title bar is the
+        one extra allowance, which is what used to hide the footer at
+        125 percent. Nothing about size or position is remembered."""
+        app = QApplication.instance()
+        screen = (app.screenAt(QCursor.pos()) or app.primaryScreen()
+                  if app is not None else None)
+        if screen is None:
+            self.resize(1440, 900); self.setMinimumSize(900, 580); return
+        avail = screen.availableGeometry()
+        style = self.style()
+        title = max(style.pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight), 0)
+        border = max(style.pixelMetric(QStyle.PixelMetric.PM_DefaultFrameWidth), 0)
+        w = max(min(1440, avail.width() - 2 * border), 320)
+        h = max(min(900, avail.height() - title - 2 * border), 320)
+        self.setMinimumSize(min(900, w), min(580, h))
+        self.resize(w, h)
+        self.move(avail.x() + max((avail.width() - w) // 2, 0),
+                  avail.y() + max((avail.height() - h - title) // 2, 0))
+
+    def _bucket_now(self):
+        return (self.width() >= 1050,
+                max(2, min(4, (self.width() - 520) // 190)))
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # Only the two real breakpoints reflow (header pill, graffiti
+        # tiles per row); everything else is layout. Typed text is kept.
+        if (getattr(self, "_bucket", None) is None or getattr(self, "busy", True)
+                or self._bucket_now() == self._bucket):
+            return
+        if self.page == "convert" and hasattr(self, "_f_name"):
+            self.convert_name = self._f_name.text()
+            self.convert_start = self._f_start.text()
+            self.convert_end = self._f_end.text()
+            self.convert_fade = self._f_fade.text()
+        if self.page == "tracks" and hasattr(self, "_f_search"):
+            self.search = self._f_search.text()
+        if self.page == "rename" and hasattr(self, "_f_rename"):
+            self.rename_name = self._f_rename.text()
+        self.render()
+
+    def closeEvent(self, e):
+        if self.busy:  # never kill a write halfway by closing the window
+            self._close_refused = True; self.render(); e.ignore(); return
+        self._close_zip()
+        super().closeEvent(e)
+
+    # ------------------------------------------------------------- state
+    @property
+    def library_dir(self):
+        return self.layout.library_dir if self.layout else \
+            (self.library_base or default_library_dir())
+
+    def _close_zip(self):
+        # The zip scratch extraction lives exactly as long as its Review.
+        if self.zip_import is not None:
+            self.zip_import.close(); self.zip_import = None
+
+    def go(self, page):
+        if self.busy:
+            return  # navigation waits for the write, it does not race it
+        if page != "review":
+            self._close_zip()
+        if page.startswith("about") and not self.page.startswith("about"):
+            self._about_return = self.page
+        self.page = page; self.error = ""; self.render()
+
+    def _escape(self):
+        if self.busy:
+            return
+        if self.page.startswith("about"):
+            return self.go(self._about_return)
+        self.go({"review": self.plan_back, "convert": "tracks",
+                 "convert_review": "convert", "rename": "tracks",
+                 "recovery": "backups",
+                 "done": self.plan_back}.get(self.page, "card"))
+
+    def _start_work(self, heading, fn, on_ok, error_page, steps,
+                    warn_title="Leave the card in",
+                    warn="If Studio is interrupted it stops and shows what "
+                         "it observed. It does not finish or roll back on "
+                         "its own; Backups offers a choice only where the "
+                         "observed files prove the exact state.",
+                    progress_kind=None, progress_total=0, cancel_event=None):
+        # progress_kind "steps": fn(emit), emit((phase, done, total)) from
+        # the core callback. "fraction": emit(0..1) from FFmpeg. None: the
+        # core call reports no counts and the bar stays indeterminate.
+        if self.busy:
+            return  # one worker, ever; a second start races the write
+        self.busy = True; self._close_refused = False; self.error = ""
+        self._work = {"heading": heading, "steps": steps,
+                      "warn_title": warn_title, "warn": warn,
+                      "progress_kind": progress_kind,
+                      "progress_total": progress_total, "progress": None,
+                      "cancel_event": cancel_event, "cancel_asked": False}
+        self.page = "working"; self.render()
+        self._thread = QThread(self)
+        self._worker = _Worker(fn, wants_progress=progress_kind is not None)
+        self._worker.moveToThread(self._thread)
+        self._thread.started.connect(self._worker.run)
+        self._worker.progress.connect(self._on_progress)
+
+        def done(result):
+            self.busy = False; on_ok(result)
+
+        def failed(message):
+            self.busy = False; self.page = error_page
+            self.error = message; self.render()
+
+        self._worker.finished.connect(done)
+        self._worker.failed.connect(failed)
+        self._worker.finished.connect(self._thread.quit)
+        self._worker.failed.connect(self._thread.quit)
+        self._thread.finished.connect(self._worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.start()
+
+    def _on_progress(self, payload):
+        """GUI thread only (queued signal). Paint what the core reported,
+        nothing interpolated and no time remaining."""
+        self._work["progress"] = payload
+        bar, text = self._p_bar, self._p_text
+        if bar is None or text is None:
+            return
+        try:
+            if self._work.get("progress_kind") == "steps":
+                phase, done, total = payload
+                bar.setRange(0, 1000)
+                bar.setValue(round(1000 * done / total) if total else 0)
+                said = {"staged_and_backed_up":
+                        "Copies made first and checked. Swapping in now.",
+                        "step_done": "Swapping in.",
+                        "closed": "Every recorded step is done and the "
+                                  "change record is closed."}.get(phase, phase)
+                text.setText(f"{said} {done} of {total} recorded steps done. "
+                             "Step counts only: no time remaining, and no "
+                             "cancel, because a journalled change is not "
+                             "stopped part way by a button.")
+                bar.setAccessibleName(f"{done} of {total} recorded steps done")
+            else:
+                fraction = max(0.0, min(1.0, float(payload)))
+                bar.setRange(0, 1000); bar.setValue(round(1000 * fraction))
+                if self._work.get("cancel_asked"):
+                    return
+                text.setText(f"FFmpeg has encoded {round(fraction * 100)} "
+                             "percent of the song's timeline. That is the "
+                             "encoded timeline, not a time remaining.")
+                bar.setAccessibleName(
+                    f"{round(fraction * 100)} percent of the timeline encoded")
+        except RuntimeError:
+            pass  # the page was rebuilt; the stored payload still stands
+
+    def _cancel_work(self):
+        event = self._work.get("cancel_event")
+        if event is None:
+            return
+        event.set(); self._work["cancel_asked"] = True
+        if self._p_cancel is not None:
+            self._p_cancel.setEnabled(False)
+        if self._p_text is not None:
+            self._p_text.setText("Cancel asked for. FFmpeg stops at its next "
+                                 "progress report, and no partial track is "
+                                 "left at the target.")
+
+    def fail(self, exc):
+        self.error = str(exc); self.render()
+
+    # ------------------------------------------------------------- shell
+    def render(self):
+        self._bucket = self._bucket_now()
+        focused = QApplication.focusWidget()
+        focus_id = focused.property("focus_id") if focused else None
+        was_kb = bool(getattr(focused, "_kb_focus", False)
+                      or isinstance(focused, QLineEdit))
+        ground = Ground(); gb = vbox(ground, (16, 14, 16, 14), 0)
+        frame = Frame(); gb.addWidget(frame)
+        b = vbox(frame, (0, 0, 0, 0), 0)
+        b.addWidget(self._header())
+        rule = QWidget(); rb = vbox(rule, (22, 2, 22, 0), 0); rb.addWidget(DripRule())
+        b.addWidget(rule)
+        b.addWidget(self._tabs())
+        sub, main, rail = self._page()
+        for w in sub:
+            b.addWidget(w)
+        if self.error:
+            holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
+            hb.addWidget(banner("red", "Studio stopped there", self.error))
+            b.addWidget(holder)
+        body = QWidget(); bb = hbox(body, (22, 12, 22, 12), 14)
+        bb.addWidget(main, 2)
+        if rail is not None:
+            bb.addWidget(rail, 1)
+        b.addWidget(body, 1)
+        b.addWidget(self._footer())
+        self.setCentralWidget(ground)
+        if self.busy:
+            for w in ground.findChildren(QAbstractButton):
+                if not w.property("keep_enabled"):  # the real cancel, only
+                    w.setEnabled(False)
+        # Tab order is the visual tree: header, tabs, jump or steps, the
+        # list and its action bar, then the help rail. Rebuilding the
+        # page must not throw a keyboard user back to the top, so focus
+        # returns to the same control when it still exists.
+        stops = [w for w in ground.findChildren(QWidget)
+                 if w.focusPolicy() != Qt.FocusPolicy.NoFocus
+                 and w.isEnabled() and not w.isHidden()]
+        for first, second in zip(stops, stops[1:]):
+            QWidget.setTabOrder(first, second)
+        again = next((w for w in stops if focus_id
+                      and w.property("focus_id") == focus_id), None)
+        if again is not None:
+            again.setFocus(Qt.FocusReason.TabFocusReason if was_kb
+                           else Qt.FocusReason.OtherFocusReason)
+        else:
+            self.setFocus()
+
+    def _header(self):
+        w = QWidget(); b = hbox(w, (22, 12, 22, 0), 18)
+        b.addWidget(Mark(), 0, Qt.AlignmentFlag.AlignBottom); b.addStretch(1)
+        if self.layout:
+            free, _ = free_of(self.layout.switch_dir)
+            name = self.layout.sd_root.name or str(self.layout.sd_root)
+            shown = QFontMetrics(F(12.5, 700)).elidedText(
+                name, Qt.TextElideMode.ElideMiddle, 230)
+            pill = Pill("card", [(shown + "  ·  ", True),
+                                 (human_bytes(free) + " free", True)])
+            pill.setToolTip(name); pill.setAccessibleDescription(name)
+            b.addWidget(pill, 0, Qt.AlignmentFlag.AlignBottom)
+        else:
+            b.addWidget(Pill("card", [("No card chosen", True)], alert=True),
+                        0, Qt.AlignmentFlag.AlignBottom)
+        if self.width() >= 1050:
+            free, _ = free_of(self.library_dir)
+            b.addWidget(Pill("pc", [("Library on this PC  ·  ", False),
+                                    (human_bytes(free) + " free", True)]),
+                        0, Qt.AlignmentFlag.AlignBottom)
+        about = Btn("About & Help", "hlink", icon=None,
+                    on_click=lambda: self.go("about"))
+        about.setFixedHeight(36)
+        holder = QWidget(); hb = hbox(holder, spacing=2)
+        ic = QLabel(); ic.setPixmap(icon_pm("help", C1, 16))
+        ic.setStyleSheet("background:transparent;")
+        hb.addWidget(ic); hb.addWidget(about)
+        b.addWidget(holder, 0, Qt.AlignmentFlag.AlignBottom)
+        return w
+
+    def _tabs(self):
+        w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
+        active = {"card": "card", "tracks": "tracks", "convert": "tracks",
+                  "convert_review": "tracks", "graffiti": "graffiti",
+                  "backups": "backups", "recovery": "backups",
+                  "rename": "tracks",
+                  "review": self.plan_back, "working": self.plan_back,
+                  "done": self.plan_back}.get(self.page)
+        needs = self._needs_attention if self.busy else False
+        if self.layout and not self.busy:
+            # Never while a worker writes: assessing mid-journal races
+            # the write and can read a torn record as damage.
+            try:
+                needs = bool(assess_recovery(self.layout))
+            except Exception:
+                needs = False
+        self._needs_attention = needs
+        for key, text, mini in (("card", "Card", None), ("tracks", "Tracks", None),
+                                ("graffiti", "Graffiti", "PREP ONLY"),
+                                ("backups", "Backups", None)):
+            b.addWidget(TabBtn(text, active == key, mini,
+                               att=needs and key == "backups",
+                               on_click=lambda k=key: self.go(k)))
+        b.addStretch(1)
+        return w
+
+    def _footer(self):
+        f = QFrame(); f.setFixedHeight(44)
+        f.setStyleSheet(f"QFrame{{background:{PANEL.name()};border-top:1px solid {LINE.name()};}}")
+        b = hbox(f, (22, 0, 22, 0), 18)
+        for key, text in (("Tab", "Move"), ("Enter", "Select"),
+                          ("Esc", "Back"), ("F1", "Help")):
+            k = L(key, 11, W, 800, align=Qt.AlignmentFlag.AlignCenter)
+            k.setStyleSheet(f"background:{KBD.name()};color:{W.name()};"
+                            "border-radius:3px;padding:3px 6px;")
+            k.setMinimumWidth(26); k.setFixedHeight(22)
+            pair = QWidget(); pb = hbox(pair, spacing=6)
+            pb.addWidget(k); pb.addWidget(L(text, 12.5, DIM, 600))
+            b.addWidget(pair)
+        b.addStretch(1)
+        right = elide("Offline · no account · nothing sent anywhere",
+                      12.5, DIM2, 600)
+        right.setAlignment(Qt.AlignmentFlag.AlignRight
+                           | Qt.AlignmentFlag.AlignVCenter)
+        b.addWidget(right)
+        return f
+
+    def _jump(self, items, current, fn):
+        w = QWidget(); b = hbox(w, (22, 10, 22, 0), 6)
+        b.addWidget(L("JUMP", 10.5, DIM2, 800, True, ls=.08))
+        for it in items:
+            b.addWidget(SkewChip(it, it == current,
+                                 on_click=lambda i=it: fn(i),
+                                 focus_id=f"jump:{it}"))
+        b.addStretch(1)
+        return w
+
+    def _stepbar(self, back_text, back_page, steps, on):
+        w = QWidget(); b = hbox(w, (22, 10, 22, 0), 8)
+        back = Btn(back_text, "ghost", on_click=lambda: self.go(back_page))
+        back.setFixedHeight(26)
+        ic = QLabel(); ic.setPixmap(icon_pm("undo", C1, 15))
+        ic.setStyleSheet("background:transparent;")
+        b.addWidget(ic); b.addWidget(back); b.addSpacing(10)
+        for i, s in enumerate(steps, 1):
+            b.addWidget(SkewChip(f"{i} · {s}", i == on, done=i < on))
+        b.addStretch(1)
+        return w
+
+    def _main(self, content, bar=None):
+        f = panel(); b = vbox(f, (16, 6, 16, 14), 8)
+        scroll = QScrollArea(); scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        scroll.verticalScrollBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        scroll.horizontalScrollBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet(
+            f"QScrollArea{{background:transparent;border:0;}}"
+            f"QScrollBar:vertical{{background:{WELL.name()};width:10px;}}"
+            f"QScrollBar::handle:vertical{{background:{FBORD.name()};}}"
+            f"QScrollBar:horizontal{{background:{WELL.name()};height:10px;}}"
+            f"QScrollBar::handle:horizontal{{background:{FBORD.name()};}}"
+            "QScrollBar::add-line,QScrollBar::sub-line{height:0;}")
+        inner = QWidget(); inner.setStyleSheet("background:transparent;")
+        # Reserve the 10px vertical scrollbar: offscreen and first-show
+        # layouts otherwise put right-aligned text under it.
+        ib = vbox(inner, (0, 0, 12, 0), 6)
+        for w in content:
+            ib.addWidget(w) if isinstance(w, QWidget) else ib.addLayout(w)
+        ib.addStretch(1)
+        scroll.setWidget(inner)
+        b.addWidget(scroll, 1)
+        if bar is not None:
+            b.addWidget(bar)
+        return f
+
+    def _page(self):
+        return {"card": self._card, "tracks": self._tracks,
+                "convert": self._convert, "convert_review": self._convert_review,
+                "review": self._review, "working": self._working,
+                "done": self._done, "graffiti": self._graffiti,
+                "backups": self._backups, "recovery": self._recovery,
+                "rename": self._rename,
+                "about": self._about, "about_windows": self._about_windows,
+                "about_troubleshooting": self._about_troubleshooting}[self.page]()
+
+    # -------------------------------------------------------------- card
+    def _choose_folder(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "Choose your SD card or Encore folder")
+        if not chosen:
+            return
+        self._close_zip(); self.plan = None; self.repair = None
+        self.queue = {}; self.sel_track = None; self.sel_change = None
+        try:
+            self.layout = detect_layout(chosen, self.library_base)
+            self.refusal = ""
+        except Refusal as exc:
+            self.layout = None; self.refusal = str(exc)
+        self.page = "card"; self.render()
+
+    def _check_again(self):
+        """Re-detect, not just re-render: the old-folder pause, a pulled
+        card and a different card at the same path are all cached in the
+        Layout, so a repaint would keep refusing a sorted card."""
+        if self.layout is None:
+            return self.render()
+        game = self.layout.game_dir
+        self._close_zip(); self.plan = None; self.repair = None; self.queue = {}
+        try:
+            self.layout = detect_layout(game, self.library_base)
+            self.refusal = ""
+        except Refusal as exc:
+            self.layout = None; self.refusal = str(exc)
+        self.page = "card"; self.render()
+
+    def _card(self):
+        return self._card_first() if self.layout is None else self._card_checklist()
+
+    def _card_first(self):
+        rows = [section("Choose your Switch SD card"),
+                L("Studio works with one card at a time. It reads first and "
+                  "changes nothing until you approve a list of files.",
+                  13.5, DIM, wrap=True)]
+        pick = Row(sel=True, seed=3, on_click=self._choose_folder, min_h=52,
+                   name="Choose a folder",
+                   desc="The SD card itself, its switch folder, or "
+                        "switch/jsrf-encore. Existing Encore folder only.")
+        ic = QLabel(); ic.setPixmap(icon_pm("folder", INK, 20))
+        ic.setStyleSheet("background:transparent;")
+        pick.box.addWidget(ic)
+        col = vbox(spacing=1)
+        col.addWidget(L("CHOOSE A FOLDER", 14, INK, 800))
+        col.addWidget(L("The SD card itself, its switch folder, or "
+                        "switch/jsrf-encore. Studio does not scan your drives.",
+                        12, SEL_SUB, wrap=True))
+        pick.box.addLayout(col, 1)
+        pick.box.addWidget(Chip("Existing Encore folder only", "ok", "card"))
+        rows.append(pick)
+        if self.refusal:
+            rows.append(banner("c", "That folder can't be used", self.refusal))
+        rows.append(section("Before anything changes"))
+        cards = [("1 · Read", "Studio looks at the card and lists what it "
+                  "finds. Reading changes nothing."),
+                 ("2 · Review", "Every change shows its exact files and space "
+                  "first. Nothing is written until you press the yellow button."),
+                 ("3 · Copies first", "Any file Studio will replace or remove "
+                  "is copied to this PC before the card changes."),
+                 ("4 · Undo", "Your latest change can be undone from Backups, "
+                  "and undo can refuse if files no longer match. Undo never "
+                  "touches your saves.")]
+        for i in (0, 2):
+            pair = QWidget(); pb = hbox(pair, spacing=12)
+            for title, body in cards[i:i + 2]:
+                c = card_box(title, body); pb.addWidget(c, 1)
+            rows.append(pair)
+        bar = actionbar(Btn("Choose folder…", "primary", "arrow",
+                            on_click=self._choose_folder),
+                        "Studio writes nothing to the card to recognise it. "
+                        "No fresh install: an existing Encore folder only.")
+        rail = help_rail("Which card?", [
+            "Pick the SD card from your Switch, its <b>switch</b> folder, or "
+            "<b>switch/jsrf-encore</b>. Studio does not scan drives or guess.",
+            "If two cards are in, pick one. Studio works with one card at a "
+            "time and shows its folder and free space at the top of every screen.",
+            "<b>Nothing chosen yet?</b> Graffiti prep and About &amp; Help "
+            "work without a card. Tracks need a folder first."])
+        return [], self._main(rows, bar), rail
+
+    def _card_checklist(self):
+        layout = self.layout
+        try:
+            lines = checklist(layout)
+        except Exception as exc:
+            lines = []; self.error = str(exc)
+        titles = {"folder": "Switch SD card", "old_folder": "Old jsrf-unleashed folder",
+                  "nro": "Encore app", "second_nro": "Extra NRO",
+                  "own_game": "Your game files", "media": "Media folder",
+                  "free_space": "Free space", "tracks": "Custom tracks folder",
+                  "track_health": "Track health"}
+        rows = [section("Card checklist", "Read just now · nothing was changed")]
+        if layout.old_folder is not None:
+            # Board A4, core wording: Studio waits, Encore does the move.
+            rows.append(banner(
+                "red", "Paused until the old folder is sorted",
+                (layout.staging_refusal or "") + " Card changes are paused "
+                "on every tab. Reading, converting into your library and "
+                "graffiti prep still work. Studio will not rename, move or "
+                "merge either folder. Safely remove the card, start Encore "
+                "once on the Switch, then put the card back and press Check "
+                "again; Studio does not look again on its own."))
+        try:
+            summary = manifest_summary(layout.game_dir)
+        except Exception as exc:
+            summary = None; self.error = str(exc)
+        try:
+            unpack = unpack_note(layout)
+        except Exception:
+            unpack = None
+        for line in lines:
+            if line.id == "free_space":
+                continue
+            sel = line.id == self.sel_check
+            row = Row(sel=sel, seed=4,
+                      on_click=lambda i=line.id: (setattr(self, "sel_check", i),
+                                                  self.render()),
+                      name=titles.get(line.id, line.title),
+                      desc=f"{line.status}. {line.detail}")
+            chip = {"pass": Chip("Found", "ok"), "warning": Chip("Unknown", "warn"),
+                    "fail": Chip("Not found", "bad")}[line.status]
+            chip.setFixedWidth(104); row.box.addWidget(chip)
+            col = vbox(spacing=1)
+            col.addWidget(L(titles.get(line.id, line.title), 14,
+                            INK if sel else W, 700))
+            detail = line.detail
+            if line.id == "folder":
+                detail += f"  {layout.game_dir}"
+            col.addWidget(L(detail, 12, SEL_SUB if sel else DIM2, wrap=True))
+            row.box.addLayout(col, 1)
+            if line.id == "tracks":
+                if not layout.custom_tracks.is_dir():
+                    row.box.addWidget(Btn("Create it…", icon="plus", small=True,
+                                          on_click=self._repair_review))
+                else:
+                    row.box.addWidget(Btn("Open Tracks", small=True,
+                                          on_click=lambda: self.go("tracks")))
+            rows.append(row)
+            if line.id == "folder":
+                erow = Row(); c = Chip("Found", "ok"); c.setFixedWidth(104)
+                erow.box.addWidget(c)
+                ecol = vbox(spacing=1)
+                ecol.addWidget(L("Encore folder", 14, W, 700))
+                ecol.addWidget(L("switch/jsrf-encore", 12, DIM2))
+                erow.box.addLayout(ecol, 1); rows.append(erow)
+        if layout.old_folder is None:
+            row = Row()
+            c = Chip("Not there", "ok"); c.setFixedWidth(104); row.box.addWidget(c)
+            col = vbox(spacing=1)
+            col.addWidget(L("Old jsrf-unleashed folder", 14, W, 700))
+            col.addWidget(L("Not on this card, so nothing to sort out.", 12, DIM2))
+            row.box.addLayout(col, 1); rows.append(row)
+        rows.append(section("Encore's own files",
+                            "package list · integrity only"))
+        if summary is None:
+            rows.append(note("The package list could not be read just now. "
+                             "Your game was not read."))
+        else:
+            chip = {"matched": Chip("Matches", "ok"),
+                    "differences": Chip("Unknown", "warn"),
+                    "missing": Chip("Unknown", "warn"),
+                    "invalid": Chip("Can't read", "bad")}[summary.state]
+            head = QWidget(); hb = hbox(head, spacing=12)
+            hb.addWidget(chip)
+            col = vbox(spacing=2)
+            title = {"matched": "Every listed file matches its package",
+                     "differences": "Some files differ from the package list",
+                     "missing": "No package list to check against",
+                     "invalid": "The package list can't be believed"}[summary.state]
+            col.addWidget(L(title + (f"  ·  {summary.version}"
+                                     if summary.version else ""),
+                            14, W, 700, wrap=True))
+            col.addWidget(L(summary.detail, 12.5, DIM, wrap=True))
+            if summary.result is not None:
+                counts = summary.counts
+                col.addWidget(note(
+                    " · ".join(f"{counts[k]} {label}" for k, label in
+                               (("matched", "matched"), ("missing", "missing"),
+                                ("changed", "changed"),
+                                ("expected_changes", "expected changes"),
+                                ("extra", "extra"), ("refused", "refused")))
+                    + ". Unknown is not broken: it can just mean a newer or "
+                      "older Encore. Studio never reads or hashes your game, "
+                      "and this proves integrity only, not where the package "
+                      "came from."))
+            hb.addLayout(col, 1); rows.append(head)
+            shown = [r for r in summary.rows() if r[0] != "matched"]
+            if shown:
+                words = {"missing": ("−", RED, "Missing"),
+                         "changed": ("~", Y1, "Changed"),
+                         "refused": ("×", RED, "Refused"),
+                         "expected_changes": ("·", DIM, "Expected change"),
+                         "extra": ("+", C1, "Extra")}
+                rows.append(self._table([(
+                    "Files that are not a plain match",
+                    [(words[b][0], words[b][1], path,
+                      f"{words[b][2]}. {detail}", "-")
+                     for b, path, detail in shown])]))
+                rows.append(note("Studio will not fix, delete or rename these "
+                                 "for you. Each line is what the package list "
+                                 "says against what is here; extra and "
+                                 "expected changes are information, not "
+                                 "corruption."))
+        if unpack is not None and unpack.state == "one_image":
+            rows.append(banner(
+                "y", "One disc image: an estimate, not a requirement",
+                unpack.detail + " Studio does not unpack your game and "
+                "never reads it; names and sizes only."))
+        rows.append(section("Space"))
+        for name, path in (("Card", layout.switch_dir), ("This PC", self.library_dir)):
+            free, total = free_of(path)
+            w = QWidget(); b = hbox(w, spacing=14); b.setContentsMargins(0, 5, 0, 5)
+            lab = L(name, 13.5, W, 600); lab.setFixedWidth(96); b.addWidget(lab)
+            b.addWidget(Meter(1 - free / total if total else 0,
+                              label=f"{name}: {human_bytes(free)} free of "
+                                    f"{human_bytes(total)}"), 1)
+            txt = L(f"{human_bytes(free)} free of {human_bytes(total)}",
+                    13.5, W, wrap=True)
+            txt.setMinimumWidth(120); txt.setMaximumWidth(180); b.addWidget(txt)
+            rows.append(w)
+        bar = actionbar(Btn("Check again", icon="loop", on_click=self._check_again),
+                        Btn("Choose another folder…", icon="folder",
+                            on_click=self._choose_folder), None,
+                        Btn("Go to Tracks", "primary", "arrow",
+                            on_click=lambda: self.go("tracks")))
+        picked = next((x for x in lines if x.id == self.sel_check), None)
+        if self.sel_check == "nro" or picked is None:
+            rail = help_rail("Encore app", [
+                "<b>Found</b> means Studio saw it. "
+                + esc(summary.detail if summary else ""),
+                "It doesn't promise the game runs. Only your Switch can show that.",
+                "If a file doesn't match, Studio says <b>Unknown</b>, not "
+                "broken. Unknown can just mean a newer or older Encore than "
+                "Studio knows.",
+                "Version and file list come from the package list. Without "
+                "one, Studio shows no version."])
+        else:
+            rail = help_rail(titles.get(picked.id, picked.title),
+                             [esc(picked.detail),
+                              "Reading changes nothing. Use Safely Remove "
+                              "Hardware before taking the card out."])
+        return [], self._main(rows, bar), rail
+
+    def _repair_review(self):
+        try:
+            self.repair = plan_missing_folder_repair(self.layout)
+        except Exception as exc:
+            return self.fail(exc)
+        self.plan = None; self.review_kind = ""; self.plan_back = "card"
+        self.go("review")
+
+    # ------------------------------------------------------------ tracks
+    def _entries(self):
+        if not self.layout:
+            return []
+        try:
+            return list_tracks(self.layout)
+        except Exception as exc:
+            self.error = str(exc); return []
+
+    def _toggle(self, entry):
+        want = "off" if entry.active_path is not None else "on"
+        if self.queue.get(entry.name) == want:
+            self.queue.pop(entry.name)
+        elif entry.state in ("active", "unmanaged", "disabled"):
+            self.queue[entry.name] = want
+        self.sel_track = entry.name; self.render()
+
+    def _track_row(self, entry):
+        sel = entry.name == self.sel_track
+        row = Row(sel=sel, seed=3,
+                  on_click=lambda n=entry.name: (setattr(self, "sel_track", n),
+                                                 self.render()),
+                  name=entry.name, desc=entry.reason)
+        on = entry.active_path is not None
+        if entry.name in self.queue:
+            on = self.queue[entry.name] == "on"
+        tog = Toggle(on, sel, on_click=lambda e=entry: self._toggle(e),
+                     label=entry.name,
+                     desc=("Waiting in the queue; nothing is written until "
+                           "Review." if entry.name in self.queue else
+                           "Turn on to copy it to the card, off to remove "
+                           "only the card copy. Review comes first."))
+        tog.setEnabled(entry.state in ("active", "unmanaged", "disabled"))
+        row.box.addWidget(tog)
+        checked = verify_adx(entry.path)
+        col = vbox(spacing=1)
+        col.addWidget(elide(entry.name, 14, INK if sel else W, 700))
+        if entry.state == "drift" or not checked.ok:
+            # Board B2: the problem in words on the row, not colour alone.
+            col.addWidget(L(entry.reason, 12, SEL_SUB if sel else DIM2,
+                            wrap=True))
+        row.box.addLayout(col, 1)
+        t = L(dur(checked.info.duration_seconds if checked.info else None),
+              13.5, INK if sel else W, 600)
+        t.setFixedWidth(56); row.box.addWidget(t)
+        if entry.state == "drift":
+            row.box.addWidget(Chip("Changed on card", "warn"))
+        elif checked.ok:
+            row.box.addWidget(Chip("Checks out", "ok"))
+        else:
+            row.box.addWidget(Chip("Invalid", "bad"))
+        if self.width() >= 1050:
+            # Below the breakpoint the section heading and help rail carry
+            # where/size; keeping both columns clips the whole list.
+            where = {"active": Chip("On card · on this PC", "mute", "card"),
+                     "disabled": Chip("Only on this PC", "mute", "pc"),
+                     "unmanaged": Chip("Not from this PC", "pink", "info"),
+                     "drift": Chip("Card + PC differ", "warn", "card")}[entry.state]
+            row.box.addWidget(where)
+            s = L(human_bytes(entry.size), 13, INK if sel else DIM2,
+                  700 if sel else 500, align=Qt.AlignmentFlag.AlignRight)
+            s.setFixedWidth(72); row.box.addWidget(s)
+        return row
+
+    def _tracks(self):
+        sub = [self._jump(["All", "On the card", "Only on this PC",
+                           "Not from this PC"], self.jump,
+                          lambda i: (setattr(self, "jump", i), self.render()))]
+        if not self.layout:
+            main = self._main([section("On the card"),
+                               empty_box("No folder chosen yet",
+                                         "There is nothing to list and no "
+                                         "card has been touched. Choose your "
+                                         "SD card or Encore folder first; "
+                                         "Studio reads before it changes "
+                                         "anything.")],
+                              actionbar(Btn("Choose folder…", "primary", "arrow",
+                                            on_click=self._choose_folder)))
+            return sub, main, help_rail("Tracks", [
+                "Your tracks are kept on this PC. Turning one on copies it "
+                "to the card. Turning it off removes only the card copy."])
+        entries = self._entries()
+        if self.sel_track is None and entries:
+            self.sel_track = entries[0].name
+        count = sum(1 for e in entries if e.active_path is not None
+                    and is_listable_adx(e.active_path))
+        join = Btn("Join songs…", icon="join", desc=JOINED_TRACKS_GATED)
+        join.setEnabled(False)
+        tool_btns = [Btn("Convert a song…", icon="plus",
+                         on_click=lambda: self.go("convert")), join,
+                     Btn("Import files…", icon="folder",
+                         on_click=self._import_adx),
+                     Btn("Import zip…", icon="copy", on_click=self._import_zip,
+                         focus_id="btn:import-zip",
+                         desc="A zip of individual ADX tracks, imported whole "
+                              "or not at all into your library, behind Review. "
+                              "No partial import, and the zip is never copied "
+                              "to the card.")]
+        search = self._f_search = field(self.search, "Find a track", 240,
+                                        name="Find a track")
+        search.setAccessibleDescription(
+            "Type part of a name and press Enter. Clear it to see everything.")
+        search.returnPressed.connect(
+            lambda: (setattr(self, "search", search.text()), self.render()))
+        tools = QWidget()
+        if self.width() < 1050:
+            # Five controls in one row clip at the 900px minimum; same
+            # controls, wrapped, nothing hidden behind a sideways scroll.
+            tb = vbox(tools, (0, 8, 0, 0), 8)
+            for pair in (tool_btns[:2], tool_btns[2:]):
+                line = QWidget(); lb = hbox(line, spacing=10)
+                for btn in pair:
+                    lb.addWidget(btn)
+                lb.addStretch(1); tb.addWidget(line)
+            tb.addWidget(search)
+        else:
+            tb = hbox(tools, spacing=10)
+            tb.setContentsMargins(0, 8, 0, 0)
+            for btn in tool_btns:
+                tb.addWidget(btn)
+            tb.addStretch(1); tb.addWidget(search)
+        rows = [tools,
+                L("Your tracks are kept on this PC. Turning one on copies it "
+                  "to the card. Turning it off removes only the card copy. "
+                  "Joined tracks are not available in this version.",
+                  12.5, DIM2, wrap=True)]
+        # Listable, not Studio-strict: a mono track takes a place and
+        # must not be told it takes none. Strict health is on the row.
+        invalid = [e for e in entries if e.active_path is not None
+                   and not is_listable_adx(e.active_path)]
+        drifted = [e for e in entries if e.state == "drift"]
+        hand = [e for e in entries if e.state == "unmanaged"]
+        if self.layout.staging_refusal:
+            rows.append(banner("red", "Card changes are paused",
+                               self.layout.staging_refusal))
+        elif self._needs_attention:
+            rows.append(banner("red", "A change stopped partway",
+                               "Card changes are paused until you look at "
+                               "Backups. Studio has written nothing on its "
+                               "own, and it will not guess."))
+        if count > MAX_ACTIVE_TRACKS:
+            rows.append(banner(
+                "red", f"{count} tracks on the card, Encore lists "
+                       f"{MAX_ACTIVE_TRACKS}",
+                f"Which ones Encore lists past {MAX_ACTIVE_TRACKS} follows "
+                "arbitrary FAT directory order, not the alphabet, so it is "
+                f"not predictable. Turn at least {count - MAX_ACTIVE_TRACKS} "
+                "off to be sure every track shows up. Invalid .adx files "
+                "and sidecars take no place."))
+        elif count == MAX_ACTIVE_TRACKS:
+            rows.append(banner(
+                "y", f"The card is full at {MAX_ACTIVE_TRACKS}",
+                "One more valid track would push something out of the list "
+                "unpredictably. Turning one off in the same change can make "
+                "room for another; the queue is checked on the result."))
+        if invalid:
+            rows.append(note(
+                f"{len(invalid)} invalid .adx file(s) on the card take no "
+                "place and Encore skips them: "
+                + ", ".join(e.name for e in invalid)
+                + ". Studio leaves them alone unless you name one; an "
+                  "invalid or overlong hand-placed name can still be renamed."))
+        if drifted:
+            rows.append(note(
+                f"{len(drifted)} track(s) changed on the card: "
+                + ", ".join(e.name for e in drifted)
+                + ". Studio will not overwrite either copy, and there is no "
+                  "keep-this-one button in this version; sort the copies out "
+                  "by hand, then check again."))
+        if hand:
+            keep = QWidget(); kb = hbox(keep, spacing=10)
+            kb.addWidget(note(
+                f"{len(hand)} track(s) are on the card only, put there by "
+                "hand or by Studio on another computer. Studio leaves them "
+                "alone unless you choose."), 1)
+            kb.addWidget(Btn("Keep all in my library…", icon="copy", small=True,
+                             focus_id="btn:adopt-all",
+                             desc="Copy every card-only track into this PC "
+                                  "library, behind Review. The card copies "
+                                  "are untouched.",
+                             on_click=lambda: self._plan(
+                                 lambda: plan_adopt_unmanaged(self.layout),
+                                 "tracks")))
+            rows.append(keep)
+        shown = [e for e in entries if self.search.lower() in e.name.lower()]
+        on_card = [e for e in shown if e.active_path is not None]
+        only_pc = [e for e in shown if e.active_path is None]
+        if self.jump == "Only on this PC":
+            on_card = []
+        if self.jump == "On the card":
+            only_pc = []
+        if self.jump == "Not from this PC":
+            on_card = [e for e in on_card if e.state == "unmanaged"]; only_pc = []
+        if not entries:
+            rows.append(empty_box(
+                "No tracks yet, on the card or this PC",
+                "Import a finished ADX, or convert a song from your own "
+                "music. It lands in your library on this PC first; turning "
+                "it on copies it to the card, behind Review. Nothing has "
+                "been written."))
+        elif self.search and not shown:
+            rows.append(empty_box(
+                f'Nothing matches "{self.search}"',
+                "No track was hidden or changed by searching. Clear the "
+                "search box and press Enter to see everything again."))
+        elif not on_card and not only_pc:
+            rows.append(empty_box(
+                f"Nothing under {self.jump}",
+                "This view is empty, the library is not. Choose All above "
+                "to see every track Studio can see."))
+        else:
+            rows.append(section("On the card", right_widget=SegBar(count))
+                        if self.width() >= 1050 else
+                        section("On the card",
+                                f"{count} of {MAX_ACTIVE_TRACKS} places used"))
+            rows += [self._track_row(e) for e in on_card] or [empty_box(
+                "No tracks on the card in this view",
+                f"{count} of {MAX_ACTIVE_TRACKS} places are used. Turn a "
+                "library track on and review the change to copy it over.")]
+            rows.append(section("Only on this PC",
+                                "off: kept in your library, not on the card"))
+            rows += [self._track_row(e) for e in only_pc] or [empty_box(
+                "Nothing only on this PC in this view",
+                "Everything Studio can see here is already on the card, "
+                "or the view above is narrowing the list.")]
+        bar = None
+        if self.queue:
+            desc = " · ".join(f"Turn {v} {n}" for n, v in self.queue.items())
+            bar = actionbar(Chip(f"{len(self.queue)} changes waiting", "y"),
+                            desc if self.width() >= 1050 else None,
+                            Btn("CLEAR", "ghost",
+                                on_click=lambda: (self.queue.clear(), self.render())),
+                            Btn("Review changes", "primary", "arrow",
+                                on_click=self._review_queue))
+        entry = next((e for e in entries if e.name == self.sel_track), None)
+        if entry is None:
+            rail = help_rail("Tracks", [
+                f"<b>{count} of {MAX_ACTIVE_TRACKS}</b> valid tracks on the "
+                "card. Only valid, listable ADX counts toward the 64.",
+                JOINED_TRACKS_GATED])
+        else:
+            extra = QWidget(); eb = vbox(extra, spacing=8)
+            pair = QWidget()
+            # Side by side these force the 260px rail wider than itself
+            # and clip its text; stack them below the breakpoint.
+            pb = (hbox(pair, spacing=8) if self.width() >= 1050
+                  else vbox(pair, spacing=8))
+            pb.addWidget(Btn("Show in folder", icon="folder", small=True,
+                             on_click=lambda e=entry: QDesktopServices.openUrl(
+                                 QUrl.fromLocalFile(str(e.path.parent)))))
+            pb.addWidget(Btn("Rename…", small=True, focus_id="btn:rename",
+                             desc="Rename this track everywhere it exists, "
+                                  "behind Review. Encore remembers a track "
+                                  "by name, so a renamed track has to be "
+                                  "picked again there.",
+                             on_click=lambda e=entry: self._open_rename(e)))
+            pb.addStretch(1); eb.addWidget(pair)
+            if entry.state == "unmanaged":
+                eb.addWidget(Btn("Keep in my library…", icon="copy", small=True,
+                                 focus_id="btn:adopt-one",
+                                 desc="Copy this card-only track into this PC "
+                                      "library, behind Review. The card copy "
+                                      "is untouched.",
+                                 on_click=lambda e=entry: self._plan(
+                                     lambda: plan_adopt_unmanaged(
+                                         self.layout, [e.name]), "tracks")),
+                             0, Qt.AlignmentFlag.AlignLeft)
+            if entry.library_path is not None:
+                eb.addWidget(Btn("Remove from library…", small=True,
+                                 on_click=lambda e=entry: self._plan(
+                                     lambda: plan_remove_library_tracks(
+                                         self.layout, [e.name]), "tracks")),
+                             0, Qt.AlignmentFlag.AlignLeft)
+            rail = help_rail(entry.name, [
+                f"<b>In the game it's called {esc(Path(entry.name).stem)}.</b> "
+                "The file name is the name you see, so keep it readable.",
+                esc(entry.reason),
+                "Studio checks the ADX header, not loop points: it has no "
+                "verified loop header layout, so no Loops or Plays once "
+                "claim is made for a file already here.",
+                "If you picked this track for an area's soundtrack in "
+                "Encore, Encore remembers it by name."], extra)
+        return sub, self._main(rows, bar), rail
+
+    def _plan(self, make, back, kind=""):
+        try:
+            self.plan = make(); self.repair = None; self.review_kind = kind
+        except Exception as exc:
+            return self.fail(exc)
+        self.plan_back = back; self.go("review")
+
+    def _review_queue(self):
+        # One journalled change for the whole queue, disables first, so
+        # turning one off can make room for another at 64.
+        enable = [n for n, v in self.queue.items() if v == "on"]
+        disable = [n for n, v in self.queue.items() if v == "off"]
+        self._plan(lambda: plan_track_changes(self.layout, enable=enable,
+                                              disable=disable), "tracks")
+
+    def _import_zip(self):
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Choose a zip of ADX tracks", "", "Zip of ADX tracks (*.zip)")
+        if picked:
+            self._prepare_zip(picked)
+
+    def _prepare_zip(self, picked):
+        try:
+            self._close_zip()
+            self.zip_import = prepare_zip_track_import(
+                self.layout, picked, destination="library")
+        except Exception as exc:
+            return self.fail(exc)
+        self.zip_name = Path(picked).name
+        self.plan = self.zip_import.plan; self.repair = None
+        self.review_kind = "zip"; self.plan_back = "tracks"
+        self.go("review")
+
+    def _open_rename(self, entry):
+        self.rename_for = entry.name; self.rename_name = entry.name
+        self.go("rename")
+
+    def _rename(self):
+        sub = [self._stepbar("Back to Tracks", "tracks",
+                             ["Choose", "Review", "Working", "Done"], 1)]
+        entry = next((e for e in self._entries()
+                      if e.name == self.rename_for), None)
+        if entry is None:
+            return (sub, self._main([empty_box(
+                        "That track is not here any more",
+                        "Nothing was renamed. Go back to Tracks and pick a "
+                        "track Studio can still see.")],
+                        actionbar(Btn("Back", icon="undo",
+                                      on_click=lambda: self.go("tracks")))),
+                    help_rail("Rename", ["Reading changes nothing."]))
+        self._f_rename = field(self.rename_name, name="New file name")
+        self._f_rename.setAccessibleDescription(
+            "The whole file name, including .adx. At most 95 bytes. A name "
+            "Windows or the card would treat as another track is refused.")
+        count = note("")
+        def recount(text):
+            count.setText(f"{len(text.encode())} of 95 bytes, including .adx. "
+                          "Checked by the core name rules at Review.")
+        recount(self.rename_name)
+        self._f_rename.textChanged.connect(recount)
+        where = {"active": "On the card and in your library: both copies move "
+                           "together.",
+                 "disabled": "Only on this PC: nothing is written to the card.",
+                 "unmanaged": "On the card only: it stays card-only.",
+                 "drift": "Changed on the card: the core will refuse until "
+                          "the two copies are sorted out by hand."}[entry.state]
+        rows = [section("Rename a track"),
+                L(entry.name, 14.5, W, 700, wrap=True),
+                L(where + " New copies are written and checked first, then "
+                  "the old name goes, with a copy kept on this PC, so undo "
+                  "can put the old shape back. A case-only or Unicode-only "
+                  "change is refused, because a card may see it as the same "
+                  "name.", 13.5, DIM, wrap=True),
+                lbl("New file name"), self._f_rename, count,
+                note("If you picked this track for an area's soundtrack in "
+                     "Encore, Encore remembers it by name, so a renamed "
+                     "track has to be picked again there. No suggested name "
+                     "is invented for you.")]
+        def review():
+            self.rename_name = self._f_rename.text().strip()
+            self._plan(lambda: plan_rename_track(self.layout, entry.name,
+                                                 self.rename_name), "tracks")
+        bar = actionbar(Btn("Back", icon="undo",
+                            on_click=lambda: self.go("tracks")), None,
+                        Btn("Review rename", "primary", "arrow",
+                            focus_id="btn:review-rename", on_click=review))
+        return sub, self._main(rows, bar), help_rail("Rename", [
+            "The file name is the name you see in the game, so keep it "
+            "readable.",
+            "An invalid or overlong hand-placed name can be renamed; the "
+            "64 cap is checked on the result, so renaming one into a full "
+            "card can still refuse.",
+            esc(entry.reason)])
+
+    def _import_adx(self):
+        picked, _ = QFileDialog.getOpenFileNames(
+            self, "Choose finished ADX tracks", "", "ADX tracks (*.adx)")
+        if picked:
+            self._plan(lambda: plan_install_tracks(self.layout, picked,
+                                                   destination="library"),
+                       "tracks")
+
+    # ------------------------------------------------------------ review
+    def _table(self, groups):
+        f = panel(PANEL, TBORD); b = vbox(f, spacing=0)
+        head = QWidget(); head.setStyleSheet(f"background:{WELL.name()};")
+        hb = hbox(head, (10, 7, 10, 7), 10)
+        for text, width in (("", 26), ("FILE", -2), ("WHAT HAPPENS", -3), ("SIZE", 90)):
+            lab = L(text, 11, DIM2, 800, True, ls=.08,
+                    align=Qt.AlignmentFlag.AlignRight if text == "SIZE" else None)
+            if width > 0:
+                lab.setFixedWidth(width); hb.addWidget(lab)
+            else:
+                hb.addWidget(lab, -width)
+        b.addWidget(head)
+        for title, items in groups:
+            if not items:
+                continue
+            g = QWidget(); g.setStyleSheet(f"background:{WELL.name()};")
+            gb = hbox(g, (10, 6, 10, 6))
+            gb.addWidget(L(title.upper(), 11.5, C1, 900, True, ls=.1, wrap=True))
+            b.addWidget(g)
+            for sym, color, name, what, size in items:
+                w = QWidget(); wb = hbox(w, (10, 6, 10, 6), 10)
+                s = L(sym, 14, color, 900); s.setFixedWidth(26); wb.addWidget(s)
+                n = L(name, 12.5, W, mono=True, wrap=True)
+                n.setMinimumWidth(150); n.setToolTip(name)
+                wb.addWidget(n, 2); wb.addWidget(L(what, 13.5, W, wrap=True), 3)
+                z = L(size, 13.5, W, align=Qt.AlignmentFlag.AlignRight)
+                z.setFixedWidth(90); wb.addWidget(z)
+                b.addWidget(w)
+        return f
+
+    def _space_grid(self, plan):
+        f = panel(PANEL, TBORD); b = vbox(f, spacing=0)
+        rows = [("SPACE", "FREE NOW", "NEEDED AT THE BUSIEST MOMENT", "LEFT AT THAT MOMENT"),
+                ("Card", human_bytes(plan.card_free_bytes),
+                 human_bytes(plan.card_byte_cost),
+                 human_bytes(max(0, plan.card_free_bytes - plan.card_byte_cost))),
+                ("This PC", human_bytes(plan.library_free_bytes),
+                 human_bytes(plan.library_byte_cost),
+                 human_bytes(max(0, plan.library_free_bytes - plan.library_byte_cost)))]
+        for i, cells in enumerate(rows):
+            w = QWidget()
+            if i == 0:
+                w.setStyleSheet(f"background:{WELL.name()};")
+            wb = hbox(w, (10, 7, 10, 7), 10)
+            for j, c in enumerate(cells):
+                lab = (L(c, 11, DIM2, 800, True, ls=.08) if i == 0
+                       else L(c, 13, W, 600 if j == 0 else 500))
+                if j == 0:
+                    lab.setFixedWidth(140); wb.addWidget(lab)
+                else:
+                    wb.addWidget(lab, 1)
+            b.addWidget(w)
+        return f
+
+    def _review(self):
+        back = self.plan_back
+        sub = [self._stepbar(f"Back to {back.title()}", back,
+                             ["Choose", "Review", "Working", "Done"], 2)]
+        rail = help_rail("Review", [
+            "Every change in Studio stops here first. You see each file on "
+            "the card and on this PC, and the space each needs at the "
+            "busiest moment.",
+            "<b>Why two copies at once?</b> New files are written beside "
+            "the old ones, checked, and only then swapped in. So the card "
+            "briefly needs room for both.",
+            "Any file Studio will replace or remove is copied to this PC "
+            "before the card changes. Backups are per change, not a full "
+            "restore point."])
+        head = L("<b>Nothing has been written yet.</b> This is every file "
+                 "the change will touch.", 14.5, W, wrap=True)
+        head.setTextFormat(Qt.TextFormat.RichText)
+        if self.repair is not None:
+            plan = self.repair
+            items = [("+", C1, f"switch/jsrf-encore/{n}",
+                      "Created empty inside your existing Encore folder. "
+                      "No file is written, so there is no backup and no undo.",
+                      "-") for n in plan.folders]
+            rows = [head, self._table([("On the card", items)]),
+                    L(plan.summary(), 13.5, DIM, wrap=True)]
+            primary = Btn("Create the folder", "primary", "arrow",
+                          on_click=self._apply)
+            primary.setEnabled(plan.ok and bool(plan.folders))
+            return sub, self._main(rows, actionbar(
+                Btn("Back", icon="undo", on_click=lambda: self.go(back)),
+                "Checked again the moment you press the button: if anything "
+                "changed, nothing is written.", primary)), rail
+        if self.plan is None:
+            return sub, self._main([head, empty_box(
+                "Nothing to review",
+                "No change was planned, so nothing will be written. Go "
+                "back and choose something first.")], actionbar(
+                Btn("Back", icon="undo", on_click=lambda: self.go(back)))), rail
+        plan = self.plan
+        if self.review_kind == "zip" and self.zip_import is not None \
+                and not self.zip_import.report.ok:
+            report = self.zip_import.report
+            refused = {}
+            for r in report.refusals:
+                refused.setdefault(r.entry, []).append(r.reason)
+            items = [("×", RED, name, "Refused: " + "; ".join(reasons) + ".", "-")
+                     for name, reasons in refused.items()]
+            items += [("·", DIM, name,
+                       "Not imported either, and not checked as a track: a "
+                       "zip is imported whole or not at all, so Studio does "
+                       "not call this one usable.", "-")
+                      for name in report.entries if name not in refused]
+            rows = [L(f"Import {self.zip_name} · {len(report.entries)} "
+                      "entries · nothing has been written yet.",
+                      14.5, W, wrap=True),
+                    banner("red", "This zip is refused whole",
+                           "Nothing was extracted and no track was imported. "
+                           "There is no partial import in this version, so "
+                           "there is no import-the-rest button to offer. Fix "
+                           "the zip and choose it again."),
+                    self._table([("Entry in the zip", items)]),
+                    note("Unchanged: the zip, your card, your library.")]
+            primary = Btn("Import this zip", "primary", "arrow")
+            primary.setEnabled(False)
+            return sub, self._main(rows, actionbar(
+                Btn("Back", icon="undo", on_click=lambda: self.go(back)),
+                "Every refusal is named. Nothing was written.", primary)), \
+                help_rail("Why some files were refused", [
+                    "A zip can hold names that would land outside the tracks "
+                    "folder, names Windows changes behind your back, code, "
+                    "links, a graffiti pack or a joined recipe. Studio "
+                    "refuses those by name, and one refusal refuses the zip.",
+                    "Graffiti pack import is not in this version; add PNG "
+                    "art individually in graffiti prep."])
+        if self.review_kind == "undo":
+            head = L("<b>Nothing has been written yet.</b> This is the exact "
+                     "undo the core planned, file by file. Your saves are "
+                     "not part of this.", 14.5, W, wrap=True)
+            head.setTextFormat(Qt.TextFormat.RichText)
+            rail = help_rail("Undo", [
+                "Undo puts back the files your latest finished change "
+                "touched, after this Review. It never touches your saves "
+                "or settings.",
+                "Checked again under the writer lock when you press the "
+                "button: the same change, the same card, the same files and "
+                "copies, or nothing is written.",
+                "<b>Can't undo</b> is shown here in words when a copy is "
+                "gone or changed, a record is damaged or unfinished, space "
+                "is short, or the card changed since. Per-change copies are "
+                "not a full restore point."])
+        elif self.review_kind == "zip":
+            head = L(f"<b>Nothing has been written yet.</b> Import "
+                     f"{esc(self.zip_name)} whole into your library. The zip "
+                     "itself is never copied to the card, and one refused "
+                     "track refuses the whole zip.", 14.5, W, wrap=True)
+            head.setTextFormat(Qt.TextFormat.RichText)
+        what = {"add": ("+", C1, "Added. Copied, checked, then given its name."),
+                "remove": ("−", RED, "Removed. Copied to this PC first."),
+                "replace": ("~", Y1, "Replaced with the new version. The old "
+                                     "one is copied to this PC first.")}
+        def items(volume):
+            out = []
+            for o in plan.operations:
+                if o.volume != volume:
+                    continue
+                sym, color, text = what[o.kind]
+                size = human_bytes(o.source_size or o.existing_size)
+                if o.kind == "replace":
+                    size = f"{human_bytes(o.existing_size)} → {human_bytes(o.source_size)}"
+                out.append((sym, color, display_path(self.layout, o.target),
+                            text, size))
+            return out
+        copies = [("+", C1, f"Change copies › {display_path(self.layout, o.target)}",
+                   "A PC safety copy of the current version, made first."
+                   if self.review_kind == "undo" else
+                   "The current version, kept so Undo can put it back.",
+                   human_bytes(o.existing_size))
+                  for o in plan.operations if o.kind in ("replace", "remove")]
+        record = [("+", C1, "Change record",
+                   "What this change does, written on this PC. If it is "
+                   "interrupted, Studio stops and shows what it observed. "
+                   "It never finishes or rolls back on its own; Backups "
+                   "offers a choice only where the observed files prove "
+                   "the exact state.", "-")] \
+            if plan.operations else []
+        if not plan.operations and not plan.conflicts and not plan.refusals:
+            rows = [head, empty_box(
+                "Nothing to change",
+                "The core planned no file changes, so there is nothing to "
+                "approve and nothing will be written. Go back and choose "
+                "something first.")]
+            return sub, self._main(rows, actionbar(Btn(
+                "Back", icon="undo", on_click=lambda: self.go(back)))), rail
+        rows = [head]
+        if plan.operations:
+            rows.append(self._table([
+                (f"On the card · {len(items('card'))} changes", items("card")),
+                ("On this PC", items("library")),
+                ("On this PC · copies made first", copies),
+                ("Studio's record · this PC only", record)]))
+        rows.append(L(plan.summary(self.layout), 12.5, DIM2, wrap=True))
+        for text in plan.conflicts + plan.refusals:
+            rows.append(banner("red", "This change is refused", text))
+        if plan.operations:
+            rows.append(self._space_grid(plan))
+        n = len(plan.operations)
+        verb = "Undo" if self.review_kind == "undo" else "Make"
+        primary = Btn(f"{verb} this change" if n == 1
+                      else f"{verb} these {n} changes",
+                      "primary", "arrow", on_click=self._apply,
+                      focus_id="btn:apply-review")
+        primary.setEnabled(plan.ok and bool(n))
+        return sub, self._main(rows, actionbar(
+            Btn("Back", icon="undo", on_click=lambda: self.go(back)),
+            "Checked again the moment you press the button: if anything "
+            "changed, nothing is written.", primary)), rail
+
+    def _apply(self):
+        layout, plan, repair = self.layout, self.plan, self.repair
+        kind, zip_import = self.review_kind, self.zip_import
+        if repair is not None:
+            def on_ok(made):
+                self.done_text = ("Created " + ", ".join(made) + " inside "
+                                  "your existing Encore folder. Nothing "
+                                  "else was changed. No file was written, so "
+                                  "there is no undo for it.")
+                self.done_title = "CREATED"; self.done_undo = False
+                self.repair = None; self.go("done")
+            return self._start_work(
+                "Creating the folder",
+                lambda: apply_missing_folder_repair(layout, repair), on_ok,
+                self.plan_back, ["Choose", "Review", "Working", "Done"])
+
+        def on_ok(result):
+            self.done_text = (result.description + ". Files: "
+                              + ", ".join(result.files) + ".")
+            self.done_title = "WRITTEN"
+            self.done_undo = kind != "undo"
+            names = {o.target.name for o in plan.operations}
+            self.queue = {n: v for n, v in self.queue.items()
+                          if n not in names}
+            self.plan = None; self.review_kind = ""; self.zip_import = None
+            self.go("done")
+
+        if kind == "undo":
+            # apply_undo_plan reports no step counts, so no counts are shown.
+            return self._start_work(
+                "Undoing the latest change",
+                lambda: apply_undo_plan(layout, plan), on_ok, self.plan_back,
+                ["Choose", "Review", "Working", "Done"])
+
+        def run(emit):
+            try:
+                return apply_plan(
+                    layout, plan,
+                    progress_callback=lambda phase, done, total:
+                        emit((phase, done, total)))
+            finally:
+                if zip_import is not None:
+                    zip_import.close()  # scratch ends with the apply
+
+        self._start_work("Making the change", run, on_ok, self.plan_back,
+                         ["Choose", "Review", "Working", "Done"],
+                         progress_kind="steps",
+                         progress_total=len(plan.operations))
+
+    def _working(self):
+        work = self._work or {"heading": "Working",
+                              "steps": ["Choose", "Review", "Working", "Done"],
+                              "warn_title": "Leave the card in", "warn": ""}
+        sub = [self._stepbar("Working", self.plan_back, work["steps"], 3)]
+        if not self.busy:  # never animate progress for work that is not on
+            rows = [empty_box("Nothing is running",
+                              "This screen only shows progress while Studio "
+                              "is really writing. Go back and review a "
+                              "change first.")]
+            return (sub, self._main(rows, actionbar(Btn(
+                        "Back", icon="undo",
+                        on_click=lambda: self.go(self.plan_back)))),
+                    help_rail("What's happening", ["Nothing, at the moment."]))
+        kind = work.get("progress_kind")
+        self._p_cancel = None
+        if kind == "steps":
+            total = work.get("progress_total", 0)
+            self._p_bar = progress_bar(f"0 of {total} recorded steps done")
+            self._p_text = note(
+                f"Copies first, checked, then the swap. 0 of {total} "
+                "recorded steps done yet. Step counts only: no time "
+                "remaining, and no cancel, because a journalled change is "
+                "not stopped part way by a button.")
+        elif kind == "fraction":
+            self._p_bar = busy_bar()  # until FFmpeg first reports
+            self._p_bar.setAccessibleName("Converting. FFmpeg has not "
+                                          "reported progress yet.")
+            self._p_text = note(
+                "FFmpeg has not reported progress yet. When it does, this "
+                "shows the encoded timeline, never a time remaining.")
+        else:
+            self._p_bar = busy_bar()
+            self._p_text = note(
+                "This core call reports no step counts, so Studio shows no "
+                "percentage and no time remaining, and there is no safe "
+                "cancel to offer. The bar moves only while the work is "
+                "really running; this screen changes by itself when it "
+                "finishes or refuses.")
+        rows = [L(work["heading"].upper(), 18, W, 900, True, ls=.04),
+                self._p_bar, self._p_text,
+                banner("y", work["warn_title"], work["warn"])]
+        if work.get("progress") is not None:
+            self._on_progress(work["progress"])
+        if self._close_refused:
+            rows.append(banner("red", "Studio stayed open",
+                               "Closing now would stop a write halfway, so "
+                               "the window refused. Close it once this "
+                               "finishes."))
+        bar = None
+        if work.get("cancel_event") is not None:
+            self._p_cancel = Btn(
+                "Cancel conversion", icon="bad", focus_id="btn:cancel-convert",
+                desc="Stop FFmpeg. No partial track is left at the target, "
+                     "and the card is not being touched.",
+                on_click=self._cancel_work)
+            self._p_cancel.setProperty("keep_enabled", True)
+            self._p_cancel.setEnabled(not work.get("cancel_asked"))
+            bar = actionbar(self._p_cancel,
+                            "Cancel is real here, and only here: a conversion "
+                            "has a safe stop, a journalled change does not.")
+        return sub, self._main(rows, bar), help_rail("What's happening", [
+            "Studio copies first and changes the card last, where a card "
+            "is involved at all.",
+            "A second writer is refused by the core lock while this runs.",
+            "Tabs, Esc and the close button wait for the work instead of "
+            "racing it."])
+
+    def _done(self):
+        sub = [self._stepbar(f"Back to {self.plan_back.title()}", self.plan_back,
+                             ["Choose", "Review", "Working", "Done"], 4)]
+        head = QWidget(); hb = hbox(head, spacing=12)
+        ic = QLabel(); ic.setPixmap(icon_pm("ok", C1, 30))
+        ic.setStyleSheet("background:transparent;")
+        hb.addWidget(ic); hb.addWidget(L(self.done_title, 22, W, 900, True, ls=.04))
+        hb.addWidget(Chip(self.done_title.title(), "ok")); hb.addStretch(1)
+        sure = {"CREATED": "An empty folder inside your existing Encore "
+                           "folder. No file was written, so there is no "
+                           "backup and no undo.",
+                "CONVERTED": "A checked file in your PC library only. The "
+                             "card was not touched, and nothing is claimed "
+                             "about how it sounds or loops.",
+                "COPIED": "A hash-checked copy on this PC. The original "
+                          "record, the card and the library were not changed."
+                }.get(self.done_title,
+                      "Studio wrote the files and read them back through "
+                      "the operating system, which may be through a cache. "
+                      "That is not proof of what is on the flash, and there "
+                      "is no checked-on-the-card tier in this version.")
+        rows = [head, L(self.done_text + " Studio did not write to your saves.",
+                        14.5, W, wrap=True),
+                section("How sure is Studio?"),
+                card_box("Now · " + self.done_title.title(), sure),
+                note("Use Safely Remove Hardware before taking the card out.")]
+        items = ([Btn("Undo this change…", icon="undo",
+                      focus_id="btn:undo-this",
+                      on_click=self._undo_review)] if self.done_undo else [])
+        bar = actionbar(*items, None,
+                        Btn("Done", "primary", "arrow",
+                            on_click=lambda: self.go(self.plan_back)))
+        return sub, self._main(rows, bar), help_rail("Written, not yet checked", [
+            "Card readers can hold on to data after Windows thinks it's "
+            "written. Studio can't see inside them."])
+
+    # ----------------------------------------------------------- convert
+    def _pick_ffmpeg(self):
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Choose the FFmpeg program file", "",
+            "FFmpeg (ffmpeg ffmpeg.exe);;All files (*)")
+        if not picked:
+            return
+        try:
+            set_ffmpeg_path(Path(picked))
+        except Exception as exc:
+            self.error = str(exc)
+            if ffmpeg_override() is not None:
+                self.error += (" Your earlier pick, "
+                               + ffmpeg_override().name
+                               + ", is still the one Studio will use.")
+            return self.render()
+        if self.convert_source and self.convert_probe is None:
+            try:
+                self.convert_probe = probe_audio(self.convert_source)
+                self.convert_probe_note = ""
+            except Exception as exc:
+                self.convert_probe_note = str(exc)
+        self.render()
+
+    def _pick_song(self):
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Choose a song", "",
+            "Audio (*.wav *.flac *.mp3 *.ogg *.opus *.aac *.aiff)")
+        if picked and self.layout and source_problem(self.layout, Path(picked)):
+            self.error = (f"Studio will not read {Path(picked).name}: "
+                          + source_problem(self.layout, Path(picked)) + ".")
+            return self.render()
+        if picked:
+            self.convert_source = Path(picked)
+            self.convert_name = self.convert_source.stem
+            self.convert_ack = False  # the silence choice is per song
+            self.convert_probe = None; self.convert_probe_note = ""
+            if ffmpeg_status().available:
+                try:
+                    self.convert_probe = probe_audio(self.convert_source)
+                except Exception as exc:
+                    self.convert_probe_note = str(exc)
+            self.render()
+
+    def _radio(self, title, body, on=False, locked=False):
+        f = QFrame()
+        f.setStyleSheet(f"QFrame{{background:{PANEL.name()};border:1px solid "
+                        f"{(Y1 if on else TBORD).name()};}}")
+        b = hbox(f, (12, 10, 12, 10), 10)
+        dot = L("◉" if on else "○", 18, Y1 if on else DIM)
+        b.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
+        col = vbox(spacing=3)
+        head = QWidget(); hb = hbox(head, spacing=8)
+        hb.addWidget(L(title, 14.5, DISTX if locked else W, 700))
+        if locked:
+            hb.addWidget(Chip("Locked", "mute", "lock"))
+        hb.addStretch(1); col.addWidget(head)
+        col.addWidget(L(body, 12.5, DIM2, wrap=True))
+        b.addLayout(col, 1)
+        # Not a control in v1: one real choice, one locked. Say so in the
+        # accessible name instead of offering a radio that cannot move.
+        f.setAccessibleName(title + (", chosen" if on else
+                                     ", locked" if locked else ""))
+        f.setAccessibleDescription(body)
+        return f
+
+    def _convert(self):
+        sub = [self._stepbar("Back to Tracks", "tracks",
+                             ["Song", "Review", "Working", "Done"], 1)]
+        src = self.convert_source
+        ff = ffmpeg_status()
+        left = QWidget(); lb = vbox(left, spacing=7)
+        lb.addWidget(lbl("Song"))
+        shown = (QFontMetrics(F(13, 900, True, .06)).elidedText(
+                     src.name, Qt.TextElideMode.ElideMiddle, 330)
+                 if src else "Choose a song…")
+        pick = Btn(shown, "raw" if src else "", icon="folder",
+                   on_click=self._pick_song, focus_id="btn:choose-song",
+                   desc=str(src) if src else None)
+        lb.addWidget(pick)
+        lb.addWidget(note("Works with WAV, FLAC, MP3, OGG, Opus, AAC and AIFF."
+                          + (f"  {human_bytes(src.stat().st_size)} on this PC."
+                             if src and src.is_file() else "")))
+        if self.convert_probe is not None:
+            lb.addWidget(note(
+                f"FFmpeg reports {dur(self.convert_probe.duration_seconds)} "
+                f"and {human_bytes(self.convert_probe.size)}. Name, size and "
+                "duration are the facts Studio can prove; no stream list is "
+                "invented."))
+        elif self.convert_probe_note:
+            lb.addWidget(banner("y", "FFmpeg could not read that song",
+                                self.convert_probe_note))
+        lb.addWidget(lbl("Audio stream"))
+        lb.addWidget(note("The first audio stream is used. Studio does not "
+                          "list streams in this version."))
+        pair = QWidget(); pb = hbox(pair, spacing=12)
+        self._f_start = field(self.convert_start, name="Start at, seconds")
+        self._f_end = field(self.convert_end, "end of song", name="End at, seconds")
+        for title, w in (("Start at (seconds)", self._f_start),
+                         ("End at (seconds)", self._f_end)):
+            c = QWidget(); cb = vbox(c, spacing=4); cb.addWidget(lbl(title)); cb.addWidget(w)
+            pb.addWidget(c, 1)
+        lb.addWidget(pair)
+        lb.addWidget(lbl("Fade out at the end (seconds)"))
+        self._f_fade = field(self.convert_fade, name="Fade out at the end, seconds"); lb.addWidget(self._f_fade)
+        lb.addWidget(lbl("Name in the game"))
+        self._f_name = field(self.convert_name, name="Name in the game"); lb.addWidget(self._f_name)
+        n = len((self.convert_name + ".adx").encode())
+        lb.addWidget(note(f".adx · {n} of 95 bytes. Letters Windows treats "
+                          "as the same name as another track are refused by "
+                          "the core name rules."))
+        lb.addStretch(1)
+        right = QWidget(); rb = vbox(right, spacing=8)
+        rb.addWidget(lbl("When the song ends"))
+        rb.addWidget(self._radio("Play once, then silence",
+                                 "The next track won't start on its own. "
+                                 "You're choosing this on purpose.", on=True))
+        rb.addWidget(self._radio("Loop the whole song",
+                                 "Needs Studio's looping converter, which "
+                                 "hasn't passed its checks yet. A looping "
+                                 "encoder on PATH is not a verified one, and "
+                                 "no update is promised.", locked=True))
+        ack = QWidget(); ab = hbox(ack, spacing=10)
+        tog = Toggle(self.convert_ack,
+                     on_click=lambda: (self._save_convert_fields(),
+                                       setattr(self, "convert_ack",
+                                               not self.convert_ack),
+                                       self.render()),
+                     label="Play once, then silence, I understand",
+                     desc="Explicit acknowledgement. Without it the core "
+                          "refuses to convert, and Review stays closed.")
+        tog.setProperty("focus_id", "toggle:no-loop-ack")
+        ab.addWidget(tog)
+        ab.addWidget(L("Yes: play once, then silence. The next track will "
+                       "not start on its own.", 13.5, W, 600, wrap=True), 1)
+        rb.addWidget(ack)
+        if not src:
+            rb.addWidget(empty_box(
+                "No song chosen yet",
+                "Choose one of your own songs on the left. Studio reads "
+                "it on this PC, downloads nothing, and writes nothing "
+                "until you review the conversion."))
+        rb.addWidget(card_box("You'll get",
+                              f"{self.convert_name or 'your-song'}.adx · plays "
+                              "once. Goes into your library on this PC. Turn "
+                              "it on afterwards to copy it to the card."))
+        if not ff.available:
+            rb.addWidget(banner("red", "FFmpeg not found", ff.detail
+                                + " Nothing was written."))
+            rb.addWidget(Btn("Choose FFmpeg…", icon="search",
+                             on_click=self._pick_ffmpeg,
+                             desc="Use an FFmpeg program file you pick. "
+                                  "Studio runs its version check before "
+                                  "using it and downloads nothing."))
+        else:
+            rb.addWidget(note(ff.detail + f" Found at {ff.path}."))
+            rb.addWidget(Btn("Use a different FFmpeg…", "ghost",
+                             on_click=self._pick_ffmpeg))
+        rb.addStretch(1)
+        cols = QWidget(); cb = hbox(cols, spacing=16)
+        cb.addWidget(left, 1); cb.addWidget(right, 1)
+        primary = Btn("Review", "primary", "arrow", on_click=self._convert_next)
+        primary.setEnabled(bool(src) and ff.available and bool(self.layout)
+                           and self.convert_ack)
+        bar = actionbar(Btn("Cancel", on_click=lambda: self.go("tracks")),
+                        ("No loudness control in this version."
+                         + ("" if self.convert_ack else
+                            " Turn on the play-once acknowledgement first."))
+                        if self.layout
+                        else "Choose a card folder first: the library lives "
+                             "with that choice.", primary)
+        return sub, self._main([cols], bar), help_rail("Play once, then silence", [
+            "Encore loops a track only if the file says where the loop is. "
+            "Studio can't write that yet, so this song plays to the end and stops.",
+            "After it stops, the area stays quiet until the next track is picked.",
+            "Converting uses FFmpeg on this PC, on PATH or a file you "
+            "pick. Studio "
+            "checks the result is a standard 44.1 kHz stereo track before "
+            "it is added. Conversion is a PC file, not a journalled "
+            "change, so there is no undo for it."])
+
+    def _save_convert_fields(self):
+        if hasattr(self, "_f_name"):
+            self.convert_name = self._f_name.text().strip()
+            self.convert_start = self._f_start.text()
+            self.convert_end = self._f_end.text()
+            self.convert_fade = self._f_fade.text()
+
+    def _convert_options(self):
+        """(ConvertOptions, None) or (None, plain refusal). A typed time
+        Studio cannot read refuses in words; it is never silently
+        treated as zero or the end of the song."""
+        values = {}
+        for label, text, required in (("start", self.convert_start, True),
+                                      ("end", self.convert_end, False),
+                                      ("fade out", self.convert_fade, True)):
+            text = (text or "").strip()
+            if not text and not required:
+                values[label] = None; continue
+            try:
+                values[label] = float(text) if text else 0.0
+                if not math.isfinite(values[label]) or values[label] < 0:
+                    raise ValueError
+            except ValueError:
+                return None, (f"The {label} time ({text!r}) is not a number "
+                              "of seconds. Nothing was written.")
+        return ConvertOptions(trim_start=values["start"],
+                              trim_end=values["end"],
+                              fade_out=values["fade out"]), None
+
+    def _convert_next(self):
+        self._save_convert_fields()
+        self.go("convert_review")
+
+    def _convert_review(self):
+        sub = [self._stepbar("Back to Song", "convert",
+                             ["Song", "Review", "Working", "Done"], 2)]
+        dest = self.library_dir / "tracks" / (self.convert_name + ".adx")
+        rows = [L("Nothing has been written yet. This is a confirmation, not "
+                  "a transaction: conversion writes a checked scratch file in the library "
+                  "and is not journalled or undoable.", 14.5, W, wrap=True),
+                self._table([("On this PC", [("+", C1, dest.name,
+                              f"Converted from {self.convert_source.name if self.convert_source else ''}, "
+                              "plays once, then checked as standard ADX.",
+                              "-")])]),
+                note(f"Destination: {dest}"),
+                note("Acknowledged: play once, then silence. Looping stays "
+                     "locked, there is no loudness control, and cancelling "
+                     "the conversion leaves no partial track."
+                     if self.convert_ack else
+                     "The play-once acknowledgement is off, so the core "
+                     "would refuse. Go back and turn it on.")]
+        # The name is a leaf or nothing: ../ in the field must not walk
+        # the destination out of the library tracks folder.
+        name_bad = track_name_problem(self.convert_name + ".adx")
+        _options, numbers_bad = self._convert_options()
+        source_bad = (source_problem(self.layout, self.convert_source)
+                      if self.layout and self.convert_source else None)
+        for bad in (name_bad and f"{self.convert_name}.adx: {name_bad}.",
+                    numbers_bad,
+                    source_bad and f"Studio will not read that song: {source_bad}."):
+            if bad:
+                rows.append(banner("red", "This conversion is refused", bad))
+        exists = dest.exists() or dest.is_symlink()
+        if exists:
+            rows.append(banner("red", "That track is already in your library",
+                               f"{dest.name} is there, and conversion never "
+                               "overwrites it. Choose another name. Nothing "
+                               "was written."))
+        primary = Btn("Convert", "primary", "arrow",
+                      focus_id="btn:do-convert", on_click=self._do_convert)
+        primary.setEnabled(self.convert_ack and not exists and not name_bad
+                           and not numbers_bad and not source_bad
+                           and ffmpeg_status().available)
+        bar = actionbar(Btn("Back", icon="undo", on_click=lambda: self.go("convert")),
+                        None, primary)
+        return sub, self._main(rows, bar), help_rail("Review", [
+            "The card is not touched. Turn the track on afterwards to copy "
+            "it to the card, behind Review like everything else."])
+
+    def _do_convert(self):
+        options, bad = self._convert_options()
+        bad = bad or track_name_problem(self.convert_name + ".adx") or (
+            source_problem(self.layout, self.convert_source)
+            if self.layout and self.convert_source else None)
+        if bad:
+            self.error = str(bad); return self.render()
+        dest = self.library_dir / "tracks" / (self.convert_name + ".adx")
+        source = self.convert_source
+
+        def on_ok(result):
+            self.done_text = (f"Converted {result.path.name}. "
+                              f"{result.verify_reason}. "
+                              + " ".join(result.warnings)
+                              + " It is in your library only; turn it on "
+                                "behind Review to copy it to the card. "
+                                "Conversion is not journalled, so there is "
+                                "no undo for it.")
+            self.done_title = "CONVERTED"; self.done_undo = False
+            self.plan_back = "tracks"; self.go("done")
+
+        self.plan_back = "tracks"
+        cancel = threading.Event()
+        ack = self.convert_ack
+        self._start_work(
+            "Converting your song",
+            lambda emit: convert_track_no_loop(
+                source, dest, options, acknowledge_no_loop=ack,
+                progress_callback=emit, cancel_event=cancel),
+            on_ok, "convert", ["Song", "Review", "Working", "Done"],
+            warn_title="The card is not being touched",
+            warn="Conversion writes a checked scratch file beside the "
+                 "target in your library, then commits it without "
+                 "clobbering. It is not journalled or undoable. Turn the "
+                 "track on afterwards, behind Review, to copy it to the card.",
+            progress_kind="fraction", cancel_event=cancel)
+
+    # ---------------------------------------------------------- graffiti
+    def _tile(self, entry):
+        path = entry.path
+        sel = self.sel_png == str(path)
+        f = QFrame(); f.setFixedWidth(178)
+        # Selected gets the graffiti yellow bar under the preview, never
+        # an outline box (Dec 17); the frame border stays normal.
+        f.setStyleSheet(f"QFrame{{background:{WELL.name()};"
+                        f"border:1px solid {TBORD.name()};}}")
+        b = vbox(f, (2, 2, 2, 2), 0)
+        # A link or unreadable file is named, never read through for a
+        # preview the core refused to make.
+        preview = _Preview(path if entry.info else None, self.preview)
+        preview.setFixedHeight(68)
+        preview.clicked = lambda p=str(path): (setattr(self, "sel_png", p),
+                                               self.render())
+        preview.setAccessibleName(path.name + (", selected" if sel else ""))
+        preview.setAccessibleDescription(
+            f"{entry.reason}. Enter selects it. Prep only; nothing goes "
+            "to the card.")
+        preview.setProperty("focus_id", f"tile:{path}")
+        preview.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        b.addWidget(preview)
+        if sel:
+            bar = QWidget(); bar.setFixedHeight(6)
+            bar.setStyleSheet(
+                "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+                f"stop:0 {Y1.name()},stop:1 {Y2.name()});border:0;")
+            b.addWidget(bar)
+        cap = QWidget(); cb = vbox(cap, (10, 7, 10, 8), 3)
+        cb.addWidget(elide(path.name, 12.5, Y1 if sel else W, 700))
+        if entry.info and (entry.info.has_alpha_channel
+                           or entry.info.has_transparency_chunk):
+            cb.addWidget(Chip("Transparency data", "ok"))
+        elif entry.ok:
+            cb.addWidget(Chip("Solid background", "warn"))
+        else:
+            cb.addWidget(Chip("Not usable", "bad"))
+            cb.addWidget(L(entry.reason, 11.5, DIM2, wrap=True))
+        b.addWidget(cap)
+        return f
+
+    def _graffiti(self):
+        sub = [self._jump(["All"] + [s.upper() for s in SLOTS], self.g_jump,
+                          lambda i: (setattr(self, "g_jump", i), self.render())),
+               ]
+        holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
+        hb.addWidget(banner("c", "Encore can't import custom graffiti yet",
+                            "You can prepare designs here. They stay in your "
+                            "library on this PC, and your originals are never changed."))
+        sub.append(holder)
+        tools = QWidget(); tb = hbox(tools, spacing=10); tb.setContentsMargins(0, 8, 0, 0)
+        tb.addWidget(Btn("Import PNG…", icon="plus", on_click=self._import_png))
+        for s in SLOTS:
+            tb.addWidget(SkewChip(s.upper(), self.shelf == s,
+                                  on_click=lambda x=s: (setattr(self, "shelf", x),
+                                                        self.render()),
+                                  focus_id=f"shelf:{s}"))
+        tb.addStretch(1)
+        tb.addWidget(lbl("Preview on"))
+        for name in ("Checker", "Dark", "Light"):
+            tb.addWidget(SkewChip(name, self.preview == name,
+                                  on_click=lambda n=name: (setattr(self, "preview", n),
+                                                           self.render()),
+                                  focus_id=f"preview-on:{name}"))
+        rows = [tools,
+                note("Shelves show relative size only. Exact in-game sizes "
+                     "aren't known yet, so Studio doesn't promise pixel sizes "
+                     "or show your design in a game scene. You choose the "
+                     "shelf; no pack import in this version.")]
+        if self.png_note:
+            rows.append(note(self.png_note, 13, DIM))
+        if self.layout:
+            shelves = [(sh.slot, sh.label, list(sh.entries), sh.note)
+                       for sh in list_graffiti_shelves(self.layout)]
+        else:
+            # No folder chosen: the core shelf reader needs a Layout, so
+            # this lists the same PC library plainly and writes nothing.
+            shelves = []
+            for slot in SLOTS:
+                folder = self.library_dir / "graffiti" / slot
+                found = []
+                if folder.is_dir() and not folder.is_symlink():
+                    for path in sorted(folder.iterdir()):
+                        if path.is_symlink() or not path.is_file() \
+                                or not path.name.casefold().endswith(".png"):
+                            found.append(GraffitiEntry(
+                                path.name, path, 0, False,
+                                "not read here; choose a card folder for the "
+                                "core shelf check"))
+                        else:
+                            r = inspect_png(path)
+                            found.append(GraffitiEntry(
+                                path.name, path, path.stat().st_size, r.ok,
+                                r.reason, r.info))
+                shelves.append((slot, slot.upper(), found, ""))
+        total = sum(len(e) for _s, _l, e, _n in shelves)
+        size = sum(x.size for _s, _l, e, _n in shelves for x in e)
+        usable = sum(1 for _s, _l, e, _n in shelves for x in e if x.ok)
+        for slot, label, files, shelf_note in shelves:
+            if self.g_jump not in ("All", label):
+                continue
+            shelf = QWidget(); sb = hbox(shelf, spacing=12)
+            sb.setContentsMargins(0, 6, 0, 0)
+            tag = QWidget(); tag.setFixedWidth(58)
+            tag.setStyleSheet(f"background:{BLACK.name()};")
+            tgb = vbox(tag); tgb.addWidget(L(label, 18, W, 900, True,
+                                             align=Qt.AlignmentFlag.AlignCenter))
+            sb.addWidget(tag, 0, Qt.AlignmentFlag.AlignTop)
+            if files:
+                # Every design, wrapped to the window: the old first-four
+                # shelf silently hid the rest of a shelf.
+                per_row = max(2, min(4, (self.width() - 520) // 190))
+                col = vbox(spacing=12)
+                for i in range(0, len(files), per_row):
+                    line = QWidget(); lb = hbox(line, spacing=12)
+                    for entry in files[i:i + per_row]:
+                        lb.addWidget(self._tile(entry))
+                    lb.addStretch(1); col.addWidget(line)
+                sb.addLayout(col, 1)
+            else:
+                empty = panel(PANEL, TBORD); eb = vbox(empty, (10, 7, 10, 7))
+                eb.addWidget(L(f"Nothing on the {label} shelf yet. "
+                               "Pick this shelf above, then import a PNG.",
+                               13, DIM2, wrap=True,
+                               align=Qt.AlignmentFlag.AlignCenter))
+                sb.addWidget(empty, 1)
+            rows.append(shelf)
+        if shelves and shelves[0][3]:
+            rows.append(note(shelves[0][3] + " Individual PNGs only: no pack "
+                             "import or export, and stray files are shown "
+                             "with their reason, never hidden or removed."))
+        if total == 0:
+            rows.append(empty_box(
+                "No designs yet",
+                "Import PNG pictures and choose a shelf for each. Your "
+                "originals are never changed, and nothing goes to the "
+                "card: Encore cannot import custom graffiti yet."))
+        send = Btn("Send to card", icon="lock", desc=PREP_LABEL)
+        send.setEnabled(False)
+        bar = actionbar(Chip(f"{usable} designs · {human_bytes(size)}", "mute"),
+                        f"Kept in {self.library_dir / 'graffiti'}. Nothing goes to the card.",
+                        send)
+        chosen = next((x for _s, _l, e, _n in shelves for x in e
+                       if str(x.path) == self.sel_png), None)
+        if chosen is not None:
+            paras = ["<b>Original:</b> kept exactly as you imported it. "
+                     "Studio never edits it.", esc(chosen.reason) + "."]
+            if chosen.info:
+                paras += [f"<b>File dimensions:</b> {chosen.info.width} × "
+                          f"{chosen.info.height}. Not an in-game size.",
+                          "<b>Transparency:</b> " + ("alpha channel" if chosen.info.has_alpha_channel
+                           else "transparency chunk" if chosen.info.has_transparency_chunk else "none")
+                          + ". Pixels are not decoded, so this is presence "
+                            "of transparency data, not a proven clear background."]
+            paras.append(PREP_LABEL)
+            rail = help_rail(chosen.name, paras)
+        else:
+            rail = help_rail("Graffiti prep", [PREP_LABEL,
+                             "Import a PNG to see its real header facts here. "
+                             "Originals are never overwritten."])
+        return sub, self._main(rows, bar), rail
+
+    def _import_png(self):
+        picked, _ = QFileDialog.getOpenFileNames(
+            self, "Choose PNG art", "", "PNG art (*.png)")
+        if not picked:
+            return
+        if not self.layout:
+            r = inspect_png(picked[0])
+            self.png_note = (f"{Path(picked[0]).name}: {r.reason}. Inspected "
+                             "only: choose a card folder first so Studio knows "
+                             "the library a plan may write to. Nothing was copied.")
+            return self.render()
+        self._plan(lambda: plan_graffiti_import(self.layout, picked, self.shelf),
+                   "graffiti")
+
+    # ----------------------------------------------------------- backups
+    def _undo_review(self):
+        if not self.layout:
+            return self.go("backups")
+        self._plan(lambda: plan_undo_last(self.layout), "backups", kind="undo")
+
+    def _save_rows(self):
+        status = save_backup_status(self.layout)
+        rows = [section("Save copies", "gated")]
+        row = QWidget(); b = hbox(row, spacing=12)
+        b.addWidget(Chip("Locked", "mute", "lock"))
+        b.addWidget(L(status["detail"] + " Putting saves back is not in "
+                      "this version of Studio either, so there is no "
+                      "restore button.", 13.5, W, wrap=True), 1)
+        copy = Btn("Copy my saves now", icon="lock", small=True,
+                   focus_id="btn:save-copy-gated", desc=status["detail"])
+        copy.setEnabled(False); b.addWidget(copy)
+        rows.append(row)
+        return rows
+
+    def _where_rows(self, history=None):
+        rows = [section("Where things are kept")]
+        total = (f" · {human_bytes(history.backups_total_bytes)} of change "
+                 "copies" if history is not None else "")
+        for name, path, extra in (
+                ("Your tracks and designs", self.library_dir, ""),
+                ("Studio's change records and copies",
+                 self.library_dir / "backups", total),
+                ("Recovery evidence copies",
+                 self.library_dir / "recovery-evidence", "")):
+            w = QWidget(); b = hbox(w, spacing=14); b.setContentsMargins(0, 5, 0, 5)
+            lab = L(name, 13.5, W, 600, wrap=True); lab.setFixedWidth(220)
+            b.addWidget(lab)
+            b.addWidget(L(str(path) + extra, 12.5, DIM, mono=True, wrap=True), 1)
+            b.addWidget(Btn("Show", icon="folder", small=True,
+                            focus_id=f"btn:show:{name}",
+                            on_click=lambda p=path: QDesktopServices.openUrl(
+                                QUrl.fromLocalFile(str(nearest_existing(p))))))
+            rows.append(w)
+        rows.append(note("Records and copies live under the library folder, "
+                         "which may itself be synced by other software. "
+                         "Studio does not claim they are not synced, and "
+                         "nothing here is pruned or deleted for you."))
+        return rows
+
+    _RECOVERY_WORDS = {
+        "damaged_journal": "A change record is damaged",
+        "wrong_card": "A change is waiting for its card",
+        "read_error": "Some files could not be read",
+        "contradictory": "Some files are not what Studio expected",
+        "all_old": "A change stopped before anything changed",
+        "all_new": "A change stopped after every file changed",
+        "part_done": "A change stopped partway"}
+
+    def _recovery_table(self, item):
+        now = {"before": "as it was", "after": "already changed",
+               "absent_replace": "missing part way",
+               "absent": "absent", "other": "a different file",
+               "read_error": "could not be read"}
+        copy = {"good": "checked", "bad": "changed", "absent": "gone",
+                "other": "not a plain file", "read_error": "could not be read",
+                "not_applicable": "not needed"}
+        return self._table([("What Studio observed, by hash", [
+            ("·", C1 if r["state"] in ("before", "after") else RED,
+             r["target"],
+             f"The change would {r['kind']} it. Now: "
+             f"{now.get(r['state'], r['state'])}. Staged copy: "
+             f"{copy.get(r['staged'], r['staged'])}. PC copy: "
+             f"{copy.get(r['backup'], r['backup'])}.", "-")
+            for r in item.get("operations", [])])])
+
+    def _stopped_rows(self, stopped):
+        rows = [section("Stopped changes", "nothing automatic")]
+        if not stopped:
+            rows.append(note("None found. A missing or damaged library can "
+                             "still hide a record, so this is what Studio "
+                             "can see, not a promise."))
+            return rows
+        for item in stopped:
+            title = self._RECOVERY_WORDS.get(item.get("state"),
+                                             "A change needs a look")
+            rows.append(banner(
+                "red", title,
+                f"{item.get('detail', '')} Card changes are paused until "
+                "this is sorted. Studio decided this by reading each file, "
+                "not by trusting its own notes, and it has changed nothing "
+                "on its own."))
+            if item.get("operations"):
+                rows.append(self._recovery_table(item))
+            txid = item.get("id") or ""
+            if not txid:
+                rows.append(note(
+                    "This problem names no single record (the journal "
+                    "index or folder itself), so there is no one journal "
+                    "to copy as evidence from this screen. Nothing will "
+                    "be written until a person looks at the PC library "
+                    "and the card."))
+                continue
+            try:
+                options = recovery_options(self.layout, txid)
+            except Exception as exc:
+                rows.append(banner("red", "No choice can be offered", str(exc)))
+                continue
+            choices = QWidget(); cb = hbox(choices, spacing=12)
+            for action, label, body in (
+                    ("finish", "Finish the change…",
+                     "Only where every file is exactly before, exactly "
+                     "after, or a proven part-way replace, with the copies "
+                     "it needs checked."),
+                    ("rollback", "Put it back how it was…",
+                     "The same proof in the other direction. A file the "
+                     "change added keeps a PC safety copy first.")):
+                col = QWidget(); vb = vbox(col, spacing=6)
+                vb.addWidget(L(body, 12.5, DIM, wrap=True))
+                if options[action]["available"]:
+                    vb.addWidget(Btn(
+                        label, icon="arrow" if action == "finish" else "undo",
+                        small=True, focus_id=f"btn:recovery:{action}:{txid}",
+                        desc="Opens a confirmation first. Every check is "
+                             "repeated under the writer lock.",
+                        on_click=lambda a=action, t=txid:
+                            self._open_recovery(t, a)),
+                        0, Qt.AlignmentFlag.AlignLeft)
+                else:
+                    vb.addWidget(Chip("Not offered", "warn"))
+                    for text in options[action]["refusals"]:
+                        vb.addWidget(L(text, 12.5, RED, wrap=True))
+                cb.addWidget(col, 1)
+            rows.append(choices)
+            if options["evidence_copy"]["available"]:
+                rows.append(Btn(
+                    "Copy the record as evidence", icon="copy", small=True,
+                    focus_id=f"btn:evidence:{txid}",
+                    desc="A hash-checked copy of the journal and its "
+                         "assessment in a new PC folder. The original, the "
+                         "card and the library are untouched, and nothing "
+                         "is set aside or deleted.",
+                    on_click=lambda t=txid: self._copy_evidence(t)))
+            rows.append(note("There is no set-aside that moves originals, no "
+                             "pruning, and no automatic finish or rollback. "
+                             "If a recovery stops part way it can resume in "
+                             "the same direction, never switch."))
+        return rows
+
+    def _backups(self):
+        sub = [self._jump(["Changes", "Save copies", "Where things are kept"],
+                          self.b_jump,
+                          lambda i: (setattr(self, "b_jump", i), self.render()))]
+        rail = help_rail("Undo", [
+            "Undo puts back the files your latest finished change touched, "
+            "after a Review of its own. It never touches your saves.",
+            "Undo works on the PC that made the change, with the same card in.",
+            "<b>Can't undo</b> appears when a copy Studio needs is gone or "
+            "changed, a record is damaged or unfinished, or the card "
+            "changed since. The row says which."])
+        if not self.layout:
+            rows = [section("Changes"),
+                    empty_box("No folder chosen",
+                              "There is no change record to look at yet. "
+                              "Choose your SD card or Encore folder on the "
+                              "Card tab first; reading it changes nothing.")]
+            rows += self._save_rows() + self._where_rows()
+            return sub, self._main(rows), rail
+        try:
+            history = transaction_history(self.layout)
+        except Exception as exc:
+            history = None; self.error = str(exc)
+        if self.b_jump == "Save copies":
+            return sub, self._main(self._save_rows()), rail
+        if self.b_jump == "Where things are kept":
+            return sub, self._main(self._where_rows(history)), rail
+        rows = [section("Changes", "newest first")]
+        if history is None:
+            rows.append(note("The change history could not be read just now. "
+                             "Nothing was changed."))
+            return sub, self._main(rows + self._save_rows()
+                                   + self._where_rows()), rail
+        for problem in history.problems:
+            rows.append(banner("red", "Studio's change journal cannot be trusted",
+                               problem + ". Nothing is undoable, and a "
+                               "damaged history never reads as a clean one."))
+        if self.sel_change not in [e.id for e in history.entries]:
+            self.sel_change = history.entries[0].id if history.entries else None
+        if not history.entries:
+            rows.append(empty_box(
+                "No changes yet",
+                "Studio has no recorded change for this library. Your first "
+                "reviewed change will appear here with its exact files, its "
+                "copies and whether it can be undone."))
+        for entry in history.entries:
+            sel = entry.id == self.sel_change
+            row = Row(sel=sel, seed=12, min_h=48,
+                      on_click=lambda i=entry.id:
+                          (setattr(self, "sel_change", i), self.render()),
+                      name=entry.description,
+                      desc=(entry.not_undoable_reason or "Undoable now."))
+            row.setProperty("focus_id", f"row:change:{entry.id}")
+            when = L(when_text(entry.created_utc), 12.5,
+                     INK if sel else DIM2, 600 if sel else 500, wrap=True)
+            when.setFixedWidth(118); row.box.addWidget(when)
+            col = vbox(spacing=1)
+            col.addWidget(L(entry.description, 14, INK if sel else W, 700,
+                            wrap=True))
+            col.addWidget(L(("Card and this PC" if entry.touches_card
+                             else "This PC only")
+                            + f" · record {entry.id} · journal {entry.state}"
+                            + (f" · {human_bytes(entry.backup_bytes)} of copies"
+                               if entry.backups else ""),
+                            12, SEL_SUB if sel else DIM2, wrap=True))
+            row.box.addLayout(col, 1)
+            if not entry.closed:
+                chip = Chip("Unfinished", "bad")
+            elif entry.outcome == "rolled_back":
+                chip = Chip("Put back", "mute", "undo")
+            elif entry.kind == "undo":
+                chip = Chip("Undo", "mute", "undo")
+            elif entry.undone_by:
+                chip = Chip("Undone", "mute", "undo")
+            elif entry.undoable or entry.not_undoable_reason.startswith("Undo newer"):
+                chip = Chip("Done", "ok")
+            else:
+                chip = Chip("Can't undo", "warn")
+            row.box.addWidget(chip)
+            if entry.undoable:
+                row.box.addWidget(Btn("Undo…", icon="undo", small=True,
+                                      focus_id=f"btn:undo:{entry.id}",
+                                      desc="The exact undo Review, file by "
+                                           "file. Nothing is written until "
+                                           "you press the yellow button.",
+                                      on_click=self._undo_review))
+            else:
+                why = L(entry.not_undoable_reason, 12,
+                        INK if sel else DIM2, wrap=True)
+                why.setFixedWidth(190); row.box.addWidget(why)
+            rows.append(row)
+        try:
+            stopped = assess_recovery(self.layout)
+        except Exception as exc:
+            stopped = []; self.error = str(exc)
+        rows += self._stopped_rows(stopped)
+        rows.append(section("Change copies on this PC",
+                            f"{human_bytes(history.backups_total_bytes)} in all"))
+        if not history.backups:
+            rows.append(note("No per-change copies yet. A copy is made before "
+                             "Studio replaces or removes a file; additions "
+                             "need none. This is not a full restore point."))
+        else:
+            words = {"present": ("✓", C1, "Present and hash-checked"),
+                     "missing": ("−", RED, "Missing"),
+                     "changed": ("~", Y1, "Changed since Studio wrote it"),
+                     "orphan": ("·", DIM, "On disk, named by no valid record"),
+                     "symlink": ("×", RED, "A link, never read through")}
+            rows.append(self._table([("Copies", [
+                (words.get(b.state, ("·", DIM, b.state))[0],
+                 words.get(b.state, ("·", DIM, b.state))[1], b.display,
+                 words.get(b.state, ("·", DIM, b.state))[2]
+                 + (f" · record {b.transaction_id}" if b.transaction_id else "")
+                 + ("" if b.expected_size is None
+                    else f" · expected {human_bytes(b.expected_size)}"),
+                 human_bytes(b.size)) for b in history.backups])]))
+            rows.append(note("PC copies only are hashed here. Missing, changed, "
+                             "orphan and link copies are named, never hidden, "
+                             "repaired or deleted."))
+        rows += self._save_rows() + self._where_rows(history)
+        chosen = next((e for e in history.entries
+                       if e.id == self.sel_change), None)
+        if chosen is not None:
+            rail = help_rail("This change", [
+                esc(chosen.description),
+                f"<b>Record</b> {esc(chosen.id)} · {esc(when_text(chosen.created_utc))} "
+                f"· journal {esc(chosen.state)}"
+                + (f" · undoes {esc(chosen.undoes)}" if chosen.undoes else "")
+                + (f" · undone by {esc(chosen.undone_by)}"
+                   if chosen.undone_by else ""),
+                "<b>Exact files:</b> "
+                + esc("; ".join(chosen.files) or "none recorded"),
+                esc(chosen.not_undoable_reason
+                    or "Undoable now, after its own Review."),
+                "Conversion is not journalled, so it never appears here. "
+                "Undo never touches your saves."])
+        return sub, self._main(rows), rail
+
+    def _open_recovery(self, txid, action):
+        self.recovery_id, self.recovery_action = txid, action
+        self.go("recovery")
+
+    def _recovery(self):
+        sub = [self._stepbar("Back to Backups", "backups",
+                             ["Choose", "Review", "Working", "Done"], 2)]
+        rail = help_rail("What hasn't changed", [
+            "Your saves, and every file the stopped change did not name.",
+            "Studio decided what is here by reading each file, not by "
+            "trusting its own notes. If anything did not match what it "
+            "expected, it would not offer this button.",
+            "The recovery is recorded in the same journal. A stop part way "
+            "can resume in the same direction and never switch."])
+        try:
+            item = next((i for i in assess_recovery(self.layout)
+                         if i.get("id") == self.recovery_id), None) \
+                if self.layout else None
+        except Exception as exc:
+            item = None; self.error = str(exc)
+        if item is None:
+            return sub, self._main([empty_box(
+                "That stopped change is not here any more",
+                "Nothing was written. Go back to Backups and look at what "
+                "Studio can see now.")], actionbar(
+                Btn("Back", icon="undo",
+                    on_click=lambda: self.go("backups")))), rail
+        options = recovery_options(self.layout, self.recovery_id)
+        choice = options[self.recovery_action]
+        finish = self.recovery_action == "finish"
+        rows = [L("<b>Nothing has been written yet.</b> "
+                  + ("Finish the stopped change." if finish
+                     else "Put it back how it was.")
+                  + " This is the core assessment, not a separate plan: "
+                    "every check is repeated under the writer lock, with the "
+                    "card fingerprint, before any write.",
+                  14.5, W, wrap=True),
+                banner("y", self._RECOVERY_WORDS.get(item.get("state"),
+                                                     "A change needs a look"),
+                       item.get("detail", ""))]
+        rows[0].setTextFormat(Qt.TextFormat.RichText)
+        if item.get("operations"):
+            rows.append(self._recovery_table(item))
+        for text in choice["refusals"]:
+            rows.append(banner("red", "This choice is refused", text))
+        rows.append(note("Adds never clobber, a replace or remove is rehashed "
+                         "just before it changes, and saves are never targets. "
+                         "No step counts are reported for recovery, and there "
+                         "is no cancel."))
+        primary = Btn("Finish the change" if finish else "Put it back how it was",
+                      "primary", "arrow" if finish else "undo",
+                      focus_id="btn:apply-recovery",
+                      on_click=self._do_recovery)
+        primary.setEnabled(choice["available"])
+        return sub, self._main(rows, actionbar(
+            Btn("Back", icon="undo", on_click=lambda: self.go("backups")),
+            "Your choice only. Studio never does this on its own.",
+            primary)), rail
+
+    def _do_recovery(self):
+        layout, txid, action = self.layout, self.recovery_id, self.recovery_action
+
+        def on_ok(result):
+            self.done_text = (result.description + ". Files: "
+                              + ", ".join(result.files) + ".")
+            self.done_title = "WRITTEN"
+            self.done_undo = action == "finish"
+            self.plan_back = "backups"; self.go("done")
+
+        self.plan_back = "backups"
+        self._start_work("Finishing the change" if action == "finish"
+                         else "Putting it back how it was",
+                         lambda: apply_recovery(layout, txid, action),
+                         on_ok, "backups",
+                         ["Choose", "Review", "Working", "Done"])
+
+    def _copy_evidence(self, txid):
+        layout = self.layout
+
+        def on_ok(dest):
+            self.done_text = (f"Evidence copied to {dest}. The original "
+                              "record, the card and the library were not "
+                              "changed, and nothing was set aside or deleted.")
+            self.done_title = "COPIED"; self.done_undo = False
+            self.plan_back = "backups"; self.go("done")
+
+        self.plan_back = "backups"
+        self._start_work("Copying the record",
+                         lambda: copy_recovery_evidence(layout, txid),
+                         on_ok, "backups",
+                         ["Choose", "Review", "Working", "Done"],
+                         warn_title="The card is not being touched",
+                         warn="Only the journal bytes and their assessment "
+                              "are copied, into a new folder on this PC.")
+
+
+    # ------------------------------------------------------------- about
+    def _about_sub(self, current):
+        sub_w = QWidget(); sb = hbox(sub_w, (22, 10, 22, 0), 8)
+        ic = QLabel(); ic.setPixmap(icon_pm("undo", C1, 15))
+        ic.setStyleSheet("background:transparent;")
+        back = Btn("Back", "ghost", on_click=lambda: self.go(self._about_return))
+        back.setFixedHeight(26)
+        sb.addWidget(ic); sb.addWidget(back)
+        sb.addWidget(L("ABOUT & HELP", 14, W, 900, True, ls=.08)); sb.addStretch(1)
+        pages = {"About": "about", "Windows warning": "about_windows",
+                 "Troubleshooting": "about_troubleshooting"}
+        return [sub_w, self._jump(list(pages), current,
+                                  lambda i: self.go(pages[i]))]
+
+    def _about(self):
+        banner_lab = ScaledSvg(ASSETS / "encore-banner.svg", 620, 171)
+        left = QWidget(); lb = vbox(left, spacing=7)
+        lb.addWidget(section("What Studio doesn't do"))
+        for text in ("Start the game, or change Encore's program",
+                     "Write to your saves or options",
+                     "Download, supply or change game files",
+                     "Go online, or need an account",
+                     "Show loose-file mods as working",
+                     "Restore saves, change presets, or join tracks in this version",
+                     "Update itself, or update Encore for you"):
+            lb.addWidget(L("•  " + text, 13.5, W, wrap=True))
+        lb.addWidget(section("Made for"))
+        lb.addWidget(L("JSRF Encore on a Switch SD card. Unofficial, made by "
+                       "fans, not affiliated with SEGA. Studio contains no "
+                       "game data, and players supply their own game and "
+                       "their own music. ADX is a CRI Middleware format and "
+                       "mark; Studio writes ADX-format files for "
+                       "compatibility, ships no CRI code or binaries, and "
+                       "implies no endorsement or affiliation.",
+                       13.5, W, wrap=True))
+        lb.addWidget(section("Updating Encore"))
+        lb.addWidget(L(MANUAL_UPDATE_ABOUT_TEXT, 13.5, W, wrap=True))
+        lb.addWidget(section("Updating Studio"))
+        lb.addWidget(L("Studio does not check for updates, because it never "
+                       "goes online. There is no updater and no download "
+                       "button. A newer Studio is a new folder you extract "
+                       "yourself, from the official release page, after the "
+                       "hash check under Windows warning. Your library "
+                       "lives separately under Documents, so replacing the "
+                       "app folder is not a way to lose your tracks, "
+                       "designs or change records.", 13.5, W, wrap=True))
+        lb.addWidget(section("Taking the card out"))
+        lb.addWidget(L("Studio cannot eject your card, and it will not claim "
+                       "a removal was safe, because it has no way to check. "
+                       "When a change is finished, use Safely Remove "
+                       "Hardware in Windows and wait for Windows to say the "
+                       "card can come out. If Windows says the card is still "
+                       "in use, close anything showing its files and try "
+                       "again. Written and read back is not proof of what is "
+                       "on the flash: card readers can hold on to data, and "
+                       "there is no checked-on-the-card tier in this "
+                       "version.", 13.5, W, wrap=True))
+        lb.addStretch(1)
+        entries = self._entries() if self.layout else []
+        count = sum(1 for e in entries if e.active_path is not None
+                    and is_listable_adx(e.active_path))
+        stopped = 0
+        if self.layout:
+            try:
+                stopped = len(assess_recovery(self.layout))
+            except Exception:
+                stopped = 0
+        help_text = "\n".join([
+            f"Encore Studio (no version claimed) · {sys.platform}",
+            "Card: " + ("chosen" if self.layout else "none chosen"),
+            f"Tracks on card: {count} of {MAX_ACTIVE_TRACKS} · library entries: {len(entries)}",
+            f"Stopped changes: {stopped}",
+            f"Fonts: {FONT_VERDICT}",
+            f"High contrast: {HC_VERDICT}"])
+        right = QWidget(); rb = vbox(right, spacing=7)
+        rb.addWidget(section("Text for asking for help"))
+        mono = panel(WELL, TBORD); mb = vbox(mono, (14, 12, 14, 12))
+        mb.addWidget(L(help_text, 12, DIM, mono=True, wrap=True))
+        rb.addWidget(mono)
+        pair = QWidget(); pb = hbox(pair, spacing=12)
+        pb.addWidget(Btn("Copy this text", icon="copy",
+                         on_click=lambda: QApplication.clipboard().setText(help_text)))
+        pb.addWidget(note("No names, paths or file names from your PC. "
+                          "Read it before you share it."), 1)
+        rb.addWidget(pair)
+        rb.addWidget(section("Credits and licences"))
+        for text in (
+                "Design: Claude's Encore Studio boards, and the Encore "
+                "Graffiti and B-side/Deck design direction Studio follows "
+                "rather than redraws. Ideas from Duet, including the meter "
+                "and label-strip ideas.",
+                "Encore Studio · MIT",
+                "JSRF Encore icon and banner artwork · separate from the MIT "
+                "code; its licence and provenance are still to confirm "
+                "before a release bundles it",
+                "Qt for Python (PySide6) and Qt · LGPL; the exact versions, "
+                "components and licence texts belong in the release notices, "
+                "pinned from the real folder that ships",
+                "Python · PSF licence",
+                "FFmpeg · audio decode and resampling. This build uses an "
+                "FFmpeg already on this PC, on PATH or a file you pick; "
+                "none is included, "
+                "and v1 does not bundle one. Studio is "
+                "not an FFmpeg product.",
+                "VGAudio by Alex Barney · MIT, and radx by OnVar (Isaac "
+                "Lozano) · MIT · the loop-capable ADX encoder candidates. "
+                "Neither is included in this version, looping stays gated, "
+                "and whichever ever ships is built from pinned source with "
+                "its notice. Never CRI SDK tools, never an unknown binary.",
+                "Inter and Sedgwick Ave Display · OFL-1.1, bundled with "
+                "their licence texts. The app downloads no fonts."):
+            rb.addWidget(L(text, 13, W, wrap=True))
+        rb.addStretch(1)
+        cols = QWidget(); cb = hbox(cols, spacing=14)
+        cb.addWidget(left, 1); cb.addWidget(right, 1)
+        return self._about_sub("About"), self._main([banner_lab, cols]), None
+
+    def _about_windows(self):
+        """SmartScreen walkthrough, from docs/PACKAGING.md. Hash first,
+        protection never turned off, no step Studio cannot stand behind."""
+        command = ('Get-FileHash -LiteralPath ".\\THE-DOWNLOADED-FILE.zip" '
+                   "-Algorithm SHA256")
+        rows = [banner(
+            "red", "Never turn protection off for Studio",
+            "Never disable SmartScreen. Never disable antivirus. Never add "
+            "a security exclusion for Encore Studio. No step here asks for "
+            "any of that, and any copy of these instructions that does is "
+            "not ours.")]
+        left = QWidget(); lb = vbox(left, spacing=7)
+        lb.addWidget(section("First, check the download"))
+        lb.addWidget(L("Studio v1 is unsigned, so Windows cannot vouch for "
+                       "who made it. The SHA-256 hash published beside the "
+                       "download is how you check the zip on your PC is byte "
+                       "for byte the zip that was published. It proves the "
+                       "file matches that hash; by itself it does not prove "
+                       "a file is safe, and it is only as trustworthy as the "
+                       "page the hash came from.", 13.5, W, wrap=True))
+        for i, text in enumerate((
+                "Download the zip only from the official release page. Not "
+                "a mirror, a re-upload, a chat message or a video "
+                "description.",
+                "On that same page, find the SHA-256 beside the download "
+                "and keep it in view. A hash only inside the zip proves "
+                "nothing.",
+                "Open PowerShell and run the command below, replacing the "
+                "file name with the exact name of your zip and the path "
+                "with where it actually is.",
+                "Compare the Hash PowerShell prints with the published "
+                "SHA-256. Every character must match; upper or lower case "
+                "does not matter. One different character is a different "
+                "file.",
+                "If it does not match, or the zip came from anywhere else, "
+                "stop. Do not extract it and do not run it. Get a fresh "
+                "copy from the official page and check that one. If a fresh "
+                "official copy still does not match, report the file name, "
+                "the hash PowerShell printed and where it came from, and "
+                "wait."), 1):
+            lb.addWidget(card_box(f"{i} · Hash check", text))
+        mono = panel(WELL, TBORD); mb = vbox(mono, (14, 12, 14, 12), 8)
+        mb.addWidget(L(command, 12, DIM, mono=True, wrap=True))
+        mb.addWidget(Btn("Copy this command", icon="copy", small=True,
+                         on_click=lambda: QApplication.clipboard().setText(command)),
+                     0, Qt.AlignmentFlag.AlignLeft)
+        lb.addWidget(mono)
+        lb.addStretch(1)
+        right = QWidget(); rb = vbox(right, spacing=7)
+        rb.addWidget(section("Then, the blue Windows screen"))
+        rb.addWidget(L("Because v1 is unsigned, Windows SmartScreen will "
+                       "likely show a blue \"Windows protected your PC\" "
+                       "screen the first time Studio runs. It means Windows "
+                       "does not recognise the publisher. That is expected "
+                       "for an unsigned tool, and it is exactly what a "
+                       "tampered copy would show, which is why the hash "
+                       "check comes first and is not optional.",
+                       13.5, W, wrap=True))
+        rb.addWidget(card_box(
+            "Only go past it when both are true",
+            "The zip came from the official release page, and the SHA-256 "
+            "check matched the published hash exactly."))
+        for i, text in enumerate((
+                "On the \"Windows protected your PC\" screen, choose "
+                "\"More info\".",
+                "Check the app name shown is the Encore Studio executable "
+                "from the folder you just extracted. If it names something "
+                "else, stop.",
+                "Choose \"Run anyway\"."), 1):
+            rb.addWidget(card_box(f"{i} · SmartScreen", text))
+        rb.addWidget(L("Button wording can vary a little between Windows "
+                       "versions. If there is no \"Run anyway\", if antivirus "
+                       "quarantines the file, or if anything names a specific "
+                       "threat rather than an unrecognised publisher, stop "
+                       "there. Do not turn protection off to get past it. "
+                       "Report the file name, the SHA-256 PowerShell printed, "
+                       "the official release it came from and the exact "
+                       "warning text, and wait. A false positive is ours to "
+                       "sort out with the scanner vendor, not yours to work "
+                       "around.", 13.5, W, wrap=True))
+        rb.addWidget(section("Two hashes, two jobs"))
+        rb.addWidget(L("The Studio zip hash says the download matches the "
+                       "published file. Encore's package list on the Card tab "
+                       "says files on a card match the package they came in. "
+                       "Neither does the other's job, and neither is "
+                       "\"verified safe\".", 13.5, W, wrap=True))
+        rb.addStretch(1)
+        cols = QWidget(); cb = hbox(cols, spacing=14)
+        cb.addWidget(left, 1); cb.addWidget(right, 1)
+        rows.append(cols)
+        return (self._about_sub("Windows warning"), self._main(rows), None)
+
+    def _about_troubleshooting(self):
+        qa = [
+            ("Studio refused my folder",
+             "Studio works with an existing Encore folder only: the SD card "
+             "itself, its switch folder, or switch/jsrf-encore. There is no "
+             "fresh install, and Studio will not create the Encore folder, "
+             "the app or your game to get around a refusal. A missing "
+             "custom_tracks folder inside a real Encore folder is the one "
+             "repair it offers, behind Review."),
+            ("A file says Unknown. Is it broken?",
+             "Not on that evidence. Unknown means a file does not match the "
+             "package list Studio can see, which can just be a newer or "
+             "older Encore. Studio does not call it corrupt or unsafe, it "
+             "never hashes your game, and without a package list it shows "
+             "no version."),
+            ("FFmpeg not found",
+             "Converting uses an FFmpeg already on this PC, on PATH or a "
+             "file you pick, "
+             "and Studio downloads nothing. Without it, converting "
+             "is refused and nothing is written. Importing a finished ADX "
+             "still works."),
+            ("My song plays once, then silence",
+             "That is the labelled no-loop conversion doing what it said. "
+             "FFmpeg cannot write looping ADX, the looping encoder stage "
+             "has not passed its checks, and Studio makes no Loops claim "
+             "for a file already on the card either. The next track does "
+             "not start on its own."),
+            ("Where are joined tracks, loudness and presets?",
+             JOINED_TRACKS_GATED + " Loudness control, presets, save "
+             "restore, graffiti pack import and a holding folder are out "
+             "of this version too, rather than half-built."),
+            ("How many tracks fit?",
+             f"Only valid, listable ADX counts toward Encore's "
+             f"{MAX_ACTIVE_TRACKS}; non-ADX and invalid ADX files take no "
+             "slot. Past that many, the survivors follow arbitrary FAT "
+             "directory order, not the alphabetically first ones, so "
+             "Studio cannot promise which tracks the game will list. "
+             "Names are limited to 95 bytes including .adx."),
+            ("Changed on card, or not from this PC",
+             "The card is the truth and the library is a claim about it. If "
+             "both copies differ, Studio shows the drift and refuses "
+             "rather than silently overwriting either side. A second "
+             "computer without your library sees card tracks as not from "
+             "this PC."),
+            ("Undo refused",
+             "Undo covers the files your latest finished change touched, "
+             "on the PC that made it, with the same card in. It refuses in "
+             "words when a copy it needs is gone or mismatched, a record is "
+             "damaged, space is short, or the card changed since. Per-change "
+             "copies are not a full restore point, and undo never touches "
+             "your saves."),
+            ("A stopped or damaged record",
+             "Studio stops and shows what it observed, by hash. It never "
+             "finishes or rolls back on its own: Backups offers finish or "
+             "put-it-back only where every file proves the exact state, an "
+             "evidence copy where the core can name the record, and the "
+             "refusal in words otherwise. There is no set-aside that moves "
+             "originals. Writes stay blocked rather than guessing."),
+            ("Why does Review need so much space?",
+             "New files are written beside the old ones, checked, and only "
+             "then swapped in, so a volume briefly needs room for both. "
+             "Card and PC space are checked separately, at the plan and "
+             "again the moment you press the yellow button."),
+            ("Graffiti is not in the game",
+             PREP_LABEL + " Designs stay in your library, originals are "
+             "never changed, shelves show relative size only, and file "
+             "dimensions are your file's, not an in-game size. Transparency "
+             "data being present is not a proven clear background."),
+            ("Can I use the keyboard?",
+             "Tab and Shift+Tab move in visual order, Enter or Space "
+             "selects, Up and Down move within a list of rows or designs, "
+             "Esc backs out, F1 opens this help, and Ctrl+1 to Ctrl+4 jump "
+             "between Card, Tracks, Graffiti and Backups. The focus ring is "
+             "rectangular even where the paint is slanted; selection is the "
+             "yellow bar. While a write is running, navigation waits."),
+            ("Is my library synced or backed up?",
+             "Studio does not claim either. Records and copies live under "
+             "the library folder, which other software may sync, and synced "
+             "or network libraries, pulled cards, power loss and device "
+             "caches are unproven. A missing or synced-away record must not "
+             "read as a clean history, so an empty stopped list is what "
+             "Studio can see, not a promise."),
+            ("What should I send when I ask for help?",
+             "The counts-only text on About, read before you share it, plus "
+             "the exact refusal wording. No names, paths or file names from "
+             "your PC are in that text, and Studio never sends anything "
+             "anywhere itself."),
+        ]
+        cols = QWidget(); cb = hbox(cols, spacing=14)
+        for half in (qa[::2], qa[1::2]):
+            col = QWidget(); vb = vbox(col, spacing=8)
+            for title, body in half:
+                vb.addWidget(card_box(title, body))
+            vb.addStretch(1); cb.addWidget(col, 1)
+        rows = [section("Troubleshooting and honest limits",
+                        "refusals in words, nothing guessed"), cols]
+        return (self._about_sub("Troubleshooting"), self._main(rows), None)
+
+
+class _Preview(_Focusable):
+    def __init__(self, path, mode):
+        super().__init__()
+        self.path = Path(path) if path else None; self.mode = mode
+        self.clicked = None
+
+    def _activate(self):
+        if self.clicked:
+            self.clicked()
+
+    def mousePressEvent(self, e):
+        self._activate()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        if self.mode == "Checker":
+            for y in range(0, self.height(), 8):
+                for x in range(0, self.width(), 8):
+                    p.fillRect(x, y, 8, 8, QColor("#c9ccd6" if (x // 8 + y // 8) % 2
+                                                   else "#8f93a0"))
+        else:
+            p.fillRect(self.rect(), QColor("#1a1b22" if self.mode == "Dark"
+                                           else "#f2efe6"))
+        pm = QPixmap(str(self.path)) if self.path else QPixmap()
+        if not pm.isNull():
+            pm = pm.scaled(self.width() - 16, self.height() - 10,
+                           Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+            p.drawPixmap((self.width() - pm.width()) // 2,
+                         (self.height() - pm.height()) // 2, pm)
+        if self.show_focus():
+            focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+
+
+def main(argv=None) -> int:
+    app = QApplication(argv if argv is not None else sys.argv)
+    if high_contrast_requested(app.arguments()[1:]):
+        apply_high_contrast(app.palette(), app.font().family())
+    args = [a for a in app.arguments()[1:] if not a.startswith("-")]
+    window = StudioWindow(card_path=args[0] if args else None)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

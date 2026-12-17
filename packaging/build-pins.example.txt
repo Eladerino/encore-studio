@@ -1,0 +1,48 @@
+Encore Studio build pins, template. Prepared Dec 17, 2026.
+
+Copy this to packaging/build-pins.txt at first real build and fill
+every line from the environment that actually builds the release.
+A line left as UNPINNED means the build is a desk test, not a release.
+Nothing below is a chosen pin yet, including the desk versions noted
+for reference. Choosing pins is a build-time decision, recorded here
+with the reason, not inherited from whatever happened to be installed.
+
+python:       UNPINNED  (exact version and build, 64-bit; desk reference
+                         Dec 17, 2026: the Qt window ran under Python
+                         3.12.5 on Windows and the core tests under
+                         3.12.3 on Linux. Reference only.)
+pyside6:      UNPINNED  (exact version and which wheels: PySide6,
+                         PySide6-Essentials, PySide6-Addons, shiboken6,
+                         each with its version. Desk reference Dec 17,
+                         2026: PySide6 6.8.1 ran the window. Reference
+                         only.)
+qt:           UNPINNED  (the Qt version inside that PySide6, and every
+                         Qt component and plugin actually in the onedir
+                         folder. The window imports QtCore, QtGui, QtSvg
+                         and QtWidgets; the folder may hold more, and
+                         the folder is what gets inventoried.)
+pyinstaller:  UNPINNED  (exact version, plus pyinstaller-hooks-contrib.
+                         Absent from the machine this template was
+                         prepared on, Dec 17, 2026. The spec is written
+                         in the current onedir style; check it against
+                         the pinned version before trusting it, and note
+                         whether the runtime lands in _internal or flat.)
+ffmpeg:       UNRESOLVED (supply model not decided: the player's own
+                         FFmpeg found on PATH, or a pinned LGPL build
+                         shipped as a separate replaceable executable.
+                         Today the code only looks on PATH and bundles
+                         nothing. If bundled: exact version, commit,
+                         build configuration, proof it is LGPL and not
+                         nonfree, binary hash, corresponding source.)
+looping:      NOT BUNDLED (VGAudioCli or radx, gated. If one ever ships:
+                         source repository, pinned commit, local changes,
+                         reproducible build, binary hash, full MIT text.)
+fonts:        PINNED BY HASH (bundled Dec 17, 2026 from the official
+                         google/fonts repository; files and SHA-256
+                         hashes in docs/NOTICES.md. A font update is a
+                         new pin with new hashes, not a silent swap.)
+windows:      UNPINNED  (build machine Windows version, and the oldest
+                         Windows the release claims to run on, tested
+                         rather than assumed.)
+commit:       UNPINNED  (the exact Studio commit the zip was built from,
+                         once Studio has its own repo.)
