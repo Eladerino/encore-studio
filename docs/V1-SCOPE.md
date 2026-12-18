@@ -658,3 +658,15 @@ for anything shipped:
   compatibility, ships no CRI code or binaries, and implies no endorsement or
   affiliation. Unofficial fan project, no game data, players supply their own
   game and their own music.
+
+## Addendum, Dec 18, 2026: mod packs
+
+Brandon asked for graffiti and mod staging ("Build both"). This supersedes
+the graffiti cut and the "no loose-file overlay" line above. Encore gained a
+read-only `mods` folder on branch `mods-folder` (not on main), and Studio
+gained the Mods tab on branch `mods-graffiti`: graffiti from a shelf PNG for
+a stock slot, a song in place of a stock song, and packs put on or taken off
+the card behind Review with backups and undo. Both are host-tested only and
+labelled as not yet played on a Switch. Stock names are read from the
+player's game folder by name only. Graffiti pack import from other people
+and the holding folder stay out.

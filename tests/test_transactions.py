@@ -237,7 +237,7 @@ class GraffitiTests(unittest.TestCase):
                       " ".join(result.info.warnings))
         plan = plan_graffiti_import(self.layout, [art], "xl")
         self.assertTrue(plan.ok, plan.summary(self.layout))
-        self.assertIn("cannot import custom graffiti yet", " ".join(plan.warnings))
+        self.assertIn("Nothing on a shelf shows up in game", " ".join(plan.warnings))
         apply_plan(self.layout, plan)
         kept = self.layout.library_dir / "graffiti" / "xl" / "piece.png"
         self.assertEqual(kept.read_bytes(), art.read_bytes())
