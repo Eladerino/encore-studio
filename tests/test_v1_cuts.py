@@ -126,57 +126,22 @@ class ArchiveCutTests(Base):
                 [(name, "jsrf-mix 1\n"), ("01.adx", adx_bytes())],
                 name + ".zip"))
             self.assertFalse(report.ok)
-            self.assertIn("Joined tracks are not available",
+            self.assertIn("join songs in Studio",
                           "; ".join(str(r) for r in report.refusals))
 
 
-class JoinedGateTests(Base):
-    def test_render_refuses_before_anything_with_no_number(self):
-        with self.assertRaises(GatedRefusal) as cm:
-            render_mix_no_loop([], self.base / "Mix.adx",
-                               acknowledge_no_loop=True)
-        self.assertEqual(str(cm.exception), JOINED_TRACKS_GATED)
-        self.assertFalse(any(c.isdigit() for c in JOINED_TRACKS_GATED))
-        self.assertFalse((self.base / "Mix.adx").exists())
-
-    def test_identifiable_joined_install_and_enable_refused(self):
+class JoinedTrackStagingTests(Base):
+    def test_joined_track_with_recipe_stages_like_any_track(self):
+        # Joined tracks are built now: a recipe beside a track no longer
+        # blocks it, on install or enable.
         layout = self.card()
         src = self.base / "in"
         src.mkdir()
         track = src / "Joined.adx"
         track.write_bytes(adx_bytes())
         (src / "mix.txt").write_text("jsrf-mix 1\nname=Joined\n")
-        for destination in ("active", "library"):
-            plan = plan_install_tracks(layout, [track],
-                                       destination=destination)
-            self.assertFalse(plan.ok)
-            self.assertIn("Joined tracks are not available",
-                          " ".join(plan.refusals))
-            self.assertEqual(plan.operations, [])
-        # Same in the library: a master with its recipe cannot enable.
-        masters = self.library / "tracks"
-        masters.mkdir(parents=True)
-        (masters / "Joined.adx").write_bytes(adx_bytes())
-        (masters / "Joined.mix.txt").write_text("jsrf-mix 1\n")
-        plan = plan_enable_tracks(layout, ["Joined.adx"])
-        self.assertFalse(plan.ok)
-        self.assertIn("Joined tracks are not available",
-                      " ".join(plan.refusals))
-        self.assertEqual(plan.operations, [])
-
-    def test_sidecar_appearing_after_preview_blocks_apply(self):
-        layout = self.card()
-        src = self.base / "in"
-        src.mkdir()
-        track = src / "One.adx"
-        track.write_bytes(adx_bytes())
-        plan = plan_install_tracks(layout, [track])
+        plan = plan_install_tracks(layout, [track], destination="library")
         self.assertTrue(plan.ok, plan.summary(layout))
-        (src / "mix.txt").write_text("jsrf-mix 1\nname=One\n")
-        with self.assertRaises(Refusal) as cm:
-            apply_plan(layout, plan)
-        self.assertEqual(cm.exception.code, "gated")
-        self.assertFalse((self.encore / "custom_tracks" / "One.adx").exists())
 
     def test_ordinary_track_still_stages(self):
         # No duration rule is invented: a plain ADX with no recipe is an

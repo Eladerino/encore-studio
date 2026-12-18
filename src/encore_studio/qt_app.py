@@ -66,13 +66,15 @@ from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
                   verify_adx)
 from .common import (JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
                      human_bytes)
-from .converter import (ConvertOptions, convert_track_no_loop,
+from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
+                        ConvertOptions, LoopRequest, convert_track,
                         ffmpeg_override, ffmpeg_status, probe_audio,
-                        set_ffmpeg_path)
+                        render_joined_track, set_ffmpeg_path)
 from .detection import checklist, detect_layout, unpack_note
 from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
                        list_graffiti_shelves, plan_graffiti_import)
 from .library import default_library_dir, nearest_existing
+from .saves import PUT_BACK_STEPS, copy_saves
 from .manifest import manifest_summary
 from .transactions import (apply_missing_folder_repair, apply_plan,
                            apply_recovery, apply_undo_plan, assess_recovery,
@@ -857,6 +859,37 @@ class Toggle(_Button):
             focus_ring(p, QRectF(0, 0, 68, 26))
 
 
+class RadioCard(_Button):
+    """A whole-card choice: Tab reaches it, Enter or Space picks it."""
+
+    def __init__(self, on, on_click=None):
+        super().__init__(); self.on = on
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        if on_click:
+            self.clicked.connect(on_click)
+
+    def sizeHint(self):
+        return self.layout().sizeHint() if self.layout() else super().sizeHint()
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def hasHeightForWidth(self):
+        return bool(self.layout()) and self.layout().hasHeightForWidth()
+
+    def heightForWidth(self, w):
+        return self.layout().totalHeightForWidth(w) if self.layout() else -1
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.fillRect(self.rect(), PANEL)
+        p.setPen(QPen(Y1 if self.on else TBORD, 1))
+        p.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
+        if self.show_focus():
+            focus_ring(p, QRectF(0, 0, self.width(), self.height()))
+
+
 class SkewChip(_Button):
     """Jump / step chips."""
 
@@ -1187,6 +1220,9 @@ class StudioWindow(QMainWindow):
         self.recovery_id = ""; self.recovery_action = ""
         self.convert_ack = False; self.convert_probe = None
         self.convert_probe_note = ""
+        self.convert_loop = True; self.convert_loop_start = "0.0"
+        self.join_picks = []; self.join_name = "My Joined Track"
+        self.join_fade = "4.0"; self.join_loop = True
         self.done_title = "WRITTEN"; self.done_undo = True
         self._needs_attention = False
         self._p_bar = None; self._p_text = None; self._p_cancel = None
@@ -1287,6 +1323,7 @@ class StudioWindow(QMainWindow):
             return self.go(self._about_return)
         self.go({"review": self.plan_back, "convert": "tracks",
                  "convert_review": "convert", "rename": "tracks",
+                 "join": "tracks",
                  "recovery": "backups",
                  "done": self.plan_back}.get(self.page, "card"))
 
@@ -1463,6 +1500,7 @@ class StudioWindow(QMainWindow):
         w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
         active = {"card": "card", "tracks": "tracks", "convert": "tracks",
                   "convert_review": "tracks", "graffiti": "graffiti",
+                  "join": "tracks",
                   "backups": "backups", "recovery": "backups",
                   "rename": "tracks",
                   "review": self.plan_back, "working": self.plan_back,
@@ -1560,6 +1598,7 @@ class StudioWindow(QMainWindow):
     def _page(self):
         return {"card": self._card, "tracks": self._tracks,
                 "convert": self._convert, "convert_review": self._convert_review,
+                "join": self._join,
                 "review": self._review, "working": self._working,
                 "done": self._done, "graffiti": self._graffiti,
                 "backups": self._backups, "recovery": self._recovery,
@@ -1907,8 +1946,9 @@ class StudioWindow(QMainWindow):
             self.sel_track = entries[0].name
         count = sum(1 for e in entries if e.active_path is not None
                     and is_listable_adx(e.active_path))
-        join = Btn("Join songs…", icon="join", desc=JOINED_TRACKS_GATED)
-        join.setEnabled(False)
+        join = Btn("Join songs…", icon="join", desc=JOINED_TRACKS_GATED,
+                   on_click=lambda: self.go("join"))
+        join.setEnabled(bool(self.layout))
         tool_btns = [Btn("Convert a song…", icon="plus",
                          on_click=lambda: self.go("convert")), join,
                      Btn("Import files…", icon="folder",
@@ -2098,9 +2138,9 @@ class StudioWindow(QMainWindow):
                 f"<b>In the game it's called {esc(Path(entry.name).stem)}.</b> "
                 "The file name is the name you see, so keep it readable.",
                 esc(entry.reason),
-                "Studio checks the ADX header, not loop points: it has no "
-                "verified loop header layout, so no Loops or Plays once "
-                "claim is made for a file already here.",
+                "Studio reads the loop points in the ADX header, so the "
+                "line above says whether this track loops or plays once. "
+                "Encore loops a song from what is in the file.",
                 "If you picked this track for an area's soundtrack in "
                 "Encore, Encore remembers it by name."], extra)
         return sub, self._main(rows, bar), rail
@@ -2608,6 +2648,7 @@ class StudioWindow(QMainWindow):
             self.convert_source = Path(picked)
             self.convert_name = self.convert_source.stem
             self.convert_ack = False  # the silence choice is per song
+            self.convert_loop = True; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
             if ffmpeg_status().available:
                 try:
@@ -2616,10 +2657,15 @@ class StudioWindow(QMainWindow):
                     self.convert_probe_note = str(exc)
             self.render()
 
-    def _radio(self, title, body, on=False, locked=False):
-        f = QFrame()
-        f.setStyleSheet(f"QFrame{{background:{PANEL.name()};border:1px solid "
-                        f"{(Y1 if on else TBORD).name()};}}")
+    def _radio(self, title, body, on=False, locked=False, on_click=None):
+        if on_click is not None and not locked:
+            f = RadioCard(on, on_click)
+            f.setSizePolicy(QSizePolicy.Policy.Preferred,
+                            QSizePolicy.Policy.Minimum)
+        else:
+            f = QFrame()
+            f.setStyleSheet(f"QFrame{{background:{PANEL.name()};border:1px solid "
+                            f"{(Y1 if on else TBORD).name()};}}")
         b = hbox(f, (12, 10, 12, 10), 10)
         dot = L("◉" if on else "○", 18, Y1 if on else DIM)
         b.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
@@ -2631,10 +2677,11 @@ class StudioWindow(QMainWindow):
         hb.addStretch(1); col.addWidget(head)
         col.addWidget(L(body, 12.5, DIM2, wrap=True))
         b.addLayout(col, 1)
-        # Not a control in v1: one real choice, one locked. Say so in the
-        # accessible name instead of offering a radio that cannot move.
+        for child in f.findChildren(QWidget):
+            child.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         f.setAccessibleName(title + (", chosen" if on else
-                                     ", locked" if locked else ""))
+                                     ", locked" if locked else
+                                     ", not chosen"))
         f.setAccessibleDescription(body)
         return f
 
@@ -2686,14 +2733,30 @@ class StudioWindow(QMainWindow):
         lb.addStretch(1)
         right = QWidget(); rb = vbox(right, spacing=8)
         rb.addWidget(lbl("When the song ends"))
+        def pick(loop):
+            self._save_convert_fields(); self.convert_loop = loop
+            self.render()
+        rb.addWidget(self._radio("Loop the song",
+                                 "When the song ends it goes back to the loop "
+                                 "point and keeps playing, the way Encore's "
+                                 "own music does. " + LOOP_UNTESTED_NOTE,
+                                 on=self.convert_loop,
+                                 on_click=lambda: pick(True)))
+        if self.convert_loop:
+            row = QWidget(); rr = vbox(row, spacing=4)
+            rr.addWidget(lbl("Loop back to (seconds into the converted song)"))
+            self._f_loop = field(self.convert_loop_start,
+                                 name="Loop back to, seconds")
+            rr.addWidget(self._f_loop)
+            rr.addWidget(note("0 loops the whole song. Studio rounds the "
+                              "point to the nearest earlier 32 samples, "
+                              "under a thousandth of a second."))
+            rb.addWidget(row)
         rb.addWidget(self._radio("Play once, then silence",
                                  "The next track won't start on its own. "
-                                 "You're choosing this on purpose.", on=True))
-        rb.addWidget(self._radio("Loop the whole song",
-                                 "Needs Studio's looping converter, which "
-                                 "hasn't passed its checks yet. A looping "
-                                 "encoder on PATH is not a verified one, and "
-                                 "no update is promised.", locked=True))
+                                 "You're choosing this on purpose.",
+                                 on=not self.convert_loop,
+                                 on_click=lambda: pick(False)))
         ack = QWidget(); ab = hbox(ack, spacing=10)
         tog = Toggle(self.convert_ack,
                      on_click=lambda: (self._save_convert_fields(),
@@ -2707,7 +2770,8 @@ class StudioWindow(QMainWindow):
         ab.addWidget(tog)
         ab.addWidget(L("Yes: play once, then silence. The next track will "
                        "not start on its own.", 13.5, W, 600, wrap=True), 1)
-        rb.addWidget(ack)
+        if not self.convert_loop:
+            rb.addWidget(ack)
         if not src:
             rb.addWidget(empty_box(
                 "No song chosen yet",
@@ -2715,8 +2779,9 @@ class StudioWindow(QMainWindow):
                 "it on this PC, downloads nothing, and writes nothing "
                 "until you review the conversion."))
         rb.addWidget(card_box("You'll get",
-                              f"{self.convert_name or 'your-song'}.adx · plays "
-                              "once. Goes into your library on this PC. Turn "
+                              f"{self.convert_name or 'your-song'}.adx · "
+                              + ("loops" if self.convert_loop else "plays once")
+                              + ". Goes into your library on this PC. Turn "
                               "it on afterwards to copy it to the card."))
         if not ff.available:
             rb.addWidget(banner("red", "FFmpeg not found", ff.detail
@@ -2734,19 +2799,22 @@ class StudioWindow(QMainWindow):
         cols = QWidget(); cb = hbox(cols, spacing=16)
         cb.addWidget(left, 1); cb.addWidget(right, 1)
         primary = Btn("Review", "primary", "arrow", on_click=self._convert_next)
+        ready = self.convert_loop or self.convert_ack
         primary.setEnabled(bool(src) and ff.available and bool(self.layout)
-                           and self.convert_ack)
+                           and ready)
         bar = actionbar(Btn("Cancel", on_click=lambda: self.go("tracks")),
                         ("No loudness control in this version."
-                         + ("" if self.convert_ack else
+                         + ("" if ready else
                             " Turn on the play-once acknowledgement first."))
                         if self.layout
                         else "Choose a card folder first: the library lives "
                              "with that choice.", primary)
-        return sub, self._main([cols], bar), help_rail("Play once, then silence", [
+        return sub, self._main([cols], bar), help_rail(
+                "Loop or play once" if self.convert_loop else "Play once, then silence", [
             "Encore loops a track only if the file says where the loop is. "
-            "Studio can't write that yet, so this song plays to the end and stops.",
-            "After it stops, the area stays quiet until the next track is picked.",
+            "Studio writes that into the file when you choose Loop.",
+            "A song that plays once stops at the end, and the area stays "
+            "quiet until the next track is picked.",
             "Converting uses FFmpeg on this PC, on PATH or a file you "
             "pick. Studio "
             "checks the result is a standard 44.1 kHz stereo track before "
@@ -2759,6 +2827,25 @@ class StudioWindow(QMainWindow):
             self.convert_start = self._f_start.text()
             self.convert_end = self._f_end.text()
             self.convert_fade = self._f_fade.text()
+            if getattr(self, "_f_loop", None) is not None and self.convert_loop:
+                try:
+                    self.convert_loop_start = self._f_loop.text()
+                except RuntimeError:
+                    pass
+
+    def _loop_request(self):
+        """(LoopRequest or None, None) or (None, plain refusal)."""
+        if not self.convert_loop:
+            return None, None
+        text = (self.convert_loop_start or "").strip() or "0"
+        try:
+            value = float(text)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError
+        except ValueError:
+            return None, (f"The loop point ({text!r}) is not a number of "
+                          "seconds. Nothing was written.")
+        return LoopRequest(value), None
 
     def _convert_options(self):
         """(ConvertOptions, None) or (None, plain refusal). A typed time
@@ -2795,12 +2882,16 @@ class StudioWindow(QMainWindow):
                   "and is not journalled or undoable.", 14.5, W, wrap=True),
                 self._table([("On this PC", [("+", C1, dest.name,
                               f"Converted from {self.convert_source.name if self.convert_source else ''}, "
-                              "plays once, then checked as standard ADX.",
+                              + ("loops" if self.convert_loop else "plays once")
+                              + ", then checked as standard ADX.",
                               "-")])]),
                 note(f"Destination: {dest}"),
-                note("Acknowledged: play once, then silence. Looping stays "
-                     "locked, there is no loudness control, and cancelling "
-                     "the conversion leaves no partial track."
+                note(("Loops back to " + (self.convert_loop_start or "0")
+                      + " seconds when it ends. " + LOOP_UNTESTED_NOTE)
+                     if self.convert_loop else
+                     "Acknowledged: play once, then silence. There is no "
+                     "loudness control, and cancelling the conversion "
+                     "leaves no partial track."
                      if self.convert_ack else
                      "The play-once acknowledgement is off, so the core "
                      "would refuse. Go back and turn it on.")]
@@ -2808,6 +2899,7 @@ class StudioWindow(QMainWindow):
         # the destination out of the library tracks folder.
         name_bad = track_name_problem(self.convert_name + ".adx")
         _options, numbers_bad = self._convert_options()
+        numbers_bad = numbers_bad or self._loop_request()[1]
         source_bad = (source_problem(self.layout, self.convert_source)
                       if self.layout and self.convert_source else None)
         for bad in (name_bad and f"{self.convert_name}.adx: {name_bad}.",
@@ -2823,7 +2915,8 @@ class StudioWindow(QMainWindow):
                                "was written."))
         primary = Btn("Convert", "primary", "arrow",
                       focus_id="btn:do-convert", on_click=self._do_convert)
-        primary.setEnabled(self.convert_ack and not exists and not name_bad
+        primary.setEnabled((self.convert_loop or self.convert_ack)
+                           and not exists and not name_bad
                            and not numbers_bad and not source_bad
                            and ffmpeg_status().available)
         bar = actionbar(Btn("Back", icon="undo", on_click=lambda: self.go("convert")),
@@ -2834,7 +2927,8 @@ class StudioWindow(QMainWindow):
 
     def _do_convert(self):
         options, bad = self._convert_options()
-        bad = bad or track_name_problem(self.convert_name + ".adx") or (
+        loop, loop_bad = self._loop_request()
+        bad = bad or loop_bad or track_name_problem(self.convert_name + ".adx") or (
             source_problem(self.layout, self.convert_source)
             if self.layout and self.convert_source else None)
         if bad:
@@ -2858,8 +2952,8 @@ class StudioWindow(QMainWindow):
         ack = self.convert_ack
         self._start_work(
             "Converting your song",
-            lambda emit: convert_track_no_loop(
-                source, dest, options, acknowledge_no_loop=ack,
+            lambda emit: convert_track(
+                source, dest, options, loop=loop, acknowledge_no_loop=ack,
                 progress_callback=emit, cancel_event=cancel),
             on_ok, "convert", ["Song", "Review", "Working", "Done"],
             warn_title="The card is not being touched",
@@ -2867,6 +2961,164 @@ class StudioWindow(QMainWindow):
                  "target in your library, then commits it without "
                  "clobbering. It is not journalled or undoable. Turn the "
                  "track on afterwards, behind Review, to copy it to the card.",
+            progress_kind="fraction", cancel_event=cancel)
+
+    # ---------------------------------------------------------- join
+    def _join_pick(self):
+        picked, _ = QFileDialog.getOpenFileNames(
+            self, "Choose songs to join", "",
+            "Audio (*.wav *.flac *.mp3 *.ogg *.opus *.aac *.aiff *.adx)")
+        for raw in picked:
+            p = Path(raw)
+            bad = source_problem(self.layout, p) if self.layout else None
+            if bad:
+                self.error = f"Studio will not read {p.name}: {bad}."
+                continue
+            if p not in self.join_picks:
+                self.join_picks.append(p)
+        self.render()
+
+    def _join_move(self, i, step):
+        self._save_join_fields()
+        j = i + step
+        if 0 <= j < len(self.join_picks):
+            self.join_picks[i], self.join_picks[j] = self.join_picks[j], self.join_picks[i]
+        self.render()
+
+    def _join_drop(self, i):
+        self._save_join_fields()
+        del self.join_picks[i]
+        self.render()
+
+    def _save_join_fields(self):
+        for attr, name in (("_f_jname", "join_name"), ("_f_jfade", "join_fade")):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    setattr(self, name, w.text().strip())
+                except RuntimeError:
+                    pass
+
+    def _join(self):
+        sub = [self._stepbar("Back to Tracks", "tracks",
+                             ["Songs", "Working", "Done"], 1)]
+        ff = ffmpeg_status()
+        left = QWidget(); lb = vbox(left, spacing=7)
+        lb.addWidget(lbl("Songs, in playing order"))
+        if not self.join_picks:
+            lb.addWidget(empty_box("No songs yet",
+                                   "Add two or more of your own songs, or ADX "
+                                   "tracks. Studio reads them on this PC and "
+                                   "writes nothing until you press Join."))
+        for i, p in enumerate(self.join_picks):
+            row = QWidget(); rb_ = hbox(row, spacing=8)
+            rb_.addWidget(L(f"{i + 1}.", 13.5, DIM, 800))
+            rb_.addWidget(L(p.name, 13.5, W, 700), 1)
+            up = Btn("Up", "ghost", on_click=lambda _=False, i=i: self._join_move(i, -1))
+            up.setEnabled(i > 0); up.setAccessibleName(f"Move {p.name} up")
+            down = Btn("Down", "ghost", on_click=lambda _=False, i=i: self._join_move(i, 1))
+            down.setEnabled(i < len(self.join_picks) - 1)
+            down.setAccessibleName(f"Move {p.name} down")
+            drop = Btn("Remove", "ghost", on_click=lambda _=False, i=i: self._join_drop(i))
+            drop.setAccessibleName(f"Remove {p.name} from the joined track")
+            for b_ in (up, down, drop):
+                rb_.addWidget(b_)
+            lb.addWidget(row)
+        lb.addWidget(Btn("Add songs…", icon="plus", on_click=self._join_pick,
+                         desc="Choose songs or ADX tracks on this PC."))
+        lb.addStretch(1)
+        right = QWidget(); rb = vbox(right, spacing=8)
+        rb.addWidget(lbl("Name in the game"))
+        self._f_jname = field(self.join_name, name="Joined track name in the game")
+        rb.addWidget(self._f_jname)
+        rb.addWidget(lbl("Crossfade between songs (seconds, 0 to 12)"))
+        self._f_jfade = field(self.join_fade, name="Crossfade, seconds")
+        rb.addWidget(self._f_jfade)
+
+        def pick(loop):
+            self._save_join_fields(); self.join_loop = loop; self.render()
+        rb.addWidget(self._radio("Loop the joined track",
+                                 "After the last song it starts again from "
+                                 "the first. Looping has not been played on a Switch by "
+                                 "Studio's makers yet. If the loop sounds wrong in "
+                                 "Encore, join the songs again to play once.",
+                                 on=self.join_loop, on_click=lambda: pick(True)))
+        rb.addWidget(self._radio("Play once, then silence",
+                                 "After the last song the area goes quiet "
+                                 "until the next track is picked.",
+                                 on=not self.join_loop,
+                                 on_click=lambda: pick(False)))
+        rb.addWidget(card_box("You'll get",
+                              f"{self.join_name or 'your-mix'}.adx · one entry "
+                              "in Encore's menu, no skip inside it. Up to "
+                              f"{MAX_JOINED_SECONDS // 60} minutes. Goes into "
+                              "your library on this PC; turn it on to copy it "
+                              "to the card."))
+        if not ff.available:
+            rb.addWidget(banner("red", "FFmpeg not found", ff.detail))
+        rb.addStretch(1)
+        cols = QWidget(); cb = hbox(cols, spacing=16)
+        cb.addWidget(left, 1); cb.addWidget(right, 1)
+        primary = Btn("Join", "primary", "join", focus_id="btn:do-join",
+                      on_click=self._do_join)
+        primary.setEnabled(len(self.join_picks) >= 2 and ff.available
+                           and bool(self.layout))
+        bar = actionbar(Btn("Cancel", on_click=lambda: self.go("tracks")),
+                        "Joining writes one checked track into your PC "
+                        "library. The card is not touched.", primary)
+        return sub, self._main([cols], bar), help_rail("Joined tracks", [
+            "Studio crossfades the songs you pick into one track. Encore "
+            "shows it as one entry in the Music menu, named after the file.",
+            "There is no skip inside a joined track: it plays as one song.",
+            f"Joined tracks can be up to {MAX_JOINED_SECONDS // 60} minutes "
+            "for now. Long ones have not been played on a Switch yet, so the "
+            "limit is careful on purpose."])
+
+    def _do_join(self):
+        self._save_join_fields()
+        name = (self.join_name or "").strip()
+        bad = track_name_problem(name + ".adx")
+        try:
+            fade = float(self.join_fade or "0")
+            if not math.isfinite(fade) or not 0 <= fade <= 12:
+                raise ValueError
+        except ValueError:
+            bad = bad or "the crossfade must be a number of seconds from 0 to 12"
+            fade = 0.0
+        for p in self.join_picks:
+            why = source_problem(self.layout, p) if self.layout else None
+            if why:
+                bad = bad or f"Studio will not read {p.name}: {why}"
+        dest = self.library_dir / "tracks" / (name + ".adx")
+        if dest.exists() or dest.is_symlink():
+            bad = bad or (f"{dest.name} is already in your library, and joining "
+                          "never overwrites it. Choose another name")
+        if bad:
+            self.error = str(bad).rstrip(".") + ". Nothing was written."
+            return self.render()
+        picks, loop = list(self.join_picks), self.join_loop
+
+        def on_ok(result):
+            self.done_text = (f"Joined {len(picks)} songs into {result.path.name}. "
+                              f"{result.verify_reason}. "
+                              + " ".join(result.warnings)
+                              + " It is in your library only; turn it on "
+                                "behind Review to copy it to the card.")
+            self.done_title = "JOINED"; self.done_undo = False
+            self.join_picks = []
+            self.plan_back = "tracks"; self.go("done")
+
+        self.plan_back = "tracks"
+        cancel = threading.Event()
+        self._start_work(
+            "Joining your songs",
+            lambda emit: render_joined_track(
+                picks, dest, fade, loop=loop,
+                progress_callback=emit, cancel_event=cancel),
+            on_ok, "join", ["Songs", "Working", "Done"],
+            warn_title="The card is not being touched",
+            warn="Joining writes a checked scratch file beside the target in "
+                 "your library, then keeps it without overwriting anything.",
             progress_kind="fraction", cancel_event=cancel)
 
     # ---------------------------------------------------------- graffiti
@@ -3054,17 +3306,60 @@ class StudioWindow(QMainWindow):
 
     def _save_rows(self):
         status = save_backup_status(self.layout)
-        rows = [section("Save copies", "gated")]
+        copies = status.get("copies") or []
+        rows = [section("Save copies",
+                        f"{len(copies)} on this PC" if copies else "before every change")]
         row = QWidget(); b = hbox(row, spacing=12)
-        b.addWidget(Chip("Locked", "mute", "lock"))
-        b.addWidget(L(status["detail"] + " Putting saves back is not in "
-                      "this version of Studio either, so there is no "
-                      "restore button.", 13.5, W, wrap=True), 1)
-        copy = Btn("Copy my saves now", icon="lock", small=True,
-                   focus_id="btn:save-copy-gated", desc=status["detail"])
-        copy.setEnabled(False); b.addWidget(copy)
+        ready = status["state"] == "ready"
+        b.addWidget(Chip("Ready" if ready else "No saves yet",
+                         "ok" if ready else "mute", "ok" if ready else "info"))
+        b.addWidget(L(status["detail"], 13.5, W, wrap=True), 1)
+        copy = Btn("Copy my saves now", icon="folder", small=True,
+                   focus_id="btn:save-copy", desc=status["detail"],
+                   on_click=self._copy_saves_now)
+        copy.setEnabled(ready and not self.busy); b.addWidget(copy)
         rows.append(row)
+        for c in copies[:8]:
+            line = QWidget(); lb_ = hbox(line, spacing=12)
+            when = c.created_utc.replace("T", " ").replace("Z", " UTC") or "unknown time"
+            lb_.addWidget(L(when, 13, W, 700))
+            lb_.addWidget(L((c.reason or "") + f" · {c.files} file{'' if c.files == 1 else 's'} · "
+                            f"{human_bytes(c.size)}"
+                            + ("" if c.complete else " · record unreadable"),
+                            12.5, DIM2, wrap=True), 1)
+            show = Btn("Show", "ghost", icon="folder", small=True,
+                       on_click=lambda _=False, p=c.path: QDesktopServices.openUrl(
+                           QUrl.fromLocalFile(str(p))))
+            show.setAccessibleName(f"Show the save copy from {when}")
+            lb_.addWidget(show)
+            rows.append(line)
+        if copies:
+            rows.append(note(PUT_BACK_STEPS))
         return rows
+
+    def _copy_saves_now(self):
+        if not self.layout or self.busy:
+            return
+
+        def on_ok(result):
+            if result is None:
+                self.done_text = "There were no saves on the card to copy."
+            else:
+                self.done_text = (f"Copied {result.files} save files "
+                                  f"({human_bytes(result.size)}) to this PC "
+                                  f"and read every one back. They are in "
+                                  f"{result.path}.")
+            self.done_title = "SAVES COPIED"; self.done_undo = False
+            self.plan_back = "backups"; self.go("done")
+
+        self.plan_back = "backups"
+        layout = self.layout
+        self._start_work("Copying your saves",
+                         lambda: copy_saves(layout, "Copied on request"),
+                         on_ok, "backups", ["Copy", "Done"],
+                         warn_title="Leave the card in",
+                         warn="Studio reads your saves and writes only to "
+                              "this PC. Nothing on the card changes.")
 
     def _where_rows(self, history=None):
         rows = [section("Where things are kept")]
@@ -3447,7 +3742,7 @@ class StudioWindow(QMainWindow):
                      "Download, supply or change game files",
                      "Go online, or need an account",
                      "Show loose-file mods as working",
-                     "Restore saves, change presets, or join tracks in this version",
+                     "Put saves back for you, or change presets or loudness",
                      "Update itself, or update Encore for you"):
             lb.addWidget(L("•  " + text, 13.5, W, wrap=True))
         lb.addWidget(section("Made for"))
@@ -3528,11 +3823,9 @@ class StudioWindow(QMainWindow):
                 "none is included, "
                 "and v1 does not bundle one. Studio is "
                 "not an FFmpeg product.",
-                "VGAudio by Alex Barney · MIT, and radx by OnVar (Isaac "
-                "Lozano) · MIT · the loop-capable ADX encoder candidates. "
-                "Neither is included in this version, looping stays gated, "
-                "and whichever ever ships is built from pinned source with "
-                "its notice. Never CRI SDK tools, never an unknown binary.",
+                "Looping ADX: Studio writes the loop points itself, in its "
+                "own code, on top of FFmpeg's ADX audio. No VGAudio, radx "
+                "or CRI SDK tools are used or included.",
                 "Inter and Sedgwick Ave Display · OFL-1.1, bundled with "
                 "their licence texts. The app downloads no fonts."):
             rb.addWidget(L(text, 13, W, wrap=True))
@@ -3655,15 +3948,17 @@ class StudioWindow(QMainWindow):
              "is refused and nothing is written. Importing a finished ADX "
              "still works."),
             ("My song plays once, then silence",
-             "That is the labelled no-loop conversion doing what it said. "
-             "FFmpeg cannot write looping ADX, the looping encoder stage "
-             "has not passed its checks, and Studio makes no Loops claim "
-             "for a file already on the card either. The next track does "
-             "not start on its own."),
-            ("Where are joined tracks, loudness and presets?",
-             JOINED_TRACKS_GATED + " Loudness control, presets, save "
-             "restore, graffiti pack import and a holding folder are out "
-             "of this version too, rather than half-built."),
+             "It was converted with Play once. Convert it again with Loop "
+             "the song, which is the default. Tracks shows Loops or Plays "
+             "once for every file on the card. The next track does not "
+             "start on its own. " + LOOP_UNTESTED_NOTE),
+            ("Can I play several songs back to back?",
+             JOINED_TRACKS_GATED),
+            ("Where are loudness and presets?",
+             "Loudness control, presets, putting saves back for you, "
+             "graffiti pack import and a holding folder are out of this "
+             "version, rather than half-built. Save copies are made "
+             "before every change; Backups says how to put one back."),
             ("How many tracks fit?",
              f"Only valid, listable ADX counts toward Encore's "
              f"{MAX_ACTIVE_TRACKS}; non-ADX and invalid ADX files take no "

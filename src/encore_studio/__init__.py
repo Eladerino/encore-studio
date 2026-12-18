@@ -6,7 +6,8 @@ NRO, or run mod code. No account, no telemetry, no network.
 The library is on the PC under Documents by default and keeps the master;
 the card holds an active copy.
 """
-from .adx import AdxInfo, AdxResult, is_listable_adx, verify_adx
+from .adx import (AdxInfo, AdxResult, LoopInfo, is_listable_adx, read_loop,
+                  verify_adx, with_loop)
 from .archive import ArchiveReport, extract_zip_safely, inspect_zip
 from .common import (JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT,
                      DriftRefusal, GatedRefusal, Refusal)
@@ -16,7 +17,8 @@ from .converter import (
     clear_ffmpeg_path, encoder_status, ffmpeg_override, ffmpeg_status,
     find_ffmpeg, prepare_wav, probe_audio,
     set_ffmpeg_path,
-    render_mix_no_loop,
+    render_mix_no_loop, LoopRequest, convert_track, render_joined_track,
+    MAX_JOINED_SECONDS, LOOP_UNTESTED_NOTE, JOINED_UNTESTED_NOTE,
 )
 from .detection import (
     CheckLine, Layout, UnpackNote, checklist, classify_own_game,
@@ -34,7 +36,7 @@ from .manifest import (
     verify_package_manifest,
 )
 # mix.py is internal prototype history, deliberately not exported:
-# joined tracks are gated whole in v1, with no proven length bound.
+# joined tracks are made by converter.render_joined_track instead.
 from .transactions import (
     BackupInfo, FolderRepairPlan, HistoryEntry, HistoryReport, Plan,
     TrackEntry, TransactionResult, ZipTrackImport, apply_missing_folder_repair,

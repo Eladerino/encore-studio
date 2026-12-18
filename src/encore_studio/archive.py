@@ -158,7 +158,8 @@ def inspect_zip(path: str | Path, max_total_bytes: int = MAX_TOTAL_BYTES,
                 continue
             leaf = low.rsplit("/", 1)[-1]
             if leaf == "mix.txt" or leaf.endswith(".mix.txt"):
-                refuse(JOINED_TRACKS_GATED)
+                refuse("a mix recipe is not imported from a zip; join "
+                       "songs in Studio with Join songs instead")
                 continue
             if low.endswith(".png"):
                 refuse("graffiti pack import is not in this version; "

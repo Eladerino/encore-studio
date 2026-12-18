@@ -115,39 +115,9 @@ def source_problem(layout: Layout, path: Path) -> str | None:
 
 
 def _has_joined_sidecar(path: Path) -> bool:
-    """True when a track is identifiable as joined by its recipe.
-
-    A rendered joined track was designed to travel with mix.txt (or a
-    per-track .mix.txt). An ADX with no sidecar is indistinguishable
-    from an ordinary track, and Studio invents no duration rule to
-    guess: the v1 gate covers every joined path Studio can identify,
-    plus the render and archive paths outright.
-    """
-    wanted = {conflict_key(path.stem + ".mix.txt"),
-              conflict_key(path.name + ".mix.txt")}
-    try:
-        siblings = [e for e in path.parent.iterdir() if e.is_file()]
-    except OSError:
-        return False
-    if any(conflict_key(e.name) in wanted for e in siblings):
-        return True
-    # A shared mix.txt identifies only the track it names, so a recipe
-    # sitting in a downloads folder never blocks unrelated tracks, and
-    # the individual songs a recipe lists stay ordinary tracks.
-    for e in siblings:
-        if conflict_key(e.name) != conflict_key("mix.txt"):
-            continue
-        try:
-            text = e.read_bytes()[:256 * 1024].decode("utf-8", "replace")
-        except OSError:
-            return False
-        for line in text.splitlines():
-            if line.strip() == "[track]":
-                break
-            key, sep, value = line.partition("=")
-            if sep and key.strip() == "name":
-                return conflict_key(value.strip()) in (
-                    conflict_key(path.stem), conflict_key(path.name))
+    """Joined tracks are ordinary ADX tracks now: Studio renders them
+    with Join songs and stages them like any other track, so no recipe
+    beside a file blocks it. Kept so older call sites stay simple."""
     return False
 
 
@@ -1552,6 +1522,8 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
     if any(o.volume == "card" for o in plan.operations):
         _check_fingerprint(layout, plan.card_fingerprint)
     _apply_space(layout, plan, card_free_bytes, library_free_bytes)
+    if any(o.volume == "card" for o in plan.operations):
+        _copy_saves_first(layout, "Before: " + plan.description)
 
     txid = _new_txid()
     for d in (_journal_dir(layout), layout.library_dir / "backups" / txid):
@@ -1868,6 +1840,8 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
         _same_volume(layout.switch_dir, layout.library_dir))
     if refusals:
         raise Refusal("Undo stopped: " + " ".join(refusals), code="no_space")
+    if any(op["volume"] == "card" for op in ops):
+        _copy_saves_first(layout, "Before undo: " + begin["description"])
 
     txid = _new_txid()
     for d in (_journal_dir(layout), layout.library_dir / "backups" / txid):
@@ -2266,20 +2240,30 @@ def transaction_history(layout: Layout) -> HistoryReport:
 
 
 def save_backup_status(layout: Layout | None = None) -> dict:
-    """Save backup stays gated, with the reason, and reads nothing.
+    """Where save copies stand for this card: built, with the facts."""
+    from .saves import list_save_copies, save_sources
+    if layout is None:
+        return {"state": "no_card", "available": False,
+                "detail": "Choose your card first. Studio copies your saves "
+                          "to this PC before every change it makes."}
+    udata, settings = save_sources(layout)
+    copies = list_save_copies(layout)
+    if udata is None and settings is None:
+        detail = ("No saves on this card yet. Encore keeps them in "
+                  "game/UDATA once you have saved in game. Studio will copy "
+                  "them to this PC before every change once they are there.")
+        return {"state": "no_saves", "available": False, "detail": detail,
+                "copies": copies}
+    detail = ("Studio copies your saves (game/UDATA) and Encore's settings "
+              "to this PC before every change it makes to the card, and "
+              "reads each copy back. It never writes saves to the card.")
+    return {"state": "ready", "available": True, "detail": detail,
+            "copies": copies}
 
-    The records do not verify a save folder, save file layout or the
-    save-versus-cache line; the save path in this module is a
-    defensive forbidden target and the synthetic fixtures are not
-    proof. Inventing a layout to copy from would risk copying cache,
-    missing the real saves, or both, while looking like a backup.
-    Save restore is cut from v1 outright."""
-    return {"state": "gated", "available": False,
-            "detail": ("Copying your saves is not in this version. The "
-                       "exact save layout and the line between saves and "
-                       "cache have not been verified yet, so Studio will "
-                       "not guess at a folder and call the copy a backup. "
-                       "Studio does not write your saves.")}
+
+def _copy_saves_first(layout: Layout, why: str) -> None:
+    from .saves import copy_saves
+    copy_saves(layout, why)
 
 
 # ---------------------------------------------------------- recovery acts

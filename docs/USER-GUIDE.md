@@ -21,13 +21,15 @@ Read this first, because the honest list is long.
   folder only. If that folder is not there, it stops and explains.
 - It cannot update Encore or itself. Manual update instructions are in
   About, and you follow them outside Studio.
-- It cannot make a looping track yet. Converted tracks play once, then
-  silence. Joined tracks are gated until hardware proves a real length
-  bound, and there is no loudness control.
+- Looping and long joined tracks have not been played on a Switch yet.
+  Studio writes standard ADX loop points and says so in the app; if a loop
+  sounds wrong in Encore, convert or join again with Play once. There is no
+  loudness control.
 - Custom graffiti is prep only. Encore cannot import it yet, and nothing in
   the Graffiti tab will show up in game yet.
-- There are no loose-file mods, no presets, no save restore, and no built
-  save backup. Save backup is planned only.
+- There are no loose-file mods and no presets. Studio copies your saves to
+  the PC before every change, but it does not put them back for you: that
+  is a few steps by hand, written out on the Backups page.
 - It cannot tell whether your game is the supported version, that an install
   is authentic or safe, or that a mod will work in game. The package check
   says files match the package they came in, and nothing stronger.
@@ -98,11 +100,25 @@ checks the pick by running it before trusting it). With no FFmpeg the
 Convert screen says so plainly and conversion stays unavailable.
 Studio downloads nothing to fix that.
 
-Converted output is a labelled no-loop track: it plays once, then the game
-goes silent until it changes music. FFmpeg cannot write looping ADX, and the
-looping stage is gated until an encoder is verified and a looping track is
-proven on hardware. There is no loudness control and no loudness claim.
-Studio checks its own output header and fails loudly on a mismatch.
+Converted tracks loop by default. FFmpeg makes the ADX audio, then Studio
+writes the loop points into the header itself: from the point you pick
+(0 loops the whole song) to the end. Studio rounds the loop point to the
+nearest earlier 32 samples. Choose Play once instead and the song plays
+once, then the area goes quiet until the next track is picked; Studio asks
+you to confirm that choice. Tracks shows Loops or Plays once for every ADX
+file, read from its header. There is no loudness control and no loudness
+claim. Studio checks its own output header and fails loudly on a mismatch.
+
+## Join songs
+
+Join songs, on the Tracks tab, crossfades 2 to 40 of your songs into one
+track, in the order you set, with a crossfade of 0 to 12 seconds. You can
+use ADX tracks as well as ordinary audio. The result loops back to the
+first song by default, or plays once. It is one entry in Encore's music
+menu, named after the file, with no skip inside it. A joined track can be up
+to 30 minutes for now, because long ones have not been played on a Switch
+yet. It goes into your PC library like a converted song; turn it on to copy
+it to the card.
 
 ## Graffiti prep
 
@@ -120,9 +136,19 @@ or remove, and a journal record, on the PC. Undo covers the most recent
 undoable recorded change, only the files recorded for that change, and only
 when its safety checks still pass. It does not target saves.
 
-The Backups screen is thin today because the core has no history list to
-show, and Studio does not invent rows to fill it. There is no save backup
-yet and no save restore in v1.
+## Save copies
+
+Before every change it makes to the card, and before every undo, Studio
+copies your saves (`switch/jsrf-encore/game/UDATA`) and Encore's settings
+file to the PC, under `save-copies` in your library. It reads every copied
+file back, and if the copy fails the change does not start. Copy my saves
+now on the Backups page makes one any time. Studio never writes saves to the
+card. To put a copy back: turn the Switch off, put the SD card in your PC,
+open the copy with Show, and copy its UDATA folder over
+`switch/jsrf-encore/game/UDATA` (and its settings file over
+`switch/jsrf-encore/settings` if you want your settings back too).
+Studio does not delete old save copies; remove ones you no longer want
+yourself.
 
 If Studio finds an interrupted or damaged record, it blocks writes and says
 so first. It does not offer automatic recovery it cannot do.
@@ -166,8 +192,9 @@ another PC wrote.
 Studio does not download FFmpeg. How FFmpeg is supplied in a release is still
 an open decision, recorded in `docs/PACKAGING.md`.
 
-**The converted track plays once, then silence.** Expected today. No-loop is
-the only conversion Studio offers, and it says so at export.
+**The converted track plays once, then silence.** It was converted with Play
+once. Tracks says Loops or Plays once for each file. Convert it again with
+Loop the song, which is the default.
 
 **It says the change will not fit.** Card and PC space are checked separately,
 when the plan is made and again when it is applied. Exact file bytes can miss

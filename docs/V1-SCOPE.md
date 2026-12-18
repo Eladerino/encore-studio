@@ -1,5 +1,16 @@
 # Encore Studio v1 scope and decision record
 
+> **Dec 18, 2026 update.** Brandon asked for every promised feature to work
+> and be wired in. Three gates below are now superseded by built features,
+> each with synthetic tests: looping ADX (Studio writes standard ADX v3 loop
+> points itself on FFmpeg's ADX frames, so no VGAudio or radx), joined tracks
+> (Join songs, capped at 30 minutes and 40 songs until a console flight
+> proves a real bound), and save copies before every card change and every
+> undo (`game/UDATA` plus the settings file, read back by SHA-256; restore
+> stays by hand). The console flights in "Release gates" still stand, and
+> the app labels looping and long joins as not yet played on a Switch. The
+> record below is kept as it was decided on Dec 17.
+
 Desk record, Dec 17, 2026, reconciled Dec 17 after the user directly
 confirmed seven calls at 08:47 NST: (1) a generated build-side package
 manifest in the Encore release, with no NRO change for that manifest

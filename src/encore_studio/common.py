@@ -29,12 +29,15 @@ class GatedRefusal(Refusal):
         super().__init__(message, code="gated")
 
 
-# V1 calls, Dec 17, 2026. Joined tracks are gated whole: no hardware
-# bound exists, so no number is stated and no duration rule is invented.
+# Joined tracks, Dec 18, 2026: built. Studio renders the chosen songs
+# into one crossfaded ADX (converter.render_joined_track), capped at 30
+# minutes until a long one has been played on a Switch.
 JOINED_TRACKS_GATED = (
-    "Joined tracks are not available in this version. Hardware testing "
-    "has not yet proved a real length bound, so Studio will not render, "
-    "enable or stage a joined track, and it will not invent a limit.")
+    "Joined tracks are made with Join songs on the Tracks page: Studio "
+    "crossfades the songs you pick into one track, up to 30 minutes, which "
+    "shows as one entry in Encore's menu with no skip inside it. Long "
+    "joined tracks have not been played on a Switch yet.")
+JOINED_TRACKS_NOTE = JOINED_TRACKS_GATED
 
 # About text only. There is no updater in the core: no download, no
 # player-supplied update file, and no write to app files.

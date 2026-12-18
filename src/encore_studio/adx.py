@@ -1,4 +1,4 @@
-"""Strict ADX verification for custom tracks.
+"""Strict ADX verification for custom tracks, and loop headers.
 
 What this proves: the file has a real ADX header in the converter profile
 (44100 Hz, stereo, standard encoding 3, version 3, unencrypted, nonzero
@@ -6,14 +6,17 @@ samples, 18 byte blocks of 4 bit samples), the header fits inside the
 file, and the file is at least as large as the declared sample count
 needs, without a large unexplained tail.
 
-What this does not prove: that the audio sounds right, that loop points
-(if any) are musical or even well formed, that the game will accept a
-very long file, or that the sample data was encoded well. Loop fields
-are deliberately not interpreted here; the records do not establish a
-verified loop header layout for this tool, and guessing one would be
-worse than saying so. A looping file made by a proper encoder should
-still pass the profile and size checks, because the size tolerance
-allows an end block and alignment padding.
+Loops: JSRF Encore's own custom_tracks README says loops come from the
+file itself. Studio reads and writes the standard CRI ADX version 3 loop
+fields (the layout public decoders such as vgmstream and VGAudio read):
+0x14 alignment samples, 0x16 and 0x18 loop flag, 0x1C loop start sample,
+0x20 loop start byte, 0x24 loop end sample, 0x28 loop end byte. A loop
+Studio writes reuses FFmpeg's ADX frames unchanged and only grows the
+header, so the audio is the same audio the no-loop mode makes.
+
+What this does not prove: that the audio sounds right, that a loop is
+musical, or that the game will accept a very long file. Looping has not
+been played on a Switch by Studio's makers yet, and the app says so.
 """
 from __future__ import annotations
 
@@ -61,6 +64,7 @@ class AdxInfo:
     flags: int
     expected_audio_bytes: int
     trailing_bytes: int
+    loop: "LoopInfo | None" = None
 
     @property
     def duration_seconds(self) -> float:
@@ -144,16 +148,25 @@ def verify_adx(path: str | Path) -> AdxResult:
             f"the file is {trailing} bytes longer than its header explains, "
             "so the header and the audio do not belong together",
         )
+    loop = None
+    try:
+        with open(p, "rb") as fh:
+            loop = _parse_loop(fh.read(header_size), samples, header_size,
+                               channels)
+    except (OSError, ValueError) as exc:
+        return AdxResult(False, f"the loop fields do not add up ({exc})")
     info = AdxInfo(
         path=p, size=size, header_size=header_size, encoding=encoding,
         block_size=block_size, bits_per_sample=bits, channels=channels,
         sample_rate=rate, samples=samples, version=version, flags=flags,
-        expected_audio_bytes=expected, trailing_bytes=trailing,
+        expected_audio_bytes=expected, trailing_bytes=trailing, loop=loop,
     )
+    looped = ("loops " + loop.describe(rate) if loop
+              else "plays once, no loop points")
     return AdxResult(
         True,
         f"real ADX, {info.duration_seconds:.1f} seconds, 44100 Hz stereo, "
-        "unencrypted, size matches its header",
+        f"unencrypted, size matches its header, {looped}",
         info,
     )
 
@@ -188,3 +201,97 @@ def is_listable_adx(path: str | Path, name: str | None = None) -> bool:
     return (head[4] in (3, 4) and head[18] in (3, 4)
             and head[7] in (1, 2) and 8000 <= rate <= 96000
             and samples != 0)
+
+
+# ------------------------------------------------------------------ loops
+LOOP_FIELDS_END = 0x2C
+COPYRIGHT = b"(c)CRI"
+LOOP_BYTE_ALIGN = 0x800  # CRI's usual alignment for the loop start byte
+
+
+@dataclass(frozen=True)
+class LoopInfo:
+    start_sample: int
+    end_sample: int
+    start_byte: int
+    end_byte: int
+
+    def describe(self, rate: int = RATE) -> str:
+        if self.start_sample == 0:
+            return "the whole track"
+        return (f"from {self.start_sample / rate:.2f} s to "
+                f"{self.end_sample / rate:.2f} s")
+
+
+def _frame_bytes(channels: int) -> int:
+    return BLOCK_SIZE * channels
+
+
+def _parse_loop(head: bytes, samples: int, header_size: int,
+                channels: int) -> LoopInfo | None:
+    """The v3 loop fields, checked against the file's own shape."""
+    if len(head) < LOOP_FIELDS_END or header_size < LOOP_FIELDS_END + len(COPYRIGHT):
+        return None
+    flag16 = struct.unpack(">H", head[0x16:0x18])[0]
+    flag32 = struct.unpack(">I", head[0x18:0x1C])[0]
+    if not flag16 and not flag32:
+        return None
+    s0, b0, s1, b1 = struct.unpack(">IIII", head[0x1C:0x2C])
+    frame = _frame_bytes(channels)
+    if not (0 <= s0 < s1 <= samples):
+        raise ValueError("loop start and end samples are out of order or past the end")
+    if s0 % SAMPLES_PER_BLOCK:
+        raise ValueError("loop start is not on a 32-sample frame")
+    if b0 != header_size + (s0 // SAMPLES_PER_BLOCK) * frame:
+        raise ValueError("loop start byte does not match the loop start sample")
+    if b1 != header_size + math.ceil(s1 / SAMPLES_PER_BLOCK) * frame:
+        raise ValueError("loop end byte does not match the loop end sample")
+    return LoopInfo(s0, s1, b0, b1)
+
+
+def read_loop(path: str | Path) -> LoopInfo | None:
+    result = verify_adx(path)
+    if not result.ok:
+        raise ValueError(result.reason)
+    return result.info.loop
+
+
+def with_loop(data: bytes, start_sample: int = 0,
+              end_sample: int | None = None) -> bytes:
+    """Return the same ADX audio with a version 3 loop header.
+
+    The frames are copied byte for byte; only the header grows, so the
+    loop start byte lands on a 2048-byte boundary as CRI's own tools
+    lay it out. start_sample is rounded down to a 32-sample frame and
+    end_sample defaults to the end of the track.
+    """
+    if len(data) < 32 or data[:2] != b"\x80\x00":
+        raise ValueError("not an ADX file")
+    old_header = struct.unpack(">H", data[2:4])[0] + 4
+    channels = data[7]
+    samples = struct.unpack(">I", data[12:16])[0]
+    if data[4] != ENCODING_STANDARD or data[5] != BLOCK_SIZE or data[18] != VERSION:
+        raise ValueError("only standard version 3 ADX can take a loop here")
+    if data[19] & ENCRYPTION_FLAG:
+        raise ValueError("an encrypted ADX cannot take a loop here")
+    end = samples if end_sample is None else int(end_sample)
+    start = (max(int(start_sample), 0) // SAMPLES_PER_BLOCK) * SAMPLES_PER_BLOCK
+    if not 0 <= start < end <= samples:
+        raise ValueError("the loop must start before it ends, inside the track")
+    if end - start < SAMPLES_PER_BLOCK * 4:
+        raise ValueError("the loop is too short to be useful")
+    frame = _frame_bytes(channels)
+    start_frames = start // SAMPLES_PER_BLOCK
+    minimum = LOOP_FIELDS_END + len(COPYRIGHT)
+    header = (-(start_frames * frame)) % LOOP_BYTE_ALIGN
+    while header < minimum:
+        header += LOOP_BYTE_ALIGN
+    start_byte = header + start_frames * frame
+    end_byte = header + math.ceil(end / SAMPLES_PER_BLOCK) * frame
+    head = bytearray(header)
+    head[0:0x14] = data[0:0x14]
+    struct.pack_into(">H", head, 2, header - 4)
+    struct.pack_into(">HHIIIII", head, 0x14, 0, 1, 1, start, start_byte,
+                     end, end_byte)
+    head[header - len(COPYRIGHT):header] = COPYRIGHT
+    return bytes(head) + data[old_header:]

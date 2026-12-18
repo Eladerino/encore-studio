@@ -1,19 +1,20 @@
-"""Converter boundary: FFmpeg preparation, labelled no-loop output, and
-a gated looping encoder stage.
+"""Converter: FFmpeg preparation, then ADX that plays once or loops.
 
-FFmpeg cannot write looping ADX. Its ADX encoder writes no loop fields,
-so FFmpeg output here is an explicit no-loop mode only: the track plays
-once, then silence. Looping needs VGAudioCli (primary) or radx after
-FFmpeg. This module never downloads binaries, never runs an unknown
-encoder, never uses a CRI SDK tool, and never forges or patches loop
-headers. Until a looping encoder is configured, hash verified, and its
-command line and output are proven, that stage refuses clearly.
+FFmpeg decodes, trims, fades and resamples, and writes the ADX frames.
+FFmpeg's own ADX header has no loop fields, so for a looping track Studio
+copies those frames byte for byte behind a standard version 3 loop header
+(see adx.with_loop) and checks the result with its own reader. Encore
+reads loops from the file, as its custom_tracks README says. Looping has
+not been played on a Switch by Studio's makers yet, and the app says so.
+
+Joined tracks render the chosen songs into one crossfaded ADX, which can
+also loop. Encore plays a custom track by swapping it in for one game
+music stream, so a joined track is one menu entry with no skip inside
+it. Studio caps a joined track at MAX_JOINED_SECONDS, a cautious limit
+until a long one has been played on a Switch.
 
 V1 has no loudness control and makes no loudness claim. The private
-loudnorm prototype below is uncalled history, with a placeholder value
-that was never calibrated by ear and is not a game-mix target. Joined
-tracks are likewise gated whole in v1 (see render_mix_no_loop); the
-private render prototype is not part of the v1 API.
+loudnorm prototype below is uncalled history.
 """
 from __future__ import annotations
 
@@ -29,9 +30,9 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .adx import NO_LOOP_WARNING, RATE, track_name_problem, verify_adx
-from .common import (JOINED_TRACKS_GATED, GatedRefusal, Refusal,
-                     conflict_key, sha256_file)
+from .adx import (NO_LOOP_WARNING, RATE, SAMPLES_PER_BLOCK, track_name_problem,
+                  verify_adx, with_loop)
+from .common import Refusal, conflict_key, sha256_file
 
 _PLACEHOLDER_LUFS_PROTOTYPE = -14.0  # uncalled, uncalibrated, not a v1 control
 LOOPING_ENCODERS = ("VGAudioCli", "radx_encode", "radx")
@@ -44,6 +45,21 @@ class ConvertOptions:
     fade_in: float = 0.0
     fade_out: float = 0.0
     overwrite: bool = False
+
+
+LOOP_UNTESTED_NOTE = (
+    "Looping has not been played on a Switch by Studio's makers yet. If a "
+    "loop sounds wrong in Encore, convert the song again to play once.")
+MAX_JOINED_SECONDS = 30 * 60
+MAX_JOINED_SONGS = 40
+
+
+@dataclass(frozen=True)
+class LoopRequest:
+    """Where the loop goes, in seconds on the converted track's own
+    timeline (after trim). None for end means the end of the track."""
+    start_seconds: float = 0.0
+    end_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -136,9 +152,8 @@ def ffmpeg_status() -> FfmpegStatus:
         True, path,
         ("FFmpeg is the file you picked. " if picked else
          "FFmpeg is on this PC. ") +
-        "Its ADX has no loop points: a converted "
-        "track plays once, then silence. Looping stays gated until a "
-        "verified looping encoder is proven.")
+        "Studio can make a track that plays once or one that loops. "
+        + LOOP_UNTESTED_NOTE, looping_available=True)
 
 
 @dataclass(frozen=True)
@@ -150,57 +165,76 @@ class AudioProbe:
 
 
 def encoder_status() -> dict:
-    """What is on PATH. Presence is not verification."""
-    found = {name: shutil.which(name) for name in LOOPING_ENCODERS}
-    return {"ffmpeg": find_ffmpeg(), "looping_on_path": found,
-            "looping_verified": False,
-            "note": ("A looping encoder on PATH is not a verified encoder. "
-                     "Looping output stays gated until one is configured, "
-                     "hash verified, and proven.")}
+    """Studio's loop header writer is built in; it needs only FFmpeg."""
+    return {"ffmpeg": find_ffmpeg(), "looping_builtin": True,
+            "note": "Loops are written by Studio itself over FFmpeg's ADX frames. "
+                    + LOOP_UNTESTED_NOTE}
 
 
 @dataclass(frozen=True)
 class LoopingEncoderConfig:
-    kind: str  # "vgaudio" or "radx"
+    """Kept for older callers. No outside encoder is run."""
+    kind: str
     path: Path
     sha256: str
 
 
+def _loop_samples(loop: LoopRequest, duration: float) -> tuple[int, int | None]:
+    for label, value in (("loop start", loop.start_seconds),
+                         ("loop end", loop.end_seconds)):
+        if value is not None and (not isinstance(value, (int, float))
+                                  or not math.isfinite(value) or value < 0):
+            raise Refusal(f"The {label} time is not a usable number of "
+                          "seconds, so nothing was converted.")
+    start = int(round(loop.start_seconds * RATE))
+    end = None if loop.end_seconds is None else int(round(loop.end_seconds * RATE))
+    if start >= int(duration * RATE) or (end is not None and end <= start):
+        raise Refusal("The loop must start before it ends, inside the "
+                      "converted track. Nothing was converted.")
+    if end is not None and loop.end_seconds > duration + 0.05:
+        raise Refusal("The loop end is past the end of the converted "
+                      "track. Nothing was converted.")
+    return start, end
+
+
+def _apply_loop(scratch: Path, start: int, end: int | None) -> None:
+    data = scratch.read_bytes()
+    samples = int.from_bytes(data[12:16], "big")
+    if end is not None:
+        end = min(end, samples)
+    try:
+        looped = with_loop(data, start, end)
+    except ValueError as exc:
+        raise Refusal(f"Studio could not write the loop: {exc}. Nothing "
+                      "was converted.", code="loop_failed")
+    scratch.write_bytes(looped)
+
+
 def encode_looping_adx(prepared_wav: str | Path, destination: str | Path,
                        loop_start_samples: int, loop_end_samples: int | None = None,
-                       config: LoopingEncoderConfig | None = None) -> ConvertResult:
-    """Pluggable gated stage. Refuses until a verified encoder exists.
+                       config=None) -> ConvertResult:
+    """A prepared 44100 Hz stereo WAV in, a verified looping ADX out.
 
-    The interface is fixed now (prepared 44100 Hz stereo WAV in, loop
-    points in samples on that timeline, verified ADX out) so a proven
-    VGAudioCli or radx stage can slot in without changing callers. No
-    command line is guessed here.
-    """
-    if config is None:
-        status = encoder_status()
-        present = [n for n, p in status["looping_on_path"].items() if p]
-        detail = (f"Found on PATH but not verified: {', '.join(present)}. "
-                  if present else "No VGAudioCli or radx was found on PATH. ")
-        raise GatedRefusal(
-            "Looping ADX is not available in this build. FFmpeg cannot write "
-            "loop points, and Studio will not forge a loop header. " + detail +
-            "Looping needs a configured, hash verified VGAudioCli (primary) "
-            "or radx, proven end to end. The labelled no-loop mode works now: "
-            "the track plays once, then silence.")
-    if config.kind not in ("vgaudio", "radx"):
-        raise GatedRefusal(f"Unknown looping encoder kind: {config.kind}. "
-                           "Only VGAudioCli or radx are planned.")
-    if not Path(config.path).is_file():
-        raise GatedRefusal("The configured looping encoder is not there, so "
-                           "looping output is refused.")
-    if sha256_file(Path(config.path)) != config.sha256.lower():
-        raise GatedRefusal("The configured looping encoder does not match its "
-                           "recorded SHA-256, so Studio will not run it.")
-    raise GatedRefusal(
-        "A looping encoder is configured and matches its hash, but its "
-        "command line, header version choice and loop seam have not been "
-        "proven for Encore yet, so this build still refuses to run it. "
-        "That proof is a named gate, not a guess.")
+    The FFmpeg ADX frames are kept as they are and given a version 3
+    loop header. config is accepted for older callers and ignored:
+    no outside encoder is run."""
+    src, dest = Path(prepared_wav), Path(destination)
+    _check_destination(dest, False)
+    scratch = dest.parent / f".encore-studio-loop-{uuid.uuid4().hex}.tmp"
+    try:
+        _run([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+              "-vn", "-ar", str(RATE), "-ac", "2", "-c:a", "adpcm_adx",
+              "-f", "adx", str(scratch)])
+        _apply_loop(scratch, int(loop_start_samples), loop_end_samples)
+        result = verify_adx(scratch)
+        if not result.ok or result.info.loop is None:
+            raise Refusal("The looping track failed Studio's own check"
+                          + (f": {result.reason}." if not result.ok else "."))
+        _commit(scratch, dest, False)
+    finally:
+        if scratch.exists():
+            scratch.unlink()
+    return ConvertResult(dest, True, (LOOP_UNTESTED_NOTE,), result.reason)
 
 
 def _ffmpeg() -> str:
@@ -383,19 +417,41 @@ def prepare_wav(source: str | Path, destination: str | Path,
     return dest
 
 
-def convert_track_no_loop(source: str | Path, destination: str | Path,
-                          options: ConvertOptions | None = None,
-                          acknowledge_no_loop: bool = False,
-                          progress_callback=None,
-                          cancel_event=None) -> ConvertResult:
-    """Explicit no-loop conversion into a scratch file beside the
-    target, verified, then committed without clobbering unless
-    overwrite was chosen. A cancel or failure leaves no partial track
-    at the target. This is a PC conversion, not a journalled card
-    change; staging the result goes through the install Review."""
-    if not acknowledge_no_loop:
-        raise Refusal("FFmpeg output has no loop points. " + NO_LOOP_WARNING +
-                      " Confirm the no-loop mode to continue.",
+def _commit(scratch: Path, dest: Path, overwrite: bool) -> None:
+    _check_destination(dest, overwrite)  # folded race, again
+    if overwrite:
+        os.replace(scratch, dest)
+        return
+    try:
+        if sys.platform.startswith("win"):
+            os.rename(scratch, dest)
+        else:
+            os.link(scratch, dest)
+            scratch.unlink()
+    except FileExistsError:
+        raise Refusal(f"{dest.name} appeared while converting, so "
+                      "it was not overwritten.")
+    except OSError:
+        with open(scratch, "rb") as a, open(dest, "xb") as b:
+            shutil.copyfileobj(a, b)
+            b.flush()
+            os.fsync(b.fileno())
+
+
+def convert_track(source: str | Path, destination: str | Path,
+                  options: ConvertOptions | None = None,
+                  loop: LoopRequest | None = None,
+                  acknowledge_no_loop: bool = False,
+                  progress_callback=None,
+                  cancel_event=None) -> ConvertResult:
+    """Convert into a scratch file beside the target, add a loop header
+    when asked, verify, then commit without clobbering unless overwrite
+    was chosen. A cancel or failure leaves no partial track at the
+    target. This is a PC conversion, not a journalled card change;
+    staging the result goes through the install Review."""
+    if loop is None and not acknowledge_no_loop:
+        raise Refusal("This track has no loop. " + NO_LOOP_WARNING +
+                      " Confirm the play-once mode, or choose a loop.",
                       code="no_loop_not_acknowledged")
     options = options or ConvertOptions()
     src, dest = Path(source), Path(destination)
@@ -407,6 +463,7 @@ def convert_track_no_loop(source: str | Path, destination: str | Path,
         raise Refusal("The converted track cannot replace its own source.")
     _check_destination(dest, options.overwrite)
     filt, duration = _build_filter(src, options, probe_duration(src))
+    loop_points = _loop_samples(loop, duration) if loop is not None else None
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Not an .adx name: a crash must not leave a listable-looking track
     # in the library. The format is stated instead of inferred.
@@ -421,86 +478,130 @@ def convert_track_no_loop(source: str | Path, destination: str | Path,
             # Cancel asked after FFmpeg's last progress line still counts.
             raise Refusal("Conversion was cancelled. No track was written.",
                           code="cancelled")
+        if loop_points is not None:
+            _apply_loop(scratch, *loop_points)
         result = verify_adx(scratch)
         if not result.ok:
             raise Refusal(f"Converted output failed Studio's own check: {result.reason}.")
-        _check_destination(dest, options.overwrite)  # folded race, again
-        if options.overwrite:
-            os.replace(scratch, dest)
-        else:
-            try:
-                if sys.platform.startswith("win"):
-                    os.rename(scratch, dest)
-                else:
-                    os.link(scratch, dest)
-                    scratch.unlink()
-            except FileExistsError:
-                raise Refusal(f"{dest.name} appeared while converting, so "
-                              "it was not overwritten.")
-            except OSError:
-                with open(scratch, "rb") as a, open(dest, "xb") as b:
-                    shutil.copyfileobj(a, b)
-                    b.flush()
-                    os.fsync(b.fileno())
+        if loop_points is not None and result.info.loop is None:
+            raise Refusal("The converted track lost its loop, so it was not kept.")
+        _commit(scratch, dest, options.overwrite)
     finally:
         if scratch.exists():
             scratch.unlink()
+    if loop_points is not None:
+        return ConvertResult(dest, True, (LOOP_UNTESTED_NOTE,), result.reason)
     return ConvertResult(dest, False, _warnings(options), result.reason)
+
+
+def convert_track_no_loop(source: str | Path, destination: str | Path,
+                          options: ConvertOptions | None = None,
+                          acknowledge_no_loop: bool = False,
+                          progress_callback=None,
+                          cancel_event=None) -> ConvertResult:
+    """The play-once conversion, kept for existing callers."""
+    if not acknowledge_no_loop:
+        raise Refusal("FFmpeg output has no loop points. " + NO_LOOP_WARNING +
+                      " Confirm the no-loop mode to continue.",
+                      code="no_loop_not_acknowledged")
+    return convert_track(source, destination, options, None, True,
+                         progress_callback, cancel_event)
+
+
+JOINED_UNTESTED_NOTE = (
+    "A joined track is one menu entry in Encore: the songs play as one, "
+    "with no skip inside it. Joined tracks longer than a few minutes have "
+    "not been played on a Switch by Studio's makers yet.")
+
+
+def render_joined_track(sources: list[str | Path], destination: str | Path,
+                        crossfade_seconds: float = 4.0,
+                        loop: bool = True,
+                        overwrite: bool = False,
+                        progress_callback=None,
+                        cancel_event=None) -> ConvertResult:
+    """Render two or more songs into one crossfaded ADX in the library.
+
+    Every source is decoded by FFmpeg (ADX tracks included), joined with
+    a real crossfade, and written as one track that loops the whole join
+    by default. A missing or unreadable song refuses the whole join with
+    its name. The result is capped at MAX_JOINED_SECONDS."""
+    srcs = [Path(x) for x in sources]
+    if len(srcs) < 2:
+        raise Refusal("A joined track needs at least two songs.")
+    if len(srcs) > MAX_JOINED_SONGS:
+        raise Refusal(f"A joined track can hold up to {MAX_JOINED_SONGS} songs.")
+    if (not isinstance(crossfade_seconds, (int, float)) or
+            not math.isfinite(crossfade_seconds) or not 0 <= crossfade_seconds <= 12):
+        raise Refusal("The crossfade must be between 0 and 12 seconds.")
+    dest = Path(destination)
+    if dest.is_symlink():
+        raise Refusal(f"{dest.name} is a link, so Studio will not write through it.")
+    _check_destination(dest, overwrite)
+    for src in srcs:
+        if src.is_symlink() or not src.is_file():
+            raise Refusal(f"{src.name}: that song is not there as a plain "
+                          "file, so nothing was joined.")
+        if src.resolve() == dest.resolve(strict=False):
+            raise Refusal("A joined track cannot replace one of its own songs.")
+    durations = []
+    for src in srcs:
+        d = probe_duration(src)
+        if d < crossfade_seconds + 0.5:
+            raise Refusal(f"{src.name} is too short for a {crossfade_seconds:g} "
+                          "second crossfade, so nothing was joined.")
+        durations.append(d)
+    total = sum(durations) - crossfade_seconds * (len(srcs) - 1)
+    if total > MAX_JOINED_SECONDS:
+        raise Refusal(f"Those songs come to {total / 60:.1f} minutes joined. "
+                      f"A joined track can be up to {MAX_JOINED_SECONDS // 60} "
+                      "minutes for now, so nothing was joined.",
+                      code="joined_too_long")
+    args = [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y"]
+    for src in srcs:
+        args += ["-i", str(src)]
+    prep = "".join(f"[{i}:a:0]aresample={RATE},aformat=sample_fmts=fltp:"
+                   f"channel_layouts=stereo[s{i}];" for i in range(len(srcs)))
+    chain, last = "", "s0"
+    for i in range(1, len(srcs)):
+        out = f"j{i}"
+        if crossfade_seconds > 0:
+            chain += f"[{last}][s{i}]acrossfade=d={crossfade_seconds}:c1=tri:c2=tri[{out}];"
+        else:
+            chain += f"[{last}][s{i}]concat=n=2:v=0:a=1[{out}];"
+        last = out
+    graph = (prep + chain).rstrip(";")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    scratch = dest.parent / f".encore-studio-join-{uuid.uuid4().hex}.tmp"
+    try:
+        _run_with_progress(args + ["-filter_complex", graph, "-map", f"[{last}]",
+                                   "-ar", str(RATE), "-ac", "2", "-c:a", "adpcm_adx",
+                                   "-f", "adx", str(scratch)],
+                           total, progress_callback, cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise Refusal("Joining was cancelled. No track was written.",
+                          code="cancelled")
+        if loop:
+            _apply_loop(scratch, 0, None)
+        result = verify_adx(scratch)
+        if not result.ok:
+            raise Refusal(f"The joined track failed Studio's own check: {result.reason}.")
+        _commit(scratch, dest, overwrite)
+    finally:
+        if scratch.exists():
+            scratch.unlink()
+    notes = (JOINED_UNTESTED_NOTE,) + ((LOOP_UNTESTED_NOTE,) if loop else (NO_LOOP_WARNING,))
+    return ConvertResult(dest, loop, notes, result.reason)
 
 
 def render_mix_no_loop(sources: list[str | Path], destination: str | Path,
                        crossfade_seconds: float = 4.0,
                        options: ConvertOptions | None = None,
                        acknowledge_no_loop: bool = False) -> ConvertResult:
-    """V1 joined-track render path: refuses, always, before any check
-    that could imply a usable length. No bound is proven, so none is
-    stated. The prototype below stays private history."""
-    raise GatedRefusal(JOINED_TRACKS_GATED)
-
-
-def _render_mix_no_loop_prototype(sources: list[str | Path], destination: str | Path,
-                       crossfade_seconds: float = 4.0,
-                       options: ConvertOptions | None = None,
-                       acknowledge_no_loop: bool = False) -> ConvertResult:
-    """Internal prototype only, not v1: one rendered crossfaded ADX.
-
-    Unproven on hardware at any claimed bound. No v1 caller reaches it.
-    """
+    """Older name for a joined track that plays once."""
     if not acknowledge_no_loop:
-        raise Refusal("A rendered FFmpeg mix has no loop points. " + NO_LOOP_WARNING +
-                      " Confirm the no-loop mode to continue.",
+        raise Refusal("A joined track without a loop plays once. " + NO_LOOP_WARNING +
+                      " Confirm the play-once mode to continue.",
                       code="no_loop_not_acknowledged")
-    if len(sources) < 2:
-        raise Refusal("A rendered mix needs at least two tracks.")
-    options = options or ConvertOptions()
-    dest = Path(destination)
-    _check_destination(dest, options.overwrite)
-    plain = ConvertOptions()
-    with tempfile.TemporaryDirectory() as td:
-        wavs = []
-        for i, raw in enumerate(sources):
-            w = Path(td) / f"{i:02d}.wav"
-            prepare_wav(raw, w, plain)
-            wavs.append(w)
-        current = wavs[0]
-        for i, w in enumerate(wavs[1:], 1):
-            nxt = Path(td) / f"mix{i}.wav"
-            _run([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
-                  "-i", str(current), "-i", str(w), "-filter_complex",
-                  f"[0][1]acrossfade=d={crossfade_seconds}:c1=tri:c2=tri",
-                  "-ar", str(RATE), "-ac", "2", str(nxt)])
-            current = nxt
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        _run([_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
-              "-i", str(current), "-vn", "-ar", str(RATE), "-ac", "2",
-              "-c:a", "adpcm_adx", str(dest)])
-    result = verify_adx(dest)
-    if not result.ok:
-        raise Refusal(f"Rendered mix failed Studio's own check: {result.reason}.")
-    warnings = _warnings(options) + (
-        "A long rendered mix has not been proven on hardware yet. Custom "
-        "tracks ride a carrier stream, and a file longer than that carrier "
-        "is an open gate, so no length is promised.",
-        "One stream means no skip, exclude or per-song name inside the mix.",
-    )
-    return ConvertResult(dest, False, warnings, result.reason)
+    return render_joined_track(sources, destination, crossfade_seconds, loop=False,
+                               overwrite=(options or ConvertOptions()).overwrite)

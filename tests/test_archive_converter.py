@@ -141,35 +141,24 @@ class ConverterTests(unittest.TestCase):
         with self.assertRaises(Refusal):
             convert_track_no_loop(wav, self.d / "Tone.adx", acknowledge_no_loop=True)
 
-    def test_looping_encoder_gated_in_every_unverified_shape(self):
+    def test_looping_encoder_writes_a_verified_loop(self):
         wav = tone_wav(self.d / "tone.wav")
-        status = encoder_status()
-        self.assertFalse(status["looping_verified"])
-        with self.assertRaises(GatedRefusal) as cm:
-            encode_looping_adx(wav, self.d / "x.adx", 0)
-        self.assertIn("FFmpeg cannot write loop points", str(cm.exception))
-        self.assertIn("will not forge", str(cm.exception))
-        fake = self.d / "VGAudioCli"
-        fake.write_bytes(b"not a real encoder")
-        with self.assertRaises(GatedRefusal):
-            encode_looping_adx(wav, self.d / "x.adx", 0, config=LoopingEncoderConfig(
-                "vgaudio", fake, "0" * 64))
-        digest = hashlib.sha256(fake.read_bytes()).hexdigest()
-        with self.assertRaises(GatedRefusal) as cm:
-            encode_looping_adx(wav, self.d / "x.adx", 0, config=LoopingEncoderConfig(
-                "vgaudio", fake, digest))
-        self.assertIn("not been proven", str(cm.exception))
-        self.assertFalse((self.d / "x.adx").exists())
+        self.assertTrue(encoder_status()["looping_builtin"])
+        result = encode_looping_adx(wav, self.d / "x.adx", 0)
+        self.assertTrue(result.looping)
+        info = verify_adx(self.d / "x.adx").info
+        self.assertIsNotNone(info.loop)
+        self.assertEqual(info.loop.start_sample, 0)
 
-    def test_joined_render_gated_whole_with_no_number(self):
+    def test_joined_render_makes_one_track(self):
         a = tone_wav(self.d / "a.wav", 440, 3.0)
         b = tone_wav(self.d / "b.wav", 660, 3.0)
-        with self.assertRaises(GatedRefusal) as cm:
-            render_mix_no_loop([a, b], self.d / "Mix.adx",
-                               crossfade_seconds=1.0, acknowledge_no_loop=True)
-        self.assertIn("not yet proved a real length bound", str(cm.exception))
-        self.assertFalse(any(c.isdigit() for c in str(cm.exception)))
-        self.assertFalse((self.d / "Mix.adx").exists())
+        result = render_mix_no_loop([a, b], self.d / "Mix.adx",
+                                    crossfade_seconds=1.0, acknowledge_no_loop=True)
+        self.assertFalse(result.looping)
+        info = verify_adx(self.d / "Mix.adx").info
+        self.assertIsNone(info.loop)
+        self.assertAlmostEqual(info.duration_seconds, 5.0, delta=0.1)
 
 
 @unittest.skipUnless(has_ffmpeg(), "ffmpeg needed for synthetic ADX")

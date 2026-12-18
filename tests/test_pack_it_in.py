@@ -389,8 +389,8 @@ class UglyAndConverter(Base):
         old = detect_layout(old_root, library_base=self.base / "lib3")
         self.assertFalse(plan_install_tracks(
             old, [self.incoming("New.adx")]).ok)
-        self.assertEqual(save_backup_status(self.layout)["state"], "gated")
-        self.assertIn("not been verified", save_backup_status()["detail"])
+        self.assertEqual(save_backup_status(self.layout)["state"], "no_saves")
+        self.assertEqual(save_backup_status()["state"], "no_card")
 
     def test_ffmpeg_missing_state(self):
         with mock.patch.object(converter, "find_ffmpeg", return_value=None):

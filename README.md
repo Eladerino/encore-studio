@@ -20,9 +20,10 @@
 
 ---
 
-> **Status: pre-release desk prototype.** The core and the window run, and 153 synthetic tests pass.
-> Nothing here has been tested on a real SD card or a console yet, and save backup is still planned
-> rather than built. This repo stays private until JSRF Encore ships, then a preview release follows.
+> **Status: pre-release desk prototype.** Every feature Studio promises is built and wired into the
+> window, and 167 synthetic tests pass. Nothing here has been tested on a real SD card or a console
+> yet, so looping and long joined tracks are labelled untested in the app. This repo stays private
+> until JSRF Encore ships, then a preview release follows.
 
 <a name="screens"></a>
 <img src="docs/readme/h-screens.svg" alt="Screens" height="44">
@@ -38,8 +39,12 @@
     <td width="50%"><img src="docs/screenshots/graffiti.png" alt="The Graffiti page: empty SS to XL shelves for preparing PNG designs"><br><sub><b>Graffiti, prep only.</b> Shelves for your own PNGs. Nothing goes to the card yet.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/screenshots/backups.png" alt="The Backups page: change records, change copies and the locked save copy section"><br><sub><b>Backups.</b> Every change recorded, with undo while its checks still pass.</sub></td>
+    <td width="50%"><img src="docs/screenshots/backups.png" alt="The Backups page: change records, change copies and two save copies with Show buttons"><br><sub><b>Backups.</b> Every change recorded, undo while its checks pass, and a save copy before every card change.</sub></td>
     <td width="50%"><img src="docs/screenshots/tracks-hc.png" alt="The Tracks page in high contrast mode"><br><sub><b>High contrast.</b> The same page with Windows high contrast on.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/convert.png" alt="The Convert page: a song picked, with Loop the song chosen and a loop point field"><br><sub><b>Convert.</b> Your own song to ADX, looping by default, or played once if you choose.</sub></td>
+    <td width="50%"><img src="docs/screenshots/join.png" alt="The Join songs page: three songs in playing order, a crossfade and a loop choice"><br><sub><b>Join songs.</b> Several songs crossfaded into one track, up to 30 minutes.</sub></td>
   </tr>
 </table>
 
@@ -78,19 +83,20 @@ own music.
 | --- | --- | --- |
 | **Card check** | Finds `switch/jsrf-encore/` from the SD root, `switch/` or the folder itself, checks the release package against its manifest, and shows free space on the card and the PC separately. | Built, synthetic tests |
 | **Custom tracks** | Keeps a track library on your PC (under Documents), enables and disables tracks on the card with hash read-back, and counts only valid, listable ADX tracks toward Encore's 64. | Built, synthetic tests |
-| **Converter** | Turns your own audio into non-looping ADX through FFmpeg you supply (on PATH, or picked and checked in the app). | Built; looping is gated |
-| **Mixes** | A plain-text mix recipe that bundles tracks together. Encore has no in-game playlists yet, so this stays internal. | Prototype, not in v1 |
+| **Converter** | Turns your own audio into ADX through FFmpeg you supply (on PATH, or picked and checked in the app). Loops by default: Studio writes the loop points into the ADX header itself, from any point you pick back to the end. Play once is a labelled choice. | Built, synthetic tests; looping not yet played on a Switch |
+| **Join songs** | Crossfades 2 to 40 of your songs (or ADX tracks) into one looping or play-once track, up to 30 minutes, shown as one entry in Encore's menu. | Built, synthetic tests; long tracks not yet played on a Switch |
 | **Graffiti** | Checks your own PNG art and keeps it safe in the PC library, ready for later. Writes nothing to the card: Encore cannot import custom graffiti yet. | Prep only |
 | **Safety** | Dry-run preview, per-change backups of anything replaced or removed, a journal of every change, and undo that refuses when its checks fail. | Built, synthetic tests |
-| **Save backup** | A copy of your saves before every change. | Planned, not built |
-| **Access** | An accessible name on every control (608 of 608 checked) and a true Windows high contrast mode. | Built, checked offscreen |
+| **Save backup** | Copies your saves (`game/UDATA`) and Encore's settings file to the PC before every change to the card and before every undo, reads every file back, and stops the change if the copy fails. A Copy my saves now button too. Putting a copy back is a few steps by hand, written out on the Backups page. | Built, synthetic tests |
+| **Access** | An accessible name on every control, checked offscreen on every page, and a true Windows high contrast mode. | Built, checked offscreen |
 
 <a name="what-it-will-never-do"></a>
 <img src="docs/readme/h-never.svg" alt="What it will never do" height="44">
 
 - Launch the game, inject anything, patch the program or run mod code. It is a stager, not a loader.
 - Supply, download, search for, unpack, copy, hash or change your game.
-- Edit or restore saves. Track changes stay away from saves, options and the program.
+- Write to your saves. It reads them to copy them to your PC, and never writes them back to the card;
+  putting a copy back is yours to do by hand. Track changes stay away from options and the program.
 - Phone home. There is no account, no telemetry and no network use.
 - Promise more than it checked. "Files match the package they came in" is the strongest thing the
   package check says, never "safe" or "authentic".
@@ -144,7 +150,7 @@ no game data.
 PYTHONPATH=src:tests python3 -m unittest discover -s tests -v
 ```
 
-- 153 tests. Two Qt-only tests skip without PySide6.
+- 167 tests. Two Qt-only tests skip without PySide6.
 - Tests that need FFmpeg skip when it is missing.
 - Some fixtures are POSIX-only and skip on Windows.
 
@@ -159,8 +165,10 @@ encore-studio/
 │   ├── detection.py            finding the Encore folder and the checklist
 │   ├── manifest.py             reading the release package manifest
 │   ├── library.py              the PC track library
-│   ├── mix.py                  mix recipes (internal prototype)
-│   ├── adx.py, converter.py    ADX checks and the FFmpeg conversion step
+│   ├── mix.py                  mix recipes (internal prototype, not in the window)
+│   ├── adx.py                  ADX checks, reading and writing loop points
+│   ├── converter.py            FFmpeg conversion, looping and joined tracks
+│   ├── saves.py                save copies to the PC before every change
 │   ├── graffiti.py             graffiti prep checks
 │   ├── transactions.py         dry run, backups, journal, undo
 │   ├── archive.py              safe handling of zip archives
@@ -181,7 +189,7 @@ encore-studio/
 
 Proven so far, all on synthetic data at a desk:
 
-- The core and the window, with 153 tests passing.
+- The core and the window, with 167 tests passing.
 - A first PyInstaller onedir build as a packaging proof, not published.
 - Windows high contrast, read from the system setting.
 
@@ -191,8 +199,8 @@ Still to prove before a preview release (full list in
 - A real SD card on Windows, with FAT32 and exFAT.
 - The console reading what Studio staged.
 - A real generated Encore package manifest through Studio's reader.
-- Save backup, built and tested against the verified save layout.
-- Looping tracks, once a loop-capable encoder is built and tested.
+- A real save copy and put-back on the console, with Encore's save folder.
+- Looping tracks and long joined tracks, played in Encore on a Switch.
 
 <a name="licence"></a>
 <img src="docs/readme/h-licence.svg" alt="Licence" height="44">
