@@ -236,6 +236,16 @@ class Recovery(Base):
         self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
         self.assertTrue(transaction_history(self.layout).entries[0].undoable)
 
+    def test_recovery_copies_saves_first(self):
+        from encore_studio.saves import list_save_copies
+        result = self.part_done_install()
+        before = len(list_save_copies(self.layout))
+        apply_recovery(self.layout, result.id, "finish")
+        copies = list_save_copies(self.layout)
+        self.assertEqual(len(copies), before + 1)
+        self.assertTrue(any(c.reason.startswith("Before recovery (finish)")
+                            for c in copies))
+
     def test_rollback_part_done_keeps_safety_copy(self):
         result = self.part_done_install()
         self.assertTrue(recovery_options(self.layout, result.id)["rollback"]["available"])
@@ -389,7 +399,8 @@ class UglyAndConverter(Base):
         old = detect_layout(old_root, library_base=self.base / "lib3")
         self.assertFalse(plan_install_tracks(
             old, [self.incoming("New.adx")]).ok)
-        self.assertEqual(save_backup_status(self.layout)["state"], "no_saves")
+        # options.txt is on every card and is part of the save set.
+        self.assertEqual(save_backup_status(self.layout)["state"], "ready")
         self.assertEqual(save_backup_status()["state"], "no_card")
 
     def test_ffmpeg_missing_state(self):

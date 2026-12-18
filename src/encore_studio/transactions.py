@@ -2246,16 +2246,18 @@ def save_backup_status(layout: Layout | None = None) -> dict:
         return {"state": "no_card", "available": False,
                 "detail": "Choose your card first. Studio copies your saves "
                           "to this PC before every change it makes."}
-    udata, settings = save_sources(layout)
+    sources = save_sources(layout)
     copies = list_save_copies(layout)
-    if udata is None and settings is None:
+    if not sources:
         detail = ("No saves on this card yet. Encore keeps them in "
-                  "game/UDATA once you have saved in game. Studio will copy "
+                  "save/TitleData, save/UserData and game/UDATA, with its "
+                  "settings and options.txt beside them. Studio will copy "
                   "them to this PC before every change once they are there.")
         return {"state": "no_saves", "available": False, "detail": detail,
                 "copies": copies}
-    detail = ("Studio copies your saves (game/UDATA) and Encore's settings "
-              "to this PC before every change it makes to the card, and "
+    detail = ("Studio copies your saves (save/TitleData, save/UserData and "
+              "game/UDATA) with settings and options.txt to this PC before "
+              "every change it makes to the card, recovery included, and "
               "reads each copy back. It never writes saves to the card.")
     return {"state": "ready", "available": True, "detail": detail,
             "copies": copies}
@@ -2493,6 +2495,8 @@ def apply_recovery(layout: Layout, txid: str, action: str,
             _same_volume(layout.switch_dir, layout.library_dir))
         if space:
             raise Refusal(" ".join(space), code="no_space")
+        if any(r["op"]["volume"] == "card" for r in rows):
+            _copy_saves_first(layout, f"Before recovery ({action}): {txid}")
         if not any(r["event"] == "recovery_started" for r in records):
             _append_journal(path, {"event": "recovery_started", "id": txid,
                                    "action": action})

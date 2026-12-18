@@ -46,6 +46,15 @@ class Base(unittest.TestCase):
         udata.mkdir(parents=True)
         (udata / "save1.bin").write_bytes(b"synthetic save one" * 20)
         (udata / "TitleMeta.xbx").write_bytes(b"synthetic meta")
+        title = self.encore / "save" / "TitleData"
+        title.mkdir(parents=True)
+        (title / "progress.dat").write_bytes(b"synthetic title save" * 4)
+        user = self.encore / "save" / "UserData" / "slot0"
+        user.mkdir(parents=True)
+        (user / "profile.dat").write_bytes(b"synthetic user save" * 4)
+        (self.encore / "save" / "Cache").mkdir()
+        (self.encore / "save" / "Cache" / "scratch.bin").write_bytes(b"c" * 32)
+        (self.encore / "save" / "SystemData").mkdir()
         (self.encore / "settings").write_text("scale=1\n")
 
     def incoming(self, name="New.adx"):
@@ -57,25 +66,53 @@ class Base(unittest.TestCase):
 
 class SaveCopyTests(Base):
     def test_no_saves_yet_is_said_plainly_and_changes_still_go(self):
-        self.assertEqual(save_sources(self.layout), (None, None))
+        (self.encore / "options.txt").unlink()
+        self.assertEqual(save_sources(self.layout), [])
         self.assertIsNone(copy_saves(self.layout))
         self.assertEqual(save_backup_status(self.layout)["state"], "no_saves")
         plan = plan_install_tracks(self.layout, [self.incoming()])
         apply_plan(self.layout, plan)
         self.assertEqual(list_save_copies(self.layout), [])
 
-    def test_copy_reads_only_udata_and_settings(self):
+    def test_options_alone_is_copied(self):
+        # options.txt ships on every card; it is part of the save set.
+        names = [rel for rel, _p in save_sources(self.layout)]
+        self.assertEqual(names, ["options.txt"])
+        copy = copy_saves(self.layout, "test")
+        self.assertEqual(copy.files, 1)
+        self.assertEqual(save_backup_status(self.layout)["state"], "ready")
+
+    def test_copy_takes_the_whole_save_set_and_nothing_else(self):
         self.add_saves()
+        self.assertEqual([rel for rel, _p in save_sources(self.layout)],
+                         ["game/UDATA", "save/TitleData", "save/UserData",
+                          "settings", "options.txt"])
         copy = copy_saves(self.layout, "test")
         names = sorted(p.relative_to(copy.path).as_posix()
                        for p in copy.path.rglob("*") if p.is_file())
-        self.assertEqual(names, ["UDATA/4d530004/TitleMeta.xbx",
-                                 "UDATA/4d530004/save1.bin",
-                                 "save-copy.json", "settings"])
+        self.assertEqual(names, ["game/UDATA/4d530004/TitleMeta.xbx",
+                                 "game/UDATA/4d530004/save1.bin",
+                                 "options.txt",
+                                 "save-copy.json",
+                                 "save/TitleData/progress.dat",
+                                 "save/UserData/slot0/profile.dat",
+                                 "settings"])
         self.assertEqual(check_save_copy(copy.path), (True, "every file matches its record"))
         # Engine scratch in save/ and the game itself are not copied.
-        self.assertFalse(any("default.xbe" in n or "save.bin" == n for n in names))
+        self.assertFalse(any(n.startswith(("save/Cache", "save/SystemData"))
+                             or n in ("save/save.bin", "game/default.xbe")
+                             for n in names))
         self.assertEqual(save_backup_status(self.layout)["state"], "ready")
+
+    def test_empty_save_drive_is_kept_as_a_folder(self):
+        (self.encore / "save" / "UserData").mkdir()
+        copy = copy_saves(self.layout, "test")
+        self.assertTrue((copy.path / "save" / "UserData").is_dir())
+
+    def test_put_back_steps_name_every_save_folder(self):
+        for name in ("game/UDATA", "save/TitleData", "save/UserData",
+                     "settings", "options.txt"):
+            self.assertIn(name, PUT_BACK_STEPS)
 
     def test_every_card_change_and_undo_copies_saves_first(self):
         self.add_saves()

@@ -64,7 +64,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QFileDialog,
 
 from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
                   verify_adx)
-from .common import (JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
+from .common import (JOINED_TRACKS_ENABLED, JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
                      human_bytes)
 from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
                         ConvertOptions, LoopRequest, convert_track,
@@ -1220,7 +1220,7 @@ class StudioWindow(QMainWindow):
         self.recovery_id = ""; self.recovery_action = ""
         self.convert_ack = False; self.convert_probe = None
         self.convert_probe_note = ""
-        self.convert_loop = True; self.convert_loop_start = "0.0"
+        self.convert_loop = False; self.convert_loop_start = "0.0"
         self.join_picks = []; self.join_name = "My Joined Track"
         self.join_fade = "4.0"; self.join_loop = True
         self.done_title = "WRITTEN"; self.done_undo = True
@@ -1948,7 +1948,7 @@ class StudioWindow(QMainWindow):
                     and is_listable_adx(e.active_path))
         join = Btn("Join songs…", icon="join", desc=JOINED_TRACKS_GATED,
                    on_click=lambda: self.go("join"))
-        join.setEnabled(bool(self.layout))
+        join.setEnabled(bool(self.layout) and JOINED_TRACKS_ENABLED)
         tool_btns = [Btn("Convert a song…", icon="plus",
                          on_click=lambda: self.go("convert")), join,
                      Btn("Import files…", icon="folder",
@@ -2648,7 +2648,7 @@ class StudioWindow(QMainWindow):
             self.convert_source = Path(picked)
             self.convert_name = self.convert_source.stem
             self.convert_ack = False  # the silence choice is per song
-            self.convert_loop = True; self.convert_loop_start = "0.0"
+            self.convert_loop = False; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
             if ffmpeg_status().available:
                 try:
@@ -2736,7 +2736,7 @@ class StudioWindow(QMainWindow):
         def pick(loop):
             self._save_convert_fields(); self.convert_loop = loop
             self.render()
-        rb.addWidget(self._radio("Loop the song",
+        rb.addWidget(self._radio("Loop the song (untested)",
                                  "When the song ends it goes back to the loop "
                                  "point and keeps playing, the way Encore's "
                                  "own music does. " + LOOP_UNTESTED_NOTE,
