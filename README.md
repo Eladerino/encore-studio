@@ -24,8 +24,30 @@
 > Nothing here has been tested on a real SD card or a console yet, and save backup is still planned
 > rather than built. This repo stays private until JSRF Encore ships, then a preview release follows.
 
+<a name="screens"></a>
+<img src="docs/readme/h-screens.svg" alt="Screens" height="44">
+
+<p align="center">
+  <img src="docs/screenshots/card.png" alt="The Card page: a checklist of what Studio found on the SD card, with the selected row explained in the help panel" width="100%">
+  <br><sub><b>Card.</b> What Studio found on the card, in plain words, before anything is written.</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/tracks.png" alt="The Tracks page: seven custom tracks on the card, each with its length, size and checks"><br><sub><b>Tracks.</b> Your library on the PC, the copies on the card, and 7 of Encore's 64 places used.</sub></td>
+    <td width="50%"><img src="docs/screenshots/graffiti.png" alt="The Graffiti page: empty SS to XL shelves for preparing PNG designs"><br><sub><b>Graffiti, prep only.</b> Shelves for your own PNGs. Nothing goes to the card yet.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/backups.png" alt="The Backups page: change records, change copies and the locked save copy section"><br><sub><b>Backups.</b> Every change recorded, with undo while its checks still pass.</sub></td>
+    <td width="50%"><img src="docs/screenshots/tracks-hc.png" alt="The Tracks page in high contrast mode"><br><sub><b>High contrast.</b> The same page with Windows high contrast on.</sub></td>
+  </tr>
+</table>
+
+<sub>Screens taken from the real window on a made-up test card with invented track names. No game files were used.</sub>
+
 ## Contents
 
+- [Screens](#screens)
 - [What it is](#what-it-is)
 - [What it does today](#what-it-does-today)
 - [What it will never do](#what-it-will-never-do)
@@ -37,7 +59,8 @@
 - [Licence](#licence)
 - [Credits](#credits)
 
-## What it is
+<a name="what-it-is"></a>
+<img src="docs/readme/h-what.svg" alt="What it is" height="44">
 
 Encore Studio is a mod stager first and a track converter second, made for JSRF Encore players who
 would rather not dig through SD card folders by hand. You point it at your card, and it shows you
@@ -48,7 +71,8 @@ It works only with an Encore install that is already on the card. It does not in
 Encore, and it never touches, reads or supplies the game itself. You bring your own game and your
 own music.
 
-## What it does today
+<a name="what-it-does-today"></a>
+<img src="docs/readme/h-today.svg" alt="What it does today" height="44">
 
 | Area | What Studio does | State |
 | --- | --- | --- |
@@ -61,7 +85,8 @@ own music.
 | **Save backup** | A copy of your saves before every change. | Planned, not built |
 | **Access** | An accessible name on every control (608 of 608 checked) and a true Windows high contrast mode. | Built, checked offscreen |
 
-## What it will never do
+<a name="what-it-will-never-do"></a>
+<img src="docs/readme/h-never.svg" alt="What it will never do" height="44">
 
 - Launch the game, inject anything, patch the program or run mod code. It is a stager, not a loader.
 - Supply, download, search for, unpack, copy, hash or change your game.
@@ -70,7 +95,8 @@ own music.
 - Promise more than it checked. "Files match the package they came in" is the strongest thing the
   package check says, never "safe" or "authentic".
 
-## How a change works
+<a name="how-a-change-works"></a>
+<img src="docs/readme/h-how.svg" alt="How a change works" height="44">
 
 ```text
  choose a folder        Studio touches nothing until you pick the SD root,
@@ -89,7 +115,8 @@ own music.
                         it can refuse, and a per-change backup is not a restore point
 ```
 
-## Running it from source
+<a name="running-it-from-source"></a>
+<img src="docs/readme/h-run.svg" alt="Running it from source" height="44">
 
 Studio targets Windows with Python 3.12 and PySide6. Other systems may run it for development, but
 only Windows is in scope for v1.
@@ -107,7 +134,8 @@ checks it before use. FFmpeg is not bundled.
 Packaging uses PyInstaller in onedir mode; see [`docs/PACKAGING.md`](docs/PACKAGING.md) and
 [`packaging/`](packaging/). Release builds are unsigned, with SHA-256 hashes for players to check.
 
-## Running the tests
+<a name="running-the-tests"></a>
+<img src="docs/readme/h-tests.svg" alt="Running the tests" height="44">
 
 The suite builds every fixture synthetically (generated tones and hand-built headers), so it needs
 no game data.
@@ -120,7 +148,8 @@ PYTHONPATH=src:tests python3 -m unittest discover -s tests -v
 - Tests that need FFmpeg skip when it is missing.
 - Some fixtures are POSIX-only and skip on Windows.
 
-## Project layout
+<a name="project-layout"></a>
+<img src="docs/readme/h-layout.svg" alt="Project layout" height="44">
 
 ```text
 encore-studio/
@@ -147,7 +176,8 @@ encore-studio/
     └── DESK-RECORD.md          the original desk README, kept as a record
 ```
 
-## Where things stand
+<a name="where-things-stand"></a>
+<img src="docs/readme/h-stand.svg" alt="Where things stand" height="44">
 
 Proven so far, all on synthetic data at a desk:
 
@@ -164,7 +194,8 @@ Still to prove before a preview release (full list in
 - Save backup, built and tested against the verified save layout.
 - Looping tracks, once a loop-capable encoder is built and tested.
 
-## Licence
+<a name="licence"></a>
+<img src="docs/readme/h-licence.svg" alt="Licence" height="44">
 
 - **Code:** MIT. See [`LICENSE`](LICENSE).
 - **Icon and banner artwork** (`encore-icon.svg`, `encore-banner.svg`): GPL-3.0, as JSRF Encore's
@@ -173,7 +204,8 @@ Still to prove before a preview release (full list in
 
 Details and file hashes are in [`docs/NOTICES.md`](docs/NOTICES.md).
 
-## Credits
+<a name="credits"></a>
+<img src="docs/readme/h-credits.svg" alt="Credits" height="44">
 
 - Built by Sudo, with design boards and direction by Claude, for Eladerino's JSRF Encore.
 - Inter and Sedgwick Ave Display, under OFL-1.1.
