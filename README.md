@@ -21,7 +21,7 @@
 ---
 
 > **Status: pre-release desk prototype.** Every feature Studio promises is built and wired into the
-> window, and 200 synthetic tests pass. Nothing here has been tested on a real SD card or a console
+> window, and 224 synthetic tests pass. Nothing here has been tested on a real SD card or a console
 > yet, so looping and long joined tracks are labelled untested in the app. This repo stays private
 > until JSRF Encore ships, then a preview release follows.
 
@@ -86,7 +86,7 @@ own music.
 | **Custom tracks** | Keeps a track library on your PC (under Documents), enables and disables tracks on the card with hash read-back, and counts only valid, listable ADX tracks toward Encore's 64. | Built, synthetic tests |
 | **Converter** | Turns your own audio into ADX through FFmpeg (on PATH, picked and checked in the app, or the pinned copy Studio downloads for you). Loops by default: Studio writes the loop points into the ADX header itself, from any point you pick back to the end. Play once is a labelled choice. When vgmstream-cli is available, every looped conversion is read back by it and refused if the loop points differ. | Built, synthetic tests; looping not yet played on a Switch |
 | **Join songs** | Crossfades 2 to 40 of your songs (or ADX tracks) into one looping or play-once track, up to 30 minutes, shown as one entry in Encore's menu. | Built, synthetic tests; long tracks not yet played on a Switch |
-| **Mods** | Builds mod packs on your PC: turns a PNG into the game's graffiti format for a stock slot you pick, or converts your song to play in place of a stock song. Puts a pack on the card's `mods` folder and takes it off again behind Review, with backups and undo. Stock names come from your game folder by name only; Studio never reads or copies game files. | Built, synthetic tests; needs the Encore build with mod support, not yet played on a Switch |
+| **Mods** | Builds mod packs on your PC: turns a PNG into the game's graffiti format for a stock slot you pick, or converts your song, looping or played once, to play in place of a stock song. Puts a pack on the card's `mods` folder and takes it off again behind Review, with backups and undo. Stock names come from your game folder by name and size only; Studio never opens or copies game files, and refuses a graffiti slot whose stock file size disagrees with the documented canvas. | Built, synthetic tests; needs the Encore build with mod support, not yet played on a Switch |
 | **Graffiti shelves** | Checks your own PNG art and keeps it safe in the PC library, ready to make into graffiti. | Built, synthetic tests |
 | **Safety** | Dry-run preview, per-change backups of anything replaced or removed, a journal of every change, and undo that refuses when its checks fail. | Built, synthetic tests |
 | **Save backup** | Copies your saves (`game/UDATA`) and Encore's settings file to the PC before every change to the card and before every undo, reads every file back, and stops the change if the copy fails. A Copy my saves now button too. Putting a copy back is a few steps by hand, written out on the Backups page. | Built, synthetic tests |
@@ -218,7 +218,7 @@ encore-studio/
 
 Proven so far, all on synthetic data at a desk:
 
-- The core and the window, with 200 tests passing.
+- The core and the window, with 224 tests passing.
 - A first PyInstaller onedir build as a packaging proof, not published.
 - Windows high contrast, read from the system setting.
 

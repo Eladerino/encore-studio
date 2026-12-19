@@ -82,9 +82,12 @@ class Base(unittest.TestCase):
         (self.encore / "mods").mkdir()
         tex = self.encore / "game" / "Media" / "Mark" / "TEX"
         tex.mkdir(parents=True)
-        for name in ("grf_0_1.prs", "grf_0_1.grf", "grf_2_3.prs", "grf_4_10.prs",
-                     "sai_01_2.prs", "notes.txt"):
-            (tex / name).write_bytes(b"")
+        # Zero-filled placeholders at the documented one-byte-a-pixel
+        # size, so the stock size check has something to agree with.
+        for name, size in (("grf_0_1.prs", 128 * 128), ("grf_0_1.grf", 0),
+                           ("grf_2_3.prs", 384 * 256), ("grf_4_10.prs", 1024 * 256),
+                           ("sai_01_2.prs", 128 * 128), ("notes.txt", 0)):
+            (tex / name).write_bytes(bytes(size))
         bgm = self.encore / "game" / "Media" / "Z_ADX" / "BGM"
         bgm.mkdir(parents=True)
         for name in ("concept.adx", "Funky.ADX", "readme.txt"):
@@ -105,6 +108,11 @@ class StockNamesTests(Base):
         self.assertEqual(slots[2].canvas, (384, 256))
         self.assertEqual(slots[3].canvas, (1024, 256))
         self.assertEqual(mods.stock_songs(self.layout), ("concept", "Funky"))
+
+    def test_stock_sizes_come_from_the_listing(self):
+        slots = {s.stem: s for s in mods.stock_graffiti(self.layout)}
+        self.assertEqual(slots["grf_2_3"].stock_bytes, 384 * 256)
+        self.assertTrue(all(s.size_matches for s in slots.values()))
 
     def test_no_game_means_no_names(self):
         import shutil
@@ -202,6 +210,16 @@ class GraffitiPackTests(Base):
         self.assertEqual(result.texture.stat().st_size, 384 * 256)
         self.assertIn("scaled it to fit", result.notes[0])
 
+    def test_a_slot_whose_stock_size_differs_is_refused(self):
+        tex = self.encore / "game" / "Media" / "Mark" / "TEX"
+        (tex / "grf_2_3.prs").write_bytes(bytes(1000))
+        slot = [s for s in mods.stock_graffiti(self.layout) if s.stem == "grf_2_3"][0]
+        self.assertFalse(slot.size_matches)
+        with self.assertRaises(Refusal) as caught:
+            mods.make_graffiti(self.layout, self.art, slot)
+        self.assertEqual(caught.exception.code, "canvas_mismatch")
+        self.assertFalse((self.library / "mods").exists())
+
     def test_art_from_the_game_or_saves_is_not_read(self):
         inside = self.encore / "game" / "Media" / "x.png"
         inside.write_bytes(self.art.read_bytes())
@@ -265,6 +283,16 @@ class CardTests(Base):
         plan = mods.plan_pack_on_card(self.layout, "My graffiti",
                                       card_free_bytes=10**9, library_free_bytes=10**9)
         self.assertEqual(sorted(o.kind for o in plan.operations), ["replace", "replace"])
+
+    def test_extra_files_on_the_card_read_as_changed(self):
+        self.make_pack()
+        apply_plan(self.layout, mods.plan_pack_on_card(
+            self.layout, "My graffiti", card_free_bytes=10**9, library_free_bytes=10**9),
+            card_free_bytes=10**9, library_free_bytes=10**9)
+        self.assertEqual(mods.list_packs(self.layout)[0].state, "on")
+        extra = self.encore / "mods" / "My graffiti" / "Media" / "Mark" / "TEX" / "grf_2_3.prs"
+        extra.write_bytes(b"left by hand")
+        self.assertEqual(mods.list_packs(self.layout)[0].state, "changed")
 
     def test_missing_mods_folder_is_refused_not_created(self):
         self.make_pack()
@@ -332,6 +360,13 @@ class SongPackTests(Base):
         mods.make_song(self.layout, src, "funky", overwrite=True)
         self.assertEqual([p.name for p in result.path.parent.iterdir()
                           if not p.name.startswith(".")], ["Funky.adx"])
+
+    def test_song_can_play_once_by_choice(self):
+        src = tone_wav(self.base / "mine.wav", seconds=2.0)
+        result = mods.make_song(self.layout, src, "concept", play_once=True)
+        self.assertTrue(verify_adx(result.path).ok)
+        self.assertIsNone(read_loop(result.path))
+        self.assertFalse(result.looping)
 
 
 if __name__ == "__main__":

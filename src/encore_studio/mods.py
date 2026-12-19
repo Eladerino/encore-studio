@@ -13,8 +13,9 @@ and undo as tracks. Two kinds of pack content are made here:
 - Graffiti: a PNG becomes the game's graffiti pair for one stock slot, a
   DXT3 texture with no mipmaps and no header (.prs) and a TGA preview
   (.grf), at the slot's canvas size.
-- Songs: an audio file becomes a looping ADX under the name of the stock
-  song it replaces.
+- Songs: an audio file becomes an ADX under the name of the stock song
+  it replaces, looping the whole song or played once, as the player
+  chooses.
 
 The file layouts come from two community tools for the original game:
 the JSRF Graffiti Tool by neodoso (GPL-3.0) and the JSRF Song Mod Tool by
@@ -82,10 +83,30 @@ def _game_subdir(layout: Layout, parts: tuple[str, ...]) -> Path | None:
 class StockGraffiti:
     stem: str
     size: int
+    # Byte length of the game's own .prs for this slot, from the folder
+    # listing (a stat, never a read). None when it could not be listed.
+    stock_bytes: int | None = None
 
     @property
     def canvas(self) -> tuple[int, int]:
         return GRAFFITI_CANVAS[self.size]
+
+    @property
+    def texture_bytes(self) -> int:
+        """What make_graffiti writes: DXT3 is one byte a pixel, with no
+        header and no mipmaps."""
+        w, h = self.canvas
+        return w * h
+
+    @property
+    def size_matches(self) -> bool | None:
+        """Whether the documented canvas agrees with the game's own file
+        size for this slot. A mismatch means the community table, or
+        Studio's reading of the format, is wrong for this slot, so a
+        texture written from it would not be what Encore expects."""
+        if self.stock_bytes is None:
+            return None
+        return self.stock_bytes == self.texture_bytes
 
     @property
     def label(self) -> str:
@@ -100,7 +121,8 @@ NO_GAME_NAMES = (
 
 
 def stock_graffiti(layout: Layout) -> tuple[StockGraffiti, ...]:
-    """Stock graffiti slots, by file name only. The game is never read."""
+    """Stock graffiti slots, by file name and size only. The game's
+    files are listed, never opened."""
     folder = _game_subdir(layout, GRAFFITI_DIR)
     if folder is None:
         return ()
@@ -111,8 +133,14 @@ def stock_graffiti(layout: Layout) -> tuple[StockGraffiti, ...]:
             continue
         m = _STOCK_GRAFFITI.match(name[:-4])
         if m:
+            try:
+                stock_bytes = (entry.stat().st_size
+                               if entry.is_file() and not entry.is_symlink()
+                               else None)
+            except OSError:
+                stock_bytes = None
             out[conflict_key(name[:-4])] = StockGraffiti(
-                name[:-4], int(m.group(1) or m.group(2)))
+                name[:-4], int(m.group(1) or m.group(2)), stock_bytes)
     return tuple(sorted(out.values(), key=lambda g: (g.size, _natural(g.stem))))
 
 
@@ -197,7 +225,9 @@ def _packs_in(folder: Path) -> dict[str, Path]:
 
 
 def _same_files(a: list[PackFile], b: list[PackFile]) -> bool:
-    if {conflict_key(f.rel) for f in a} - {conflict_key(f.rel) for f in b}:
+    # Both directions: a card copy with extra files is still a different
+    # pack from Encore's side, since it reads those extras too.
+    if {conflict_key(f.rel) for f in a} != {conflict_key(f.rel) for f in b}:
         return False
     by = {conflict_key(f.rel): f for f in b}
     for f in a:
@@ -427,6 +457,13 @@ def make_graffiti(layout: Layout, png: str | Path, slot: StockGraffiti,
     problem = source_problem(layout, src)
     if problem:
         raise Refusal(f"Studio will not read {src.name}: {problem}.")
+    if slot.size_matches is False:
+        raise Refusal(
+            f"Your game's {slot.stem}.prs is {slot.stock_bytes:,} bytes, but "
+            f"the documented {slot.canvas[0]} by {slot.canvas[1]} canvas "
+            f"makes {slot.texture_bytes:,}. Studio will not write graffiti "
+            "for a slot it would get the wrong size for.",
+            code="canvas_mismatch")
     w, h, rgba = decode_png(src)
     cw, ch = slot.canvas
     notes = []
@@ -464,10 +501,13 @@ def song_target(layout: Layout, stem: str, pack: str = DEFAULT_SONG_PACK) -> Pat
 
 def make_song(layout: Layout, source: str | Path, stem: str,
               pack: str = DEFAULT_SONG_PACK, overwrite: bool = False,
-              progress_callback=None, cancel_event=None):
-    """Convert a song into a looping ADX that stands in for a stock song,
-    in a pack in the PC library. Uses the same converter as the Tracks
-    page, looped over the whole song by default."""
+              progress_callback=None, cancel_event=None,
+              play_once: bool = False):
+    """Convert a song into an ADX that stands in for a stock song, in a
+    pack in the PC library. Uses the same converter as the Tracks page:
+    looped over the whole song unless play_once is chosen. play_once is
+    the caller's explicit choice, so it doubles as the converter's
+    play-once acknowledgement."""
     from .converter import ConvertOptions, LoopRequest, convert_track
     src = Path(source)
     problem = source_problem(layout, src)
@@ -478,7 +518,9 @@ def make_song(layout: Layout, source: str | Path, stem: str,
         if conflict_key(sibling.name) == conflict_key(dest.name):
             dest = sibling
     return convert_track(src, dest, ConvertOptions(overwrite=overwrite),
-                         LoopRequest(), progress_callback=progress_callback,
+                         None if play_once else LoopRequest(),
+                         acknowledge_no_loop=play_once,
+                         progress_callback=progress_callback,
                          cancel_event=cancel_event)
 
 

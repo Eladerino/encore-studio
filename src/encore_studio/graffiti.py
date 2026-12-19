@@ -151,8 +151,9 @@ def inspect_png(path: str | Path) -> PngResult:
     if depth == 16:
         warnings.append("16 bit PNG; the original is kept as is, and a later "
                         "import step may need a converted copy")
-    warnings.append("file dimensions only. Studio does not know the in-game "
-                    "canvas size for any graffiti size yet, and will not guess")
+    warnings.append("file dimensions only. Make graffiti fits art to the "
+                    "canvas the community graffiti tool documents for the "
+                    "slot, which has not been checked on a Switch yet")
     info = PngInfo(p, len(data), width, height, depth, color, bool(interlace),
                    has_alpha, has_trns, tuple(warnings))
     return PngResult(True, f"PNG, {width} by {height} pixels in the file, CRCs check out", info)
@@ -255,7 +256,8 @@ def list_graffiti_shelves(layout: Layout) -> tuple[GraffitiShelf, ...]:
                         result.reason, result.info))
         shelves.append(GraffitiShelf(
             slot, SHELF_LABELS[slot], directory, tuple(entries),
-            "You choose the shelf. Studio does not know the in-game "
-            "canvas size for any graffiti size yet, and will not guess; "
-            "dimensions shown are the file's own."))
+            "You choose the shelf. Make graffiti uses the canvas size "
+            "the community graffiti tool documents for the stock slot, "
+            "which has not been checked on a Switch yet; dimensions "
+            "shown are the file's own."))
     return tuple(shelves)

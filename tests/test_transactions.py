@@ -233,7 +233,7 @@ class GraffitiTests(unittest.TestCase):
         self.assertTrue(result.ok, result.reason)
         self.assertEqual((result.info.width, result.info.height), (37, 21))
         self.assertTrue(result.info.has_alpha_channel)
-        self.assertIn("does not know the in-game canvas size",
+        self.assertIn("has not been checked on a Switch yet",
                       " ".join(result.info.warnings))
         plan = plan_graffiti_import(self.layout, [art], "xl")
         self.assertTrue(plan.ok, plan.summary(self.layout))

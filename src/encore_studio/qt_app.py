@@ -3493,11 +3493,12 @@ class StudioWindow(QMainWindow):
                                                            self.render()),
                                   focus_id=f"preview-on:{name}"))
         rows = self._mods_rows() + [section("Graffiti shelves"), tools,
-                note("Shelves show relative size only. Exact in-game sizes "
-                     "aren't known yet, so Studio doesn't promise pixel sizes "
-                     "or show your design in a game scene. You choose the "
+                note("Shelves show relative size only, and you choose the "
                      "shelf. Make graffiti turns a design into a pack for a "
-                     "stock slot at that slot's own size.")]
+                     "stock slot at the canvas size the community graffiti "
+                     "tool documents for it, which hasn't been checked on a "
+                     "Switch yet. Studio doesn't show your design in a game "
+                     "scene.")]
         if self.png_note:
             rows.append(note(self.png_note, 13, DIM))
         if self.layout:
@@ -3564,8 +3565,9 @@ class StudioWindow(QMainWindow):
             rows.append(empty_box(
                 "No designs yet",
                 "Import PNG pictures and choose a shelf for each. Your "
-                "originals are never changed, and nothing goes to the "
-                "card: Encore cannot import custom graffiti yet."))
+                "originals are never changed. A design reaches the card "
+                "only once you make it into graffiti and put that pack on "
+                "the card under Mods."))
         send = Btn("Make graffiti…", "primary", icon="plus",
                    desc="Turns the selected design into graffiti for a stock "
                         "slot, in a pack on this PC. " + UNTESTED_NOTE,
@@ -3704,7 +3706,10 @@ class StudioWindow(QMainWindow):
         if not slots:
             self.mods_note = NO_GAME_NAMES
             return self.render()
-        labels = [f"{s.stem}  ({s.label}, {s.canvas[0]} by {s.canvas[1]})"
+        # label already carries the stem and canvas; a mismatched slot is
+        # named here so the refusal is not a surprise after picking it.
+        labels = [s.label + ("  (size differs from your game's file)"
+                             if s.size_matches is False else "")
                   for s in slots]
         picked, ok = QInputDialog.getItem(
             self, "Make graffiti", "Which stock graffiti should your design "
@@ -3751,15 +3756,28 @@ class StudioWindow(QMainWindow):
             "Audio (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus *.wma);;All files (*)")
         if not picked:
             return
+        # Asked before converting, not reported after: under the looping
+        # gate the player picks loop or play once knowingly, as on Convert.
+        modes = ["Loop the whole song. Looping has not been played on a "
+                 "Switch yet.",
+                 "Play once, then silence. The area stays quiet until the "
+                 "next song is picked."]
+        mode, ok = QInputDialog.getItem(
+            self, "Loop or play once", "How should your song play in place "
+            f"of {stem}?", modes, 0, False)
+        if not ok:
+            return
+        play_once = modes.index(mode) == 1
         overwrite = self._ask_replace(song_target(self.layout, stem), stem)
         if overwrite is None:
             return
         source = Path(picked)
 
         def on_ok(result):
-            self.done_text = (f"Made {stem} from {source.name}, looping the "
-                              "whole song, in your song pack on this PC. Put "
-                              "the pack on the card under Mods. " + UNTESTED_NOTE)
+            how = "playing once" if play_once else "looping the whole song"
+            self.done_text = (f"Made {stem} from {source.name}, {how}, in "
+                              "your song pack on this PC. Put the pack on the "
+                              "card under Mods. " + UNTESTED_NOTE)
             self.done_title = "SONG READY"; self.done_undo = False
             self.plan_back = "graffiti"; self.go("done")
 
@@ -3768,7 +3786,8 @@ class StudioWindow(QMainWindow):
         self._start_work(
             "Converting your song",
             lambda emit: make_song(self.layout, source, stem, overwrite=overwrite,
-                                   progress_callback=emit, cancel_event=cancel),
+                                   progress_callback=emit, cancel_event=cancel,
+                                   play_once=play_once),
             on_ok, "graffiti", ["Song", "Working", "Done"],
             warn_title="The card is not being touched",
             warn="Conversion writes a checked scratch file beside the target "

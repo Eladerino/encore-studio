@@ -143,14 +143,18 @@ the next time Encore starts, not mid-game.
   texture (DXT3) and preview (TGA) for that slot into the pack `My graffiti`
   on your PC. Art that is not the slot's size is scaled to fit, keeping its
   shape, on a clear background. Art with no transparent pixels shows as a
-  solid rectangle, and Studio says so.
-- **Replace a song.** Pick a stock song and your own audio file. Studio
-  converts it with FFmpeg, looping the whole song, into the pack `My songs`.
+  solid rectangle, and Studio says so. Canvas sizes come from the community
+  graffiti tool's documented table, which has not been checked on a Switch
+  yet. If your game's own file for a slot is a different size from what
+  that table makes, Studio names the slot and will not write graffiti for it.
+- **Replace a song.** Pick a stock song, your own audio file, and whether it
+  loops the whole song or plays once. Studio converts it with FFmpeg into the
+  pack `My songs`.
 - **Put on card** copies a pack to the card behind Review, with backups and
   undo like every other change. **Take off card** removes it the same way.
 
 Studio lists stock graffiti and songs from your game folder by file name
-only. It never reads, hashes or copies game files, and mod files never count
+and size only. It never opens, hashes or copies game files, and mod files never count
 toward the 64 custom tracks.
 
 ## Graffiti shelves
