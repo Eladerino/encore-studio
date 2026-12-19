@@ -1,15 +1,24 @@
 # Encore Studio v1 scope and decision record
 
-> **Dec 18, 2026 update.** Brandon asked for every promised feature to work
-> and be wired in. Three gates below are now superseded by built features,
-> each with synthetic tests: looping ADX (Studio writes standard ADX v3 loop
-> points itself on FFmpeg's ADX frames, so no VGAudio or radx), joined tracks
-> (Join songs, capped at 30 minutes and 40 songs until a console flight
-> proves a real bound), and save copies before every card change and every
-> undo (`game/UDATA` plus the settings file, read back by SHA-256; restore
-> stays by hand). The console flights in "Release gates" still stand, and
-> the app labels looping and long joins as not yet played on a Switch. The
-> record below is kept as it was decided on Dec 17.
+> **Docs refresh, Dec 18, 2026 (Sudo, Row 30).** This document now reads
+> against the repo as it stands today. Studio has its own private repo,
+> `Eladerino/encore-studio`, created by Claude and filled from the tree
+> Brandon approved sending on Dec 17, 2026 at 19:17 NST. `main` is at
+> 56916a4 ("Wire every promised feature"). The review verdicts of Dec 18
+> (sheet row 46) are enacted on branch `features-wired-fixes` at 06b6673,
+> which is NOT on main and merges only on Brandon's yes: the save set is
+> corrected (see section 6), recovery takes a save copy first, looping is
+> back behind its gate with play-once the default, and Join songs is
+> switched off in the app. Test counts keep their provenance separate:
+> the last suite run Sudo executed was on 56916a4 (167 ran, 119 passed,
+> 48 environment skips for missing FFmpeg and PySide6, 0 failures);
+> Claude reports 169 tests with 2 skips on 06b6673, not yet run by Sudo
+> (a static count finds 171 `def test` methods in that tree; discovery
+> and skip accounting are Claude's to confirm). Nothing on either branch
+> has been played on a Switch: looping and joined tracks remain unproven
+> on hardware, and the console flights in "Release gates" still stand.
+> The Dec 17 record below is kept as decided, with the sections the
+> refresh touches rewritten in place and marked.
 
 Desk record, Dec 17, 2026, reconciled Dec 17 after the user directly
 confirmed seven calls at 08:47 NST: (1) a generated build-side package
@@ -18,6 +27,10 @@ generation and the JSRF chat owning the generator; (2) MIT; (3) unsigned v1
 plus SHA-256; (4) its own repo after Encore ships, with the outward step
 still needing the user's go at the time and no repo or push now; (5) Python
 plus PySide6; (6) a PC library under Documents; (7) graffiti prep-only.
+Call (4) has since been exercised: Encore v0.6.0 shipped Dec 18, 2026,
+Brandon approved sending the Studio tree to Claude the same day, and the
+private repo above is the result. The licence call was re-settled Dec 17
+at 17:05 NST: MIT for Studio code, GPL-3.0 only on the two artwork files.
 
 V1 cuts and gates accepted Dec 17, 2026 at 10:01 NST, in addition to those
 seven calls: manual update is instructions in About only, with no updater;
@@ -28,7 +41,8 @@ and no fresh install in v1; and joined tracks are gated until hardware proves
 a real length bound, with no invented limit. These cuts are settled for v1,
 not decisions still owed. Everything in "Unresolved, not enacted" below still
 needs its own decision or gate. This document does not claim console testing,
-looping playback, performance, or package authenticity. The UI-free core enacts the cuts synthetically (104 tests OK Dec 17); that is
+looping playback, performance, or package authenticity. The UI-free core enacts the cuts synthetically (104 tests OK Dec 17, 153 by the
+Dec 17 finish pass, 167 on the features branch as run Dec 18); that is
 not Windows, card or hardware proof.
 
 History, briefly: earlier Dec 16 to 17 desk records proposed a card library
@@ -58,13 +72,17 @@ progress, so this record claims only what was verified when it was written,
 and none of it is Windows, FAT32 or exFAT, real-card, console, or looping
 proof.
 
-Packaging state, Dec 17, 2026: `packaging/` holds a PyInstaller onedir spec,
-entry point, version-info generator, documented build script, and pin sheet.
-None of it has run. PyInstaller was absent from the machine it was prepared on
-and nothing was downloaded or installed. There is no `.ico`, the icon and
-banner artwork GPL/MIT boundary is gated and local-use only, FFmpeg supply is
-unresolved, and no runtime version is pinned. See `docs/PACKAGING.md` and
-`docs/RELEASE-CHECKLIST.md`.
+Packaging state, refreshed Dec 18, 2026: `packaging/` holds a PyInstaller
+onedir spec, entry point, version-info generator, documented build script,
+and pin sheet. The spec HAS now run once, as a desk proof on Dec 17, 2026
+(PyInstaller 6.11.1 under Python 3.12.5 on the PC; see
+`docs/PACKAGING.md` for the hash and size), so the earlier "none of it has
+run" line is retired. There is still no `.ico`, the icon and banner
+artwork boundary is written (code MIT, the two artwork files GPL-3.0) with
+the owner's ship-or-dual-license call still open and the files local-use
+only until then, FFmpeg supply is settled (the player's own, validated in
+the app; nothing bundled), and no runtime version is pinned for a release
+build yet. See `docs/PACKAGING.md` and `docs/RELEASE-CHECKLIST.md`.
 
 ## What v1 is
 
@@ -98,8 +116,9 @@ on a card or a folder the player chooses.
   for, copies between cards, unpacks, converts, patches, repairs, deletes, or
   hashes the player's game.
 - Not a save editor. Normal track staging does not target saves, options,
-  the NRO, or the game. Save backup is a separate planned feature below, not
-  built or proven in the current core; save restore is out of v1. No wording
+  the NRO, or the game. Save copies (section 6) are a separate feature,
+  built on the features branches and unproven on a real card; save restore
+  is out of v1. No wording
   can promise that a pulled card or filesystem damage will leave saves
   untouched.
 - Not an installer or updater. V1 has no fresh install and no updater: it
@@ -272,24 +291,35 @@ on a card or a folder the player chooses.
 
 ### 4. Track converter
 
-- How FFmpeg is supplied is unresolved (see "Unresolved, not enacted"):
-  the user's own FFmpeg versus a pinned packaged build. Either way FFmpeg
+- How FFmpeg is supplied is settled for v1 (Dec 17, 2026): the player's
+  own FFmpeg, found on PATH or picked in the app and validated by running
+  its `-version`; Studio bundles nothing and downloads nothing. FFmpeg
   does decode and preparation only: WAV, FLAC, MP3, OGG, Opus, AAC,
   and AIFF inputs, first audio stream, resample to 44.1 kHz stereo, trim,
   and fade. Loudness control is out of v1, so there is no loudnorm option or
   loudness target in v1. FFmpeg cannot write looping
   ADX: its encoder hard-codes loop off and writes no loop fields.
-- The looping ADX stage is VGAudioCli, with radx as the second candidate,
-  after FFmpeg. Never CRI SDK tools, never unknown binaries. FFmpeg ADX is
-  only an explicit, labelled no-loop mode.
+- The looping ADX stage, as built on the features branches: Studio writes
+  a standard ADX v3 loop header itself over FFmpeg's ADX frames
+  (`adx.with_loop`) and checks the result with its own reader only. This
+  replaced the earlier VGAudioCli-or-radx plan; it is NOT an independent
+  verification, and the Dec 18 review verdict stands: looping stays behind
+  its gate as a default until an independent reader (vgmstream or VGAudio)
+  has read a Studio-written loop back AND a looping custom track has been
+  played on a Switch. On `features-wired-fixes` the app enacts that as:
+  play-once is the default, looping is an explicit opt-in radio labelled
+  untested with the untested note attached. Never CRI SDK tools, never
+  unknown binaries.
 - Strict output profile, stricter than the menu validator, which is a
   disc-error guard and not a conformance check: real ADX, 44.1 kHz, stereo,
   unencrypted, standard encoding, version 3, name at most 95 bytes. Studio
   verifies its own output header and fails loudly on a mismatch.
-- Loop shape is unresolved: whole-file loop only versus sample loop points
-  on the decoded 44.1 kHz timeline (see "Unresolved, not enacted"). Lossy sources can shift sample-exact loops, and the tool says
+- Loop shape as built: a loop-back point in seconds on the converted
+  track's timeline, rounded down to 32-sample alignment; 0 loops the
+  whole track. Lossy sources can shift sample-exact loops, and the tool says
   so. A non-looping track plays once, then the game goes silent until it
-  changes music, and the tool says that at export.
+  changes music, and the tool says that at export; choosing play-once
+  needs the explicit acknowledgement toggle before Review opens.
 - No loudness target or match is claimed. Ear calibration would be needed
   before any future loudness control, which is not in v1. The Dec 16 prototype
   placeholder is not a target. That prototype passed host tests on synthetic
@@ -302,6 +332,16 @@ exists in the records and none is invented here, so there is no definable
 "longer than the limit" lock and no joined-track export is a v1 ship claim
 while the gate stands. The design below is retained so the gate is concrete;
 it does not make the feature available.
+
+Refresh note, Dec 18, 2026: the join renderer IS now built in the core on
+the features branches (`converter.render_joined_track`, 2 to 40 songs,
+real crossfades, whole-join loop), and the code carries provisional caps
+of 30 minutes and 40 songs. Those caps are code constants, not proven
+bounds, and the 40-song figure is unsourced. Per the Dec 18 verdict the
+app surface is switched off (`JOINED_TRACKS_ENABLED = False` in
+`common.py`, with the gated wording shown instead); un-gating needs
+Brandon to re-open the accepted cut on the record plus the hardware
+length flight in "Release gates".
 
 - One plain-text `mix.txt` is the source of truth, version on the first line,
   leaf names only, title and artist and duration as identity, trims, gain,
@@ -328,13 +368,23 @@ v1, and no preset values are defined here.
   options and README and is not the new UI or a default anywhere. Lane D's
   older HUD-default line is superseded. The FPS counter is off in every
   README screenshot.
-- Planned save backups would be hash-manifested, dated, sized, and copyable
-  to the PC. They are planned only: not built in the current core, and there
-  is no save backup before every change. Whether one should be mandatory
-  before a card write is still a decision owed in main. When the
-  save-versus-cache line is not clean and proven, the design copies the whole
-  folder. Save restore is out of v1, so a planned backup is not a promise
-  that Studio can put saves back.
+- Save copies are built on the features branches, corrected Dec 18, 2026
+  on `features-wired-fixes` (06b6673) after the Dec 18 census of the
+  shipped v0.6.0 freeze source established the complete save-bearing set.
+  Studio copies, to `save-copies/` in the PC library with a SHA-256
+  manifest (format `encore-studio-save-copy`, version 2) and read-back of
+  every file: `settings` and `options.txt` at the title root, `game/UDATA/`,
+  `save/TitleData/`, and `save/UserData/`. The rest of `save/` is engine
+  scratch the game empties at start and is not copied. A copy is taken
+  before every card change, before undo, and before a user-chosen
+  recovery that touches the card, in each case under the writer lock
+  before any write, and a copy that fails stops the change. There is
+  also a "Copy my saves now" action. Save restore stays out of v1 and
+  out of the app: putting a copy back is by hand, with the steps shown
+  on the Backups page, and the steps name the full set above. This is
+  branch state, not main: it lands on main only on Brandon's yes, and
+  its tests fixture the same set it copies, so the layout rests on the
+  freeze-source census, not on a real-card run.
 - Manual update is instructions in About only. There is no updater in v1:
   Studio does not check for, download, accept, preview, back up, or replace
   release files, and it does not write an NRO or other app files. The player
@@ -487,10 +537,12 @@ v1, and no preset values are defined here.
   came in", never verified safe or authentic, and the player's own game is
   never read or hashed.
 - **MIT, unsigned v1 plus SHA-256, own repo after Encore ships (confirmed
-  Dec 17).** See `LICENSE` and `docs/PACKAGING.md`, prepared in another
-  lane. No repo, push or publication now; the outward step still needs the
-  user's go at the time. The local JSRF branch is preservation only and
-  unpushed. Never tell players to disable SmartScreen or antivirus.
+  Dec 17).** See `LICENSE` and `docs/PACKAGING.md`. The repo step has
+  happened on the terms above: Encore shipped Dec 18, Brandon approved
+  the tree send, and the private `Eladerino/encore-studio` repo is where
+  this document lives. Nothing is published or released from it yet, and
+  merges from the features branches to main wait for Brandon's yes. The
+  local JSRF branch is preservation only and unpushed. Never tell players to disable SmartScreen or antivirus.
 - **Graffiti prep-only in v1.** The tab people will open first gets honest
   labelling instead of a guess. Originals not targeted for writing, library only in this
   pass, no guessed dimensions or format, real only after the editor census
@@ -526,29 +578,53 @@ current direction. The v1 cuts themselves are not listed as unresolved.
   does not lift the hardware gate. No joined-track length limit exists, no
   proven maximum exists, and no number is stated here. Synthetic example
   durations in captures or the canvas are examples, not limits.
-- **FFmpeg supply: the user's own versus pinned packaging.** The user's
-  FFmpeg cuts packaging and licence burden but adds a first-run find, check
-  and explain flow for less technical users, with no network or downloads in
-  the tool. A pinned LGPL build as a separate replaceable executable, with
-  exact corresponding source and notices, was the earlier packaging
-  recommendation. Neither is enacted; see `docs/PACKAGING.md` as prepared.
-- **Loop shape: whole-file only versus sample points.** Whole-file only is the
-  narrower v1 candidate; sample loop points on the decoded timeline were in
-  the earlier scope. Either way looping stays behind its hardware gate.
-- **Backups screen thin.** The Qt window has a Backups screen, but the core
-  has no history list to show, so there are no per-change backup rows, undo
-  history, or save backups in it: latest-change undo and recovery assessment
-  only, said plainly. Save restore is out of v1 and needs no screen. Named
-  thin, not faked, and not closed by this docs pass.
-- **Related owed calls.** Mandatory save backup before a card write, journal
+- **FFmpeg supply: settled Dec 17, 2026, kept here only as history.** The
+  player's own FFmpeg (PATH or in-app pick, validated by `-version`) is
+  the v1 model; nothing is bundled. A pinned LGPL build as a separate
+  replaceable executable stays a possible later shape, with the
+  obligations in `docs/NOTICES.md`. See `docs/PACKAGING.md`.
+- **Loop verification, not loop shape.** The shape question is answered by
+  the build (a loop-back point, or 0 for the whole track). What remains
+  open is proof: an independent readback of a Studio-written loop and a
+  Switch playback, per section 4. Until both exist, looping is an opt-in
+  labelled untested, never a default or a headline claim.
+- **Backups screen.** The window shows change history with exact undo
+  review and the fail-closed recovery assessment, and on the features
+  branches the save copies of section 6 with their by-hand put-back
+  steps. Save restore is out of v1 and needs no screen.
+- **Related owed calls.** Journal
   and backup placement for synced or network libraries, the exact
   wider repair set beyond custom_tracks, any stated unpack space
   for the labelled warning, archive partial import, and the recovery model.
+  (Mandatory save copy before a card write is no longer owed: it is built
+  on the features branches, section 6.)
 
 Cooperative scheduling also remains, only where hands or console time are
 required: the graffiti editor census and the looping and joined-track length flights.
 Gates, stated once, not nagging. The ABOUT CUSTOM TRACKS old-path string fix
 is Encore-side and gated before Studio is announced.
+
+## Future work: user-entered track titles (specced Dec 18, 2026, not built)
+
+Brandon's design, assessed feasible the same day (feasibility record in
+the Studio lane checkpoints): the player types a title for a track in
+Studio; Studio ships a plain-text dictionary, `titles.txt`, in
+`custom_tracks`, keyed by the track's file name with the entered title as
+the value, regenerated whole on every apply so it cannot drift far from
+the library; at play time the game consults it for the name shown on the
+NOW PLAYING banner, and where the table has no entry the fallback is the
+file name (today's shipped behaviour derives the banner name from the
+cleaned file stem, underscores as spaces). The base game's own tracks
+already carry a built-in artist and title table compiled into the game
+(55 entries), so this table covers custom tracks only, and a unified
+resolver (card table, then compiled table, then file name) is the
+scoped shape. What it needs: a Studio writer for the table, and a small
+game-side reader in the JSRF lane (roughly 100 to 150 lines beside the
+existing banner code, fail-closed to today's behaviour, one hardware
+flight). Until that reader ships, a Studio title field only renames the
+staged file, which is also how the banner gets its name today. Per-song
+titles inside a joined mix are a further step beyond this (a timing
+sidecar plus boundary fires) and are not part of this spec.
 
 ## Credits note
 
@@ -558,7 +634,10 @@ for anything shipped:
 - FFmpeg, for decode and resampling. Studio is not an
   FFmpeg product.
 - VGAudio by Alex Barney, MIT, and radx by OnVar (Isaac Lozano), MIT, the
-  loop-capable ADX encoder candidates. Whichever ships is built from pinned
+  loop-capable ADX encoder candidates from the earlier plan. Neither is
+  bundled today: Studio writes its loop header itself (section 4), and
+  either tool may still serve as the independent loop readback the gate
+  requires. If one ever ships with Studio it is built from pinned
   source with its notice.
 - Claude, for the 23-board Encore Studio canvas (verified desk-side Dec 17 as
   a strong shell, not implementation-ready copy, and not redrawn) and for the
