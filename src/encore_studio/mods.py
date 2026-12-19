@@ -502,12 +502,13 @@ def song_target(layout: Layout, stem: str, pack: str = DEFAULT_SONG_PACK) -> Pat
 def make_song(layout: Layout, source: str | Path, stem: str,
               pack: str = DEFAULT_SONG_PACK, overwrite: bool = False,
               progress_callback=None, cancel_event=None,
-              play_once: bool = False):
+              play_once: bool = True):
     """Convert a song into an ADX that stands in for a stock song, in a
     pack in the PC library. Uses the same converter as the Tracks page:
-    looped over the whole song unless play_once is chosen. play_once is
-    the caller's explicit choice, so it doubles as the converter's
-    play-once acknowledgement."""
+    plays once by default, the row 91 gate's default; the caller can
+    choose a whole-song loop instead with play_once=False. The choice is
+    explicit, so play_once doubles as the converter's play-once
+    acknowledgement."""
     from .converter import ConvertOptions, LoopRequest, convert_track
     src = Path(source)
     problem = source_problem(layout, src)

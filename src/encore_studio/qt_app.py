@@ -3757,14 +3757,15 @@ class StudioWindow(QMainWindow):
         if not picked:
             return
         # Asked before converting, not reported after: under the looping
-        # gate the player picks loop or play once knowingly, as on Convert.
+        # gate the player picks loop or play once knowingly, as on Convert,
+        # with Play once preselected.
         modes = ["Loop the whole song. Looping has not been played on a "
                  "Switch yet.",
                  "Play once, then silence. The area stays quiet until the "
                  "next song is picked."]
         mode, ok = QInputDialog.getItem(
             self, "Loop or play once", "How should your song play in place "
-            f"of {stem}?", modes, 0, False)
+            f"of {stem}?", modes, 1, False)
         if not ok:
             return
         play_once = modes.index(mode) == 1

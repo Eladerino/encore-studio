@@ -350,7 +350,8 @@ class CardTests(Base):
 class SongPackTests(Base):
     def test_song_replaces_a_stock_name_and_loops(self):
         src = tone_wav(self.base / "mine.wav", seconds=2.0)
-        result = mods.make_song(self.layout, src, "Funky")
+        result = mods.make_song(self.layout, src, "Funky",
+                                play_once=False)
         self.assertEqual(result.path, self.library / "mods" / "My songs" / "Media"
                          / "Z_ADX" / "BGM" / "Funky.adx")
         self.assertTrue(verify_adx(result.path).ok)
