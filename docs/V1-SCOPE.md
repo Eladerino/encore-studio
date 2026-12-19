@@ -303,13 +303,16 @@ on a card or a folder the player chooses.
   a standard ADX v3 loop header itself over FFmpeg's ADX frames
   (`adx.with_loop`) and checks the result with its own reader only. This
   replaced the earlier VGAudioCli-or-radx plan; it is NOT an independent
-  verification, and the Dec 18 review verdict stands: looping stays behind
-  its gate as a default until an independent reader (vgmstream or VGAudio)
-  has read a Studio-written loop back AND a looping custom track has been
-  played on a Switch. On `features-wired-fixes` the app enacts that as:
-  play-once is the default, looping is an explicit opt-in radio labelled
-  untested with the untested note attached. Never CRI SDK tools, never
-  unknown binaries.
+  verification. The gate was settled on Dec 19, 2026: **Looping: offered,
+  untested, not default; default after readback plus Switch playback.**
+  Play once is the default, Loop stays offered and labelled untested, and
+  there is no hard block. Looping becomes the default only after both
+  proofs: (1) vgmstream or VGAudio reads a Studio-looped file and reports
+  the same loop points, and (2) one looping custom track played in Encore
+  on a Switch with the seam checked. On `features-wired-fixes` the app
+  already enacts that shape: play-once is the default, looping is an
+  explicit opt-in radio labelled untested with the untested note
+  attached. Never CRI SDK tools, never unknown binaries.
 - Strict output profile, stricter than the menu validator, which is a
   disc-error guard and not a conformance check: real ADX, 44.1 kHz, stereo,
   unencrypted, standard encoding, version 3, name at most 95 bytes. Studio
@@ -586,8 +589,8 @@ current direction. The v1 cuts themselves are not listed as unresolved.
 - **Loop verification, not loop shape.** The shape question is answered by
   the build (a loop-back point, or 0 for the whole track). What remains
   open is proof: an independent readback of a Studio-written loop and a
-  Switch playback, per section 4. Until both exist, looping is an opt-in
-  labelled untested, never a default or a headline claim.
+  Switch playback, per section 4. Until both exist, looping is offered,
+  untested, and not the default, and never a headline claim.
 - **Backups screen.** The window shows change history with exact undo
   review and the fail-closed recovery assessment, and on the features
   branches the save copies of section 6 with their by-hand put-back
