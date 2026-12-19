@@ -11,7 +11,10 @@ change, the encoded timeline for a conversion, indeterminate otherwise.
 Fonts: Inter + Sedgwick Ave Display are bundled under assets/fonts/
 (OFL-1.1, licence texts beside them; downloaded Dec 17, 2026 from the
 official google/fonts repository, hashes in the checkpoint) and loaded with
-QFontDatabase.addApplicationFont. The app itself downloads nothing. If a
+QFontDatabase.addApplicationFont. The app downloads no fonts; the only
+downloads anywhere in Studio are the two free tools (FFmpeg and
+vgmstream-cli), fetched only when the player asks, in Settings > Tools
+or the first-launch prompt (plan Dec 19, 2026). If a
 bundled file is missing or fails to load it falls back to the closest
 installed sans (heavy italic wordmark, never a system cursive, per spec
 section 7) and records that in ``FONT_VERDICT``.
@@ -49,19 +52,22 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (QByteArray, QObject, QRectF, QSize, Qt, QThread,
-                            QUrl, Signal)
+                            QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics, QLinearGradient, QPainter, QPalette,
                            QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
                            QKeySequence, QCursor)
 from PySide6.QtCore import QPointF
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QFileDialog,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog,
+                               QFileDialog,
                                QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QProgressBar, QScrollArea,
                                QSizePolicy, QStyle,
                                QVBoxLayout, QWidget)
 
+from . import settings as studio_settings
+from . import tools as studio_tools
 from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
                   verify_adx)
 from .common import (JOINED_TRACKS_ENABLED, JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
@@ -1191,6 +1197,105 @@ class _Worker(QObject):
             self.failed.emit(str(exc) or type(exc).__name__)
 
 
+class _ToolsDialog(QDialog):
+    """The first-launch tools offer (plan Dec 19, 2026, section 5).
+
+    Shown once, after the main window is up, only while a tool is
+    missing. One row per tool: found or not, what it is for, and for a
+    download its size, source release and licence. Any answer marks
+    the prompt as seen; Studio never downloads without the button
+    press, and never needs the network to start."""
+
+    _PURPOSE = {
+        "ffmpeg": "Converts your own songs into ADX tracks (Convert).",
+        "vgmstream": "Reads every looped track back after conversion "
+                     "and checks the loop points Studio wrote.",
+    }
+    _LABEL = {"ffmpeg": "FFmpeg", "vgmstream": "vgmstream-cli"}
+
+    def __init__(self, window, statuses):
+        super().__init__(window)
+        self.window = window
+        self.statuses = statuses
+        self.setWindowTitle("Two free tools Studio uses")
+        self.setModal(True)
+        try:
+            pins = studio_tools.load_pins()
+        except Exception:
+            pins = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(L("Two free tools Studio uses", 18, W, 900, True))
+        lay.addWidget(L(
+            "Studio does not bundle either tool. It can download each "
+            "one for you, from its own release, checked against a "
+            "pinned checksum before it is opened, into Studio's own "
+            "tools folder on this PC. Nothing is installed system-wide "
+            "and nothing else is downloaded. Or choose a copy you "
+            "already have, or do nothing and set this up later in "
+            "Settings > Tools.", 13.5, W, wrap=True))
+        for name in ("ffmpeg", "vgmstream"):
+            status = statuses[name]
+            pin = pins.get(name) if pins else None
+            if status.ok:
+                found = (f"Found: version {status.version}, from "
+                         f"{status.source}.")
+            else:
+                found = "Not found on this PC."
+            body = self._PURPOSE[name] + " " + found
+            if not status.ok and pin is not None:
+                body += (f" Download: {pin['asset']}, "
+                         f"{human_bytes(pin['size'])}, from the "
+                         f"release named in Studio's pins. Licence: "
+                         f"{pin['licence']}.")
+            lay.addWidget(L(self._LABEL[name], 14.5, W, 800))
+            lay.addWidget(L(body, 13, DIM, wrap=True))
+        buttons = QWidget(); bb = hbox(buttons, spacing=10)
+        missing = [n for n in ("ffmpeg", "vgmstream")
+                   if not statuses[n].ok]
+        if not sys.platform.startswith("win"):
+            lay.addWidget(L(
+                "On this system Studio cannot download the tools. "
+                "Install each one with your package manager, or choose "
+                "your own copy.", 13, DIM2, wrap=True))
+        elif pins is not None and missing:
+            bb.addWidget(Btn("Download and install", "primary",
+                             on_click=self._download,
+                             desc="Download the missing tools from "
+                                  "their own releases, with the "
+                                  "checksum checked before anything "
+                                  "is opened."))
+        bb.addWidget(Btn("I have my own copy…", on_click=self._own_copy,
+                         desc="Choose a tool file you already have. "
+                              "Studio checks it before using it."))
+        bb.addWidget(Btn("Not now", "ghost", on_click=self._not_now))
+        bb.addStretch(1)
+        lay.addWidget(buttons)
+
+    def _answer(self):
+        try:
+            studio_settings.mark_setup_prompt_seen()
+        except Exception:
+            pass  # the prompt may reappear; Studio must still start
+
+    def _download(self):
+        self._answer()
+        missing = [n for n in ("ffmpeg", "vgmstream")
+                   if not self.statuses[n].ok]
+        self.accept()
+        self.window._install_tools(missing)
+
+    def _own_copy(self):
+        self._answer()
+        self.accept()
+        self.window._pick_tools_missing()
+
+    def _not_now(self):
+        self._answer()
+        self.reject()
+
+
 class StudioWindow(QMainWindow):
     def __init__(self, card_path=None, library_dir=None):
         super().__init__()
@@ -1229,6 +1334,7 @@ class StudioWindow(QMainWindow):
         self.busy = False; self._work = {}; self._thread = None
         self._worker = None; self._close_refused = False
         self._about_return = "card"; self._bucket = None
+        self._tools_remove_armed = None  # tool name armed for removal
         if card_path:
             try:
                 self.layout = detect_layout(card_path, self.library_base)
@@ -1316,6 +1422,168 @@ class StudioWindow(QMainWindow):
             self._about_return = self.page
         self.page = page; self.error = ""; self.render()
 
+    # ------------------------------------------------------------- tools
+    def maybe_prompt_tools(self):
+        """First launch (plan Dec 19, 2026, section 5): once the
+        window is up, if the tools prompt has never been answered and
+        a tool is missing, offer the tools dialog once. Deciding never
+        needs the network, and a tools problem never stops Studio
+        starting, so every failure here is swallowed on purpose."""
+        try:
+            if studio_settings.setup_prompt_seen():
+                return
+            statuses = {name: studio_tools.find_tool(name)
+                        for name in ("ffmpeg", "vgmstream")}
+            if not studio_tools.should_prompt_setup(statuses, False):
+                studio_settings.mark_setup_prompt_seen()
+                return
+            _ToolsDialog(self, statuses).exec()
+        except Exception:
+            pass
+
+    def _install_tools(self, names):
+        names = [n for n in names if not studio_tools.find_tool(n).ok]
+        if not names:
+            return self.render()
+        cancel = threading.Event()
+
+        def work(_emit):
+            return [studio_tools.install(n, cancel=cancel) for n in names]
+
+        def on_ok(results):
+            self.done_title = "TOOLS READY"; self.done_undo = False
+            self.done_text = " ".join(
+                f"{r.name} {r.version} is installed in Studio's tools "
+                "folder, hash-checked and started once to prove it "
+                "runs." for r in results)
+            self.go("done")
+
+        self.plan_back = self.page if not self.page.startswith("about") \
+            else "about_tools"
+        self._start_work(
+            "Downloading the tools", work, on_ok, self.plan_back,
+            ["Tools", "Working", "Done"],
+            warn_title="Only Studio's tools folder changes",
+            warn="Each tool comes from its own release and is checked "
+                 "against the checksum pinned in Studio before the "
+                 "zip is opened. Nothing is installed system-wide, "
+                 "and your card and library are not touched.",
+            cancel_event=cancel,
+            cancel_text="Cancel asked for. The download stops and "
+                        "nothing is kept.")
+
+    def _pick_tool_file(self, name):
+        label = {"ffmpeg": "FFmpeg", "vgmstream": "vgmstream-cli"}[name]
+        picked, _ = QFileDialog.getOpenFileName(
+            self, f"Choose the {label} program file", "",
+            "Programs (*.exe);;All files (*)" if name == "vgmstream"
+            else "FFmpeg (ffmpeg ffmpeg.exe);;All files (*)")
+        if not picked:
+            return
+        try:
+            studio_tools.set_user_tool(name, Path(picked))
+        except Exception as exc:
+            self.error = str(exc)
+            kept = studio_tools.user_tool_path(name)
+            if kept is not None:
+                self.error += (f" Your earlier pick, {kept.name}, is "
+                               "still the one Studio will use.")
+        self.render()
+
+    def _pick_tools_missing(self):
+        for name in ("ffmpeg", "vgmstream"):
+            if not studio_tools.find_tool(name).ok:
+                self._pick_tool_file(name)
+
+    def _forget_tool(self, name):
+        studio_tools.forget_user_tool(name)
+        self.render()
+
+    def _remove_tool_copy(self, name):
+        if self._tools_remove_armed != name:
+            self._tools_remove_armed = name
+            return self.render()
+        self._tools_remove_armed = None
+        studio_tools.remove_installed_tool(name)
+        self.render()
+
+    def _about_tools(self):
+        rows = [section("The two free tools")]
+        rows.append(L(
+            "Studio uses FFmpeg to convert your songs and vgmstream-cli "
+            "to read looped tracks back and check their loop points. "
+            "Studio bundles neither. It can download each one, only "
+            "when you press the button, from its own release, checked "
+            "against a checksum pinned in Studio before the zip is "
+            "opened, into Studio's own tools folder in your user "
+            "folder. Nothing is installed system-wide, no PATH or "
+            "registry changes, no admin. Each tool's licence file is "
+            "kept beside it in that folder.", 13.5, W, wrap=True))
+        pins = None
+        try:
+            pins = studio_tools.load_pins()
+        except Exception:
+            pins = None
+        for name in ("ffmpeg", "vgmstream"):
+            label = {"ffmpeg": "FFmpeg",
+                     "vgmstream": "vgmstream-cli"}[name]
+            status = studio_tools.find_tool(name)
+            rows.append(section(label))
+            if status.ok:
+                rows.append(L(f"Found: version {status.version}, from "
+                              f"{status.source}. {status.path}",
+                              13.5, W, wrap=True))
+            else:
+                rows.append(banner("y", f"{label} not found",
+                                   "Studio looked in your picked file, "
+                                   "its own tools folder and PATH, and "
+                                   "none of them answered."))
+            pin = pins.get(name) if pins else None
+            if pin is not None:
+                rows.append(note(
+                    f"Pinned download: {pin['asset']} "
+                    f"({human_bytes(pin['size'])}) from the release "
+                    f"named in Studio's pins. Licence: {pin['licence']}."))
+            pair = QWidget(); pb = hbox(pair, spacing=10)
+            pb.addWidget(Btn("Recheck", "ghost",
+                             on_click=lambda: self.render(),
+                             desc=f"Look for {label} again."))
+            if sys.platform.startswith("win"):
+                pb.addWidget(Btn(
+                    "Download and install",
+                    on_click=lambda n=name: self._install_tools([n]),
+                    desc=f"Download the pinned {label} from its own "
+                         "release, checksum checked, into Studio's "
+                         "tools folder."))
+            pb.addWidget(Btn(
+                "Choose file…",
+                on_click=lambda n=name: self._pick_tool_file(n),
+                desc=f"Use a {label} file you already have. Studio "
+                     "checks it before using it."))
+            if studio_tools.user_tool_path(name) is not None:
+                pb.addWidget(Btn(
+                    "Forget my file", "ghost",
+                    on_click=lambda n=name: self._forget_tool(n),
+                    desc="Stop using the file you picked for "
+                         f"{label}. The file itself is not deleted."))
+            if studio_settings.installed_record(name) is not None:
+                armed = self._tools_remove_armed == name
+                pb.addWidget(Btn(
+                    "Click again to remove" if armed
+                    else "Remove Studio's copy", "ghost",
+                    on_click=lambda n=name: self._remove_tool_copy(n),
+                    desc="Delete the copy Studio downloaded into its "
+                         "tools folder. Your own files are not "
+                         "touched."))
+            pb.addStretch(1)
+            rows.append(pair)
+        if not sys.platform.startswith("win"):
+            rows.append(note(
+                "On this system Studio cannot download the tools. "
+                "Install each one with your package manager, or choose "
+                "your own copy above."))
+        return (self._about_sub("Tools"), self._main(rows), None)
+
     def _escape(self):
         if self.busy:
             return
@@ -1333,7 +1601,8 @@ class StudioWindow(QMainWindow):
                          "it observed. It does not finish or roll back on "
                          "its own; Backups offers a choice only where the "
                          "observed files prove the exact state.",
-                    progress_kind=None, progress_total=0, cancel_event=None):
+                    progress_kind=None, progress_total=0, cancel_event=None,
+                    cancel_text=None):
         # progress_kind "steps": fn(emit), emit((phase, done, total)) from
         # the core callback. "fraction": emit(0..1) from FFmpeg. None: the
         # core call reports no counts and the bar stays indeterminate.
@@ -1344,7 +1613,8 @@ class StudioWindow(QMainWindow):
                       "warn_title": warn_title, "warn": warn,
                       "progress_kind": progress_kind,
                       "progress_total": progress_total, "progress": None,
-                      "cancel_event": cancel_event, "cancel_asked": False}
+                      "cancel_event": cancel_event, "cancel_asked": False,
+                      "cancel_text": cancel_text}
         self.page = "working"; self.render()
         self._thread = QThread(self)
         self._worker = _Worker(fn, wants_progress=progress_kind is not None)
@@ -1410,9 +1680,10 @@ class StudioWindow(QMainWindow):
         if self._p_cancel is not None:
             self._p_cancel.setEnabled(False)
         if self._p_text is not None:
-            self._p_text.setText("Cancel asked for. FFmpeg stops at its next "
-                                 "progress report, and no partial track is "
-                                 "left at the target.")
+            self._p_text.setText(self._work.get("cancel_text") or
+                                 "Cancel asked for. FFmpeg stops at its "
+                                 "next progress report, and no partial "
+                                 "track is left at the target.")
 
     def fail(self, exc):
         self.error = str(exc); self.render()
@@ -1537,7 +1808,8 @@ class StudioWindow(QMainWindow):
             pb.addWidget(k); pb.addWidget(L(text, 12.5, DIM, 600))
             b.addWidget(pair)
         b.addStretch(1)
-        right = elide("Offline · no account · nothing sent anywhere",
+        right = elide("No account · nothing sent anywhere · "
+                      "downloads only when you ask",
                       12.5, DIM2, 600)
         right.setAlignment(Qt.AlignmentFlag.AlignRight
                            | Qt.AlignmentFlag.AlignVCenter)
@@ -1604,6 +1876,7 @@ class StudioWindow(QMainWindow):
                 "backups": self._backups, "recovery": self._recovery,
                 "rename": self._rename,
                 "about": self._about, "about_windows": self._about_windows,
+                "about_tools": self._about_tools,
                 "about_troubleshooting": self._about_troubleshooting}[self.page]()
 
     # -------------------------------------------------------------- card
@@ -2591,26 +2864,43 @@ class StudioWindow(QMainWindow):
                              "card was not touched, and nothing is claimed "
                              "about how it sounds or loops.",
                 "COPIED": "A hash-checked copy on this PC. The original "
-                          "record, the card and the library were not changed."
+                          "record, the card and the library were not changed.",
+                "TOOLS READY": "Each tool was downloaded from its own "
+                          "release, its checksum matched the pin in "
+                          "Studio before the zip was opened, and it "
+                          "started once to prove it runs. The tools "
+                          "live in Studio's own folder on this PC; "
+                          "nothing was installed system-wide."
                 }.get(self.done_title,
                       "Studio wrote the files and read them back through "
                       "the operating system, which may be through a cache. "
                       "That is not proof of what is on the flash, and there "
                       "is no checked-on-the-card tier in this version.")
-        rows = [head, L(self.done_text + " Studio did not write to your saves.",
+        tools_done = self.done_title == "TOOLS READY"
+        rows = [head, L(self.done_text + ("" if tools_done else
+                        " Studio did not write to your saves."),
                         14.5, W, wrap=True),
                 section("How sure is Studio?"),
-                card_box("Now · " + self.done_title.title(), sure),
-                note("Use Safely Remove Hardware before taking the card out.")]
+                card_box("Now · " + self.done_title.title(), sure)]
+        if not tools_done:
+            rows.append(note("Use Safely Remove Hardware before taking "
+                             "the card out."))
         items = ([Btn("Undo this change…", icon="undo",
                       focus_id="btn:undo-this",
                       on_click=self._undo_review)] if self.done_undo else [])
         bar = actionbar(*items, None,
                         Btn("Done", "primary", "arrow",
                             on_click=lambda: self.go(self.plan_back)))
-        return sub, self._main(rows, bar), help_rail("Written, not yet checked", [
-            "Card readers can hold on to data after Windows thinks it's "
-            "written. Studio can't see inside them."])
+        if tools_done:
+            rail = help_rail("The tools", [
+                "The tools live in Studio's own folder in your user "
+                "folder. Settings > Tools can forget your own picked "
+                "file or remove Studio's copy at any time."])
+        else:
+            rail = help_rail("Written, not yet checked", [
+                "Card readers can hold on to data after Windows thinks "
+                "it's written. Studio can't see inside them."])
+        return sub, self._main(rows, bar), rail
 
     # ----------------------------------------------------------- convert
     def _pick_ffmpeg(self):
@@ -2776,8 +3066,8 @@ class StudioWindow(QMainWindow):
             rb.addWidget(empty_box(
                 "No song chosen yet",
                 "Choose one of your own songs on the left. Studio reads "
-                "it on this PC, downloads nothing, and writes nothing "
-                "until you review the conversion."))
+                "it on this PC and writes nothing until you review the "
+                "conversion."))
         rb.addWidget(card_box("You'll get",
                               f"{self.convert_name or 'your-song'}.adx · "
                               + ("loops" if self.convert_loop else "plays once")
@@ -2786,11 +3076,17 @@ class StudioWindow(QMainWindow):
         if not ff.available:
             rb.addWidget(banner("red", "FFmpeg not found", ff.detail
                                 + " Nothing was written."))
-            rb.addWidget(Btn("Choose FFmpeg…", icon="search",
+            rb.addWidget(Btn("Set up tools", icon="search",
+                             on_click=lambda: self.go("about_tools"),
+                             desc="Open Settings > Tools, where Studio "
+                                  "can download the pinned FFmpeg for "
+                                  "you, or you can choose your own "
+                                  "copy."))
+            rb.addWidget(Btn("Choose FFmpeg…", "ghost",
                              on_click=self._pick_ffmpeg,
                              desc="Use an FFmpeg program file you pick. "
                                   "Studio runs its version check before "
-                                  "using it and downloads nothing."))
+                                  "using it."))
         else:
             rb.addWidget(note(ff.detail + f" Found at {ff.path}."))
             rb.addWidget(Btn("Use a different FFmpeg…", "ghost",
@@ -2815,8 +3111,8 @@ class StudioWindow(QMainWindow):
             "Studio writes that into the file when you choose Loop.",
             "A song that plays once stops at the end, and the area stays "
             "quiet until the next track is picked.",
-            "Converting uses FFmpeg on this PC, on PATH or a file you "
-            "pick. Studio "
+            "Converting uses FFmpeg on this PC: a file you pick, the "
+            "copy Studio downloaded for you, or one on PATH. Studio "
             "checks the result is a standard 44.1 kHz stereo track before "
             "it is added. Conversion is a PC file, not a journalled "
             "change, so there is no undo for it."])
@@ -3728,7 +4024,8 @@ class StudioWindow(QMainWindow):
         back.setFixedHeight(26)
         sb.addWidget(ic); sb.addWidget(back)
         sb.addWidget(L("ABOUT & HELP", 14, W, 900, True, ls=.08)); sb.addStretch(1)
-        pages = {"About": "about", "Windows warning": "about_windows",
+        pages = {"About": "about", "Tools": "about_tools",
+                 "Windows warning": "about_windows",
                  "Troubleshooting": "about_troubleshooting"}
         return [sub_w, self._jump(list(pages), current,
                                   lambda i: self.go(pages[i]))]
@@ -3740,7 +4037,9 @@ class StudioWindow(QMainWindow):
         for text in ("Start the game, or change Encore's program",
                      "Write to your saves or options",
                      "Download, supply or change game files",
-                     "Go online, or need an account",
+                     "Need an account, phone home, or send anything "
+                     "from your PC (the only download in Studio is the "
+                     "two free tools, when you ask for them)",
                      "Show loose-file mods as working",
                      "Put saves back for you, or change presets or loudness",
                      "Update itself, or update Encore for you"):
@@ -3757,14 +4056,16 @@ class StudioWindow(QMainWindow):
         lb.addWidget(section("Updating Encore"))
         lb.addWidget(L(MANUAL_UPDATE_ABOUT_TEXT, 13.5, W, wrap=True))
         lb.addWidget(section("Updating Studio"))
-        lb.addWidget(L("Studio does not check for updates, because it never "
-                       "goes online. There is no updater and no download "
-                       "button. A newer Studio is a new folder you extract "
-                       "yourself, from the official release page, after the "
-                       "hash check under Windows warning. Your library "
-                       "lives separately under Documents, so replacing the "
-                       "app folder is not a way to lose your tracks, "
-                       "designs or change records.", 13.5, W, wrap=True))
+        lb.addWidget(L("Studio does not check for updates and has no "
+                       "updater. The only download in Studio is the two "
+                       "free tools in Settings > Tools, fetched only when "
+                       "you press the button. A newer Studio is a new "
+                       "folder you extract yourself, from the official "
+                       "release page, after the hash check under Windows "
+                       "warning. Your library lives separately under "
+                       "Documents, so replacing the app folder is not a "
+                       "way to lose your tracks, designs or change "
+                       "records.", 13.5, W, wrap=True))
         lb.addWidget(section("Taking the card out"))
         lb.addWidget(L("Studio cannot eject your card, and it will not claim "
                        "a removal was safe, because it has no way to check. "
@@ -3818,11 +4119,14 @@ class StudioWindow(QMainWindow):
                 "components and licence texts belong in the release notices, "
                 "pinned from the real folder that ships",
                 "Python · PSF licence",
-                "FFmpeg · audio decode and resampling. This build uses an "
-                "FFmpeg already on this PC, on PATH or a file you pick; "
-                "none is included, "
-                "and v1 does not bundle one. Studio is "
-                "not an FFmpeg product.",
+                "FFmpeg · audio decode and resampling. Studio bundles "
+                "no FFmpeg: it uses one on this PC (on PATH or a file "
+                "you pick), or the pinned copy it can download for you "
+                "into its own tools folder when you ask in Settings > "
+                "Tools. Studio is not an FFmpeg product.",
+                "vgmstream-cli · reads looped tracks back so Studio can "
+                "check the loop points it wrote. Supplied the same "
+                "ways as FFmpeg; never bundled.",
                 "Looping ADX: Studio writes the loop points itself, in its "
                 "own code, on top of FFmpeg's ADX audio. No VGAudio, radx "
                 "or CRI SDK tools are used or included.",
@@ -3942,11 +4246,11 @@ class StudioWindow(QMainWindow):
              "never hashes your game, and without a package list it shows "
              "no version."),
             ("FFmpeg not found",
-             "Converting uses an FFmpeg already on this PC, on PATH or a "
-             "file you pick, "
-             "and Studio downloads nothing. Without it, converting "
-             "is refused and nothing is written. Importing a finished ADX "
-             "still works."),
+             "Converting uses an FFmpeg on this PC: on PATH, a file you "
+             "pick, or the pinned copy Studio can download for you in "
+             "Settings > Tools when you press the button there. Without "
+             "it, converting is refused and nothing is written. "
+             "Importing a finished ADX still works."),
             ("My song plays once, then silence",
              "It was converted with Play once. Convert it again with Loop "
              "the song, which is the default. Tracks shows Loops or Plays "
@@ -4068,6 +4372,9 @@ def main(argv=None) -> int:
     args = [a for a in app.arguments()[1:] if not a.startswith("-")]
     window = StudioWindow(card_path=args[0] if args else None)
     window.show()
+    # First-launch tools prompt, only after the window is up (plan
+    # Dec 19, 2026, section 5). It decides from local state alone.
+    QTimer.singleShot(0, window.maybe_prompt_tools)
     return app.exec()
 
 

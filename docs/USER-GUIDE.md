@@ -9,9 +9,11 @@ promise that a change will work in game.
 
 Encore Studio is a mod stager and sound converter for JSRF Encore. It does
 not launch the game, inject anything, patch the program, or run mod code. It
-has no account, no telemetry, and no network use. It never supplies,
+has no account and no telemetry. It never supplies,
 downloads, or searches for a game. You supply your own game and your own
-music. Unofficial fan project, no game data.
+music. The only thing Studio ever downloads is the two free tools
+(FFmpeg and vgmstream-cli), and only when you ask it to, in
+Settings > Tools. Unofficial fan project, no game data.
 
 ## What it cannot do
 
@@ -95,10 +97,11 @@ filename.
 ## Convert
 
 Conversion needs FFmpeg. Studio bundles none: it uses `ffmpeg` on PATH,
-or a file you pick with Choose FFmpeg on the Convert screen (Studio
-checks the pick by running it before trusting it). With no FFmpeg the
-Convert screen says so plainly and conversion stays unavailable.
-Studio downloads nothing to fix that.
+a file you pick with Choose FFmpeg on the Convert screen (Studio
+checks the pick by running it before trusting it), or the pinned copy
+Studio can download for you in Settings > Tools when you press the
+button there. With no FFmpeg the Convert screen says so plainly, with
+a Set up tools button, and conversion stays unavailable.
 
 Converted tracks loop by default. FFmpeg makes the ADX audio, then Studio
 writes the loop points into the header itself: from the point you pick
@@ -189,8 +192,8 @@ made on another computer, so a clean record here is not proof about a card
 another PC wrote.
 
 **No FFmpeg.** Conversion is unavailable and the rest of Studio still works.
-Studio does not download FFmpeg. How FFmpeg is supplied in a release is still
-an open decision, recorded in `docs/PACKAGING.md`.
+Open Settings > Tools (under About & Help) and press Download and
+install, or choose an FFmpeg file you already have.
 
 **The converted track plays once, then silence.** It was converted with Play
 once. Tracks says Loops or Plays once for each file. Convert it again with

@@ -15,13 +15,13 @@
 </p>
 
 <p align="center">
-  <code>Windows first</code> · <code>Python 3.12 + PySide6</code> · <code>offline, no account, no telemetry</code> · <code>MIT code</code>
+  <code>Windows first</code> · <code>Python 3.12 + PySide6</code> · <code>no account, no telemetry</code> · <code>MIT code</code>
 </p>
 
 ---
 
 > **Status: pre-release desk prototype.** Every feature Studio promises is built and wired into the
-> window, and 167 synthetic tests pass. Nothing here has been tested on a real SD card or a console
+> window, and 200 synthetic tests pass. Nothing here has been tested on a real SD card or a console
 > yet, so looping and long joined tracks are labelled untested in the app. This repo stays private
 > until JSRF Encore ships, then a preview release follows.
 
@@ -58,6 +58,7 @@
 - [What it will never do](#what-it-will-never-do)
 - [How a change works](#how-a-change-works)
 - [Running it from source](#running-it-from-source)
+- [Tools Studio can download](#tools-studio-can-download)
 - [Running the tests](#running-the-tests)
 - [Project layout](#project-layout)
 - [Where things stand](#where-things-stand)
@@ -83,7 +84,7 @@ own music.
 | --- | --- | --- |
 | **Card check** | Finds `switch/jsrf-encore/` from the SD root, `switch/` or the folder itself, checks the release package against its manifest, and shows free space on the card and the PC separately. | Built, synthetic tests |
 | **Custom tracks** | Keeps a track library on your PC (under Documents), enables and disables tracks on the card with hash read-back, and counts only valid, listable ADX tracks toward Encore's 64. | Built, synthetic tests |
-| **Converter** | Turns your own audio into ADX through FFmpeg you supply (on PATH, or picked and checked in the app). Loops by default: Studio writes the loop points into the ADX header itself, from any point you pick back to the end. Play once is a labelled choice. | Built, synthetic tests; looping not yet played on a Switch |
+| **Converter** | Turns your own audio into ADX through FFmpeg (on PATH, picked and checked in the app, or the pinned copy Studio downloads for you). Loops by default: Studio writes the loop points into the ADX header itself, from any point you pick back to the end. Play once is a labelled choice. When vgmstream-cli is available, every looped conversion is read back by it and refused if the loop points differ. | Built, synthetic tests; looping not yet played on a Switch |
 | **Join songs** | Crossfades 2 to 40 of your songs (or ADX tracks) into one looping or play-once track, up to 30 minutes, shown as one entry in Encore's menu. | Built, synthetic tests; long tracks not yet played on a Switch |
 | **Graffiti** | Checks your own PNG art and keeps it safe in the PC library, ready for later. Writes nothing to the card: Encore cannot import custom graffiti yet. | Prep only |
 | **Safety** | Dry-run preview, per-change backups of anything replaced or removed, a journal of every change, and undo that refuses when its checks fail. | Built, synthetic tests |
@@ -97,7 +98,8 @@ own music.
 - Supply, download, search for, unpack, copy, hash or change your game.
 - Write to your saves. It reads them to copy them to your PC, and never writes them back to the card;
   putting a copy back is yours to do by hand. Track changes stay away from options and the program.
-- Phone home. There is no account, no telemetry and no network use.
+- Phone home. There is no account and no telemetry. The only network use is downloading the two
+  free tools in [Tools Studio can download](#tools-studio-can-download), only when you ask.
 - Promise more than it checked. "Files match the package they came in" is the strongest thing the
   package check says, never "safe" or "authentic".
 
@@ -134,11 +136,33 @@ pyw -3.12 EncoreStudio.pyw         # or double-click EncoreStudio.pyw
 
 The window starts empty and touches no drive or card until you choose a folder.
 
-For converting tracks, install FFmpeg yourself and either put it on PATH or pick it in Studio, which
-checks it before use. FFmpeg is not bundled.
+For converting tracks, Studio needs FFmpeg: put one on PATH, pick one in Studio (which checks it
+before use), or let Studio download the pinned copy for you, as the next section describes. FFmpeg
+is not bundled.
 
 Packaging uses PyInstaller in onedir mode; see [`docs/PACKAGING.md`](docs/PACKAGING.md) and
 [`packaging/`](packaging/). Release builds are unsigned, with SHA-256 hashes for players to check.
+
+<a name="tools-studio-can-download"></a>
+<img src="docs/readme/h-run.svg" alt="Tools Studio can download" height="44">
+
+Studio uses two free tools and bundles neither of them:
+
+| Tool | What it does in Studio | Pinned copy Studio can download |
+| --- | --- | --- |
+| **FFmpeg** | Converts your songs to ADX (Convert). | `n8.1.4-43-gfc652537fd`, static win64 LGPL build of the 8.1 branch, from the BtbN/FFmpeg-Builds release `autobuild-2026-12-18-12-47` (the Windows builds ffmpeg.org's download page links to). Licence: GNU Lesser General Public License, version 3, as the build's own `LICENSE.txt` states it. |
+| **vgmstream-cli** | Reads every looped track back after conversion and checks the loop points Studio wrote; a mismatch refuses the file. | `r2168`, from the vgmstream/vgmstream release `r2168`. Licence: the permissive licence stated in the release's own `COPYING` file. |
+
+At first launch Studio offers to download the ones it cannot find, and **Settings > Tools** (under
+About & Help) can download, replace or remove them at any time. Studio downloads a tool only when
+you press the button: never automatically, never in the background, and Studio does not need the
+network to start. Each download comes from the project's own release, its size and SHA-256 are
+checked against the pin shipped in Studio before the zip is opened, and the tool is started once
+to prove it runs before Studio keeps it. Downloads land in Studio's own folder in your user folder
+(`%LOCALAPPDATA%\Encore Studio\tools`); nothing is installed system-wide, and each tool's licence
+file is kept beside it there. Studio fetches the tools on request for your own use; it does not
+bundle or redistribute either of them. Your own copies work too: a file you pick, or one on PATH,
+is found before Studio's downloaded copy is used.
 
 <a name="running-the-tests"></a>
 <img src="docs/readme/h-tests.svg" alt="Running the tests" height="44">
@@ -150,7 +174,7 @@ no game data.
 PYTHONPATH=src:tests python3 -m unittest discover -s tests -v
 ```
 
-- 167 tests. Two Qt-only tests skip without PySide6.
+- 200 tests. Two Qt-only tests skip without PySide6.
 - Tests that need FFmpeg skip when it is missing.
 - Some fixtures are POSIX-only and skip on Windows.
 
@@ -168,6 +192,9 @@ encore-studio/
 │   ├── mix.py                  mix recipes (internal prototype, not in the window)
 │   ├── adx.py                  ADX checks, reading and writing loop points
 │   ├── converter.py            FFmpeg conversion, looping and joined tracks
+│   ├── tools.py                the FFmpeg and vgmstream registry, probes and pinned downloads
+│   ├── settings.py             per-user settings file (tool picks, installed copies)
+│   ├── tool_pins.json          the pinned tool downloads (asset, size, SHA-256)
 │   ├── saves.py                save copies to the PC before every change
 │   ├── graffiti.py             graffiti prep checks
 │   ├── transactions.py         dry run, backups, journal, undo
@@ -189,7 +216,7 @@ encore-studio/
 
 Proven so far, all on synthetic data at a desk:
 
-- The core and the window, with 167 tests passing.
+- The core and the window, with 200 tests passing.
 - A first PyInstaller onedir build as a packaging proof, not published.
 - Windows high contrast, read from the system setting.
 

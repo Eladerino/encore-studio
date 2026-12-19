@@ -1,0 +1,459 @@
+"""Tools setup (plan Dec 19, 2026): settings file, tool registry,
+pinned installer and the vgmstream loop check. Host tests, no network:
+downloads are served by a fake opener from local zips, and probes are
+faked except where a POSIX shell script can stand in for a tool."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from encore_studio import settings as studio_settings
+from encore_studio import tools
+from encore_studio.common import Refusal
+
+
+def fake_probe(name, path):
+    """A tool answers if its file starts with the tool stem and does
+    not carry the BADPROBE marker."""
+    p = Path(path)
+    if not p.name.casefold().startswith(tools._STEMS[name]):
+        return None
+    try:
+        head = p.read_bytes()[:128]
+    except OSError:
+        return None
+    if b"BADPROBE" in head:
+        return None
+    return "9.9-test"
+
+
+def make_zip(members: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def pin_for(name: str, data: bytes, exe: str, licence_file: str,
+            version: str = "v1") -> dict:
+    return {name: {"version": version, "asset": "tool.zip",
+                   "url": "https://github.com/test/test/releases/"
+                          "download/v1/tool.zip",
+                   "size": len(data),
+                   "sha256": hashlib.sha256(data).hexdigest(),
+                   "exe": exe, "licence": "Test licence",
+                   "licence_file": licence_file}}
+
+
+class FakeResponse:
+    def __init__(self, data: bytes, url: str):
+        self._buf = io.BytesIO(data)
+        self._url = url
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def geturl(self) -> str:
+        return self._url
+
+    def close(self):
+        pass
+
+
+def opener_for(data: bytes, final_url: str | None = None):
+    def open_it(url):
+        return FakeResponse(data, final_url or url)
+    return open_it
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.path = Path(self.td.name) / "settings.json"
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_round_trip(self):
+        studio_settings.set_tool_path("ffmpeg", "/somewhere/ffmpeg",
+                                      self.path)
+        self.assertEqual(studio_settings.tool_path("ffmpeg", self.path),
+                         "/somewhere/ffmpeg")
+        studio_settings.set_installed_record(
+            "vgmstream", {"version": "r1", "path": "/x/vgmstream-cli",
+                          "sha256": "a" * 64}, self.path)
+        record = studio_settings.installed_record("vgmstream", self.path)
+        self.assertEqual(record["version"], "r1")
+
+    def test_missing_file_is_defaults(self):
+        data = studio_settings.load_settings(self.path)
+        self.assertIsNone(data["tools"]["ffmpeg"]["path"])
+        self.assertFalse(data["tools"]["setup_prompt_seen"])
+
+    def test_corrupt_file_is_defaults(self):
+        self.path.write_text("{not json", encoding="utf-8")
+        data = studio_settings.load_settings(self.path)
+        self.assertIsNone(data["tools"]["vgmstream"]["path"])
+        self.path.write_text('["a", "list"]', encoding="utf-8")
+        self.assertFalse(studio_settings.setup_prompt_seen(self.path))
+
+    def test_atomic_write_leaves_one_valid_file(self):
+        studio_settings.mark_setup_prompt_seen(self.path)
+        self.assertTrue(studio_settings.setup_prompt_seen(self.path))
+        leftovers = [p.name for p in self.path.parent.iterdir()]
+        self.assertEqual(leftovers, ["settings.json"])
+        json.loads(self.path.read_text(encoding="utf-8"))
+
+
+class RegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        base = Path(self.td.name)
+        self.settings_file = base / "settings.json"
+        self.root = base / "tools"
+        self.pick = base / "mine" / "ffmpeg"
+        self.pick.parent.mkdir()
+        self.pick.write_bytes(b"FAKE ffmpeg")
+        installed = self.root / "ffmpeg" / "v1"
+        installed.mkdir(parents=True)
+        (installed / "ffmpeg").write_bytes(b"FAKE ffmpeg")
+        self.bindir = base / "bin"
+        self.bindir.mkdir()
+        on_path = self.bindir / "ffmpeg"
+        on_path.write_bytes(b"FAKE ffmpeg")
+        on_path.chmod(0o755)  # shutil.which only finds executables
+        patcher = mock.patch.object(tools, "_probe", fake_probe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def test_settings_pick_wins(self):
+        studio_settings.set_tool_path("ffmpeg", str(self.pick),
+                                      self.settings_file)
+        status = tools.find_tool("ffmpeg", self.settings_file, self.root)
+        self.assertTrue(status.ok)
+        self.assertEqual(status.source, "your file")
+
+    def test_tools_folder_beats_path(self):
+        with mock.patch.dict(os.environ, {"PATH": str(self.bindir)}):
+            status = tools.find_tool("ffmpeg", self.settings_file,
+                                     self.root)
+        self.assertEqual(status.source, "Studio's tools folder")
+
+    def test_path_is_last(self):
+        empty_root = Path(self.td.name) / "empty"
+        with mock.patch.dict(os.environ, {"PATH": str(self.bindir)}):
+            status = tools.find_tool("ffmpeg", self.settings_file,
+                                     empty_root)
+        self.assertEqual(status.source, "PATH")
+
+    def test_failed_probe_falls_through(self):
+        self.pick.write_bytes(b"BADPROBE ffmpeg")
+        studio_settings.set_tool_path("ffmpeg", str(self.pick),
+                                      self.settings_file)
+        status = tools.find_tool("ffmpeg", self.settings_file, self.root)
+        self.assertEqual(status.source, "Studio's tools folder")
+
+    def test_missing_pick_falls_through(self):
+        studio_settings.set_tool_path("ffmpeg", str(self.pick),
+                                      self.settings_file)
+        self.pick.unlink()
+        status = tools.find_tool("ffmpeg", self.settings_file, self.root)
+        self.assertTrue(status.ok)
+        self.assertNotEqual(status.source, "your file")
+
+    def test_nothing_found(self):
+        empty_root = Path(self.td.name) / "empty2"
+        with mock.patch.dict(os.environ, {"PATH": str(self.td.name)}):
+            status = tools.find_tool("vgmstream", self.settings_file,
+                                     empty_root)
+        self.assertFalse(status.ok)
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell script tools")
+class RealProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.root = Path(self.td.name)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _script(self, name: str, body: str) -> Path:
+        p = self.root / name
+        p.write_text(body)
+        p.chmod(0o755)
+        return p
+
+    def test_ffmpeg_probe_and_name_check(self):
+        good = self._script("ffmpeg", "#!/bin/sh\necho 'ffmpeg version "
+                                      "7.1-test'\n")
+        self.assertEqual(tools._probe("ffmpeg", good), "7.1-test")
+        wrong = self._script("notffmpeg", "#!/bin/sh\necho 'ffmpeg "
+                                          "version 7.1-test'\n")
+        self.assertIsNone(tools._probe("ffmpeg", wrong))
+
+    def test_vgmstream_probe_reads_version(self):
+        fake = self._script("vgmstream-cli",
+                            "#!/bin/sh\necho 'vgmstream-cli r2168 - "
+                            "usage'\n")
+        self.assertEqual(tools._probe("vgmstream", fake), "r2168")
+
+
+class InstallerTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        base = Path(self.td.name)
+        self.settings_file = base / "settings.json"
+        self.root = base / "tools"
+        patcher = mock.patch.object(tools, "_probe", fake_probe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.good_zip = make_zip({
+            "ffmpeg.exe": b"FAKE ffmpeg bytes",
+            "LICENSE.txt": b"test licence",
+            "extra.dll": b"not extracted"})
+        self.pins = pin_for("ffmpeg", self.good_zip, "ffmpeg.exe",
+                            "LICENSE.txt")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def install(self, data=None, pins=None, **kw):
+        return tools.install(
+            "ffmpeg", opener=opener_for(data if data is not None
+                                        else self.good_zip),
+            pins=pins if pins is not None else self.pins,
+            root=self.root, settings_file=self.settings_file, **kw)
+
+    def test_good_install(self):
+        result = self.install()
+        exe = self.root / "ffmpeg" / "v1" / "ffmpeg.exe"
+        self.assertEqual(result.exe_path, exe)
+        self.assertTrue(exe.is_file())
+        self.assertTrue((self.root / "ffmpeg" / "v1"
+                         / "LICENSE.txt").is_file())
+        self.assertFalse((self.root / "ffmpeg" / "v1"
+                          / "extra.dll").exists())
+        record = studio_settings.installed_record("ffmpeg",
+                                                  self.settings_file)
+        self.assertEqual(record["version"], "v1")
+        self.assertEqual(record["path"], str(exe))
+        partials = [p.name for p in self.root.iterdir()
+                    if p.name.startswith(".partial")]
+        self.assertEqual(partials, [])
+
+    def test_hash_mismatch_refused_and_cleaned(self):
+        bad = bytearray(self.good_zip)
+        bad[-30] ^= 0xFF
+        with self.assertRaises(Refusal) as cm:
+            self.install(data=bytes(bad))
+        self.assertEqual(cm.exception.code, "hash_mismatch")
+        self.assertFalse((self.root / "ffmpeg").exists())
+
+    def test_oversize_refused(self):
+        pins = pin_for("ffmpeg", self.good_zip, "ffmpeg.exe",
+                       "LICENSE.txt")
+        pins["ffmpeg"]["size"] = 10
+        pins["ffmpeg"]["sha256"] = "0" * 64
+        with self.assertRaises(Refusal) as cm:
+            self.install(pins=pins)
+        self.assertEqual(cm.exception.code, "oversize")
+        self.assertFalse((self.root / "ffmpeg").exists())
+
+    def test_disallowed_redirect_host_refused(self):
+        def evil(url):
+            return FakeResponse(self.good_zip,
+                                "https://example.com/tool.zip")
+        with self.assertRaises(Refusal) as cm:
+            tools.install("ffmpeg", opener=evil, pins=self.pins,
+                          root=self.root,
+                          settings_file=self.settings_file)
+        self.assertEqual(cm.exception.code, "download_host")
+
+    def test_offline_message(self):
+        def dead(url):
+            raise OSError("no route")
+        with self.assertRaises(Refusal) as cm:
+            tools.install("ffmpeg", opener=dead, pins=self.pins,
+                          root=self.root,
+                          settings_file=self.settings_file)
+        self.assertEqual(cm.exception.code, "offline")
+        self.assertIn("couldn't reach the download",
+                      cm.exception.message)
+
+    def test_dotdot_member_refused(self):
+        evil_zip = make_zip({"ffmpeg.exe": b"FAKE ffmpeg",
+                             "LICENSE.txt": b"x",
+                             "../evil.exe": b"x"})
+        pins = pin_for("ffmpeg", evil_zip, "ffmpeg.exe", "LICENSE.txt")
+        with self.assertRaises(Refusal) as cm:
+            self.install(data=evil_zip, pins=pins)
+        self.assertEqual(cm.exception.code, "zip_member")
+        self.assertFalse((self.root / "ffmpeg").exists())
+
+    def test_probe_fail_cleaned(self):
+        bad_zip = make_zip({"ffmpeg.exe": b"BADPROBE ffmpeg",
+                            "LICENSE.txt": b"x"})
+        pins = pin_for("ffmpeg", bad_zip, "ffmpeg.exe", "LICENSE.txt")
+        with self.assertRaises(Refusal) as cm:
+            self.install(data=bad_zip, pins=pins)
+        self.assertEqual(cm.exception.code, "probe_failed")
+        self.assertFalse((self.root / "ffmpeg").exists())
+
+    def test_cancel_cleaned(self):
+        event = threading.Event()
+        event.set()
+        with self.assertRaises(Refusal) as cm:
+            self.install(cancel=event)
+        self.assertEqual(cm.exception.code, "cancelled")
+        self.assertFalse((self.root / "ffmpeg").exists())
+
+    def test_failed_reinstall_keeps_existing_version(self):
+        self.install()
+        exe = self.root / "ffmpeg" / "v1" / "ffmpeg.exe"
+        before = exe.read_bytes()
+        bad = bytearray(self.good_zip)
+        bad[-30] ^= 0xFF
+        with self.assertRaises(Refusal):
+            self.install(data=bytes(bad))
+        self.assertEqual(exe.read_bytes(), before)
+
+    def test_remove_installed(self):
+        self.install()
+        self.assertTrue(tools.remove_installed(
+            "ffmpeg", self.root, self.settings_file))
+        self.assertFalse((self.root / "ffmpeg").exists())
+        self.assertIsNone(studio_settings.installed_record(
+            "ffmpeg", self.settings_file))
+
+
+@unittest.skipIf(os.name == "nt", "POSIX shell script vgmstream")
+class LoopCheckTests(unittest.TestCase):
+    META = ("vgmstream-cli r2168\nsample rate: 44100 Hz\n"
+            "loop start: 22048 samples\nloop end: 66150 samples\n")
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        base = Path(self.td.name)
+        self.settings_file = base / "settings.json"
+        self.root = base / "tools"
+        tool_dir = self.root / "vgmstream" / "r2168"
+        tool_dir.mkdir(parents=True)
+        self.fake = tool_dir / "vgmstream-cli"
+        self.adx = base / "track.adx"
+        self.adx.write_bytes(b"not a real adx; the fake never reads it")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def _write_fake(self, body: str):
+        self.fake.write_text(body)
+        self.fake.chmod(0o755)
+
+    def test_match(self):
+        self._write_fake("#!/bin/sh\nif [ \"$1\" = \"-m\" ]; then\n"
+                         f"cat <<'EOF'\n{self.META}EOF\n"
+                         "else\n echo 'vgmstream-cli r2168 usage'\nfi\n")
+        check = tools.check_loop(self.adx, 22048, 66150,
+                                 self.settings_file, self.root)
+        self.assertEqual(check.state, "match")
+        self.assertEqual((check.read_start, check.read_end),
+                         (22048, 66150))
+
+    def test_mismatch(self):
+        self._write_fake("#!/bin/sh\nif [ \"$1\" = \"-m\" ]; then\n"
+                         "echo 'loop start: 100 samples'\n"
+                         "echo 'loop end: 200 samples'\n"
+                         "else\n echo 'vgmstream-cli r2168 usage'\nfi\n")
+        check = tools.check_loop(self.adx, 22048, 66150,
+                                 self.settings_file, self.root)
+        self.assertEqual(check.state, "mismatch")
+        self.assertIn("22048", check.note)
+        self.assertIn("100", check.note)
+
+    def test_timeout_is_not_checked(self):
+        self._write_fake("#!/bin/sh\nsleep 5\n")
+        check = tools.check_loop(self.adx, 0, 10, self.settings_file,
+                                 self.root, timeout=0.3)
+        self.assertEqual(check.state, "not_checked")
+
+    def test_missing_is_not_checked(self):
+        check = tools.check_loop(self.adx, 0, 10, self.settings_file,
+                                 Path(self.td.name) / "nowhere")
+        self.assertEqual(check.state, "not_checked")
+
+
+class PromptDecisionTests(unittest.TestCase):
+    def _status(self, ok):
+        return tools.ToolStatus("ffmpeg", ok, None, None, None, "")
+
+    def test_matrix(self):
+        both_ok = {"ffmpeg": self._status(True),
+                   "vgmstream": self._status(True)}
+        one_missing = {"ffmpeg": self._status(True),
+                       "vgmstream": self._status(False)}
+        self.assertFalse(tools.should_prompt_setup(both_ok, False))
+        self.assertTrue(tools.should_prompt_setup(one_missing, False))
+        self.assertFalse(tools.should_prompt_setup(one_missing, True))
+
+
+class PinsTests(unittest.TestCase):
+    def test_shipped_pins_validate(self):
+        pins = tools.load_pins()
+        for name in ("ffmpeg", "vgmstream"):
+            pin = pins[name]
+            host = pin["url"].split("/")[2]
+            self.assertIn(host, tools.ALLOWED_HOSTS)
+            self.assertEqual(len(pin["sha256"]), 64)
+            self.assertGreater(pin["size"], 0)
+
+
+class ConverterPickPersistenceTests(unittest.TestCase):
+    """The Dec 17 bug the plan names: a picked FFmpeg was forgotten on
+    restart because it lived in a module global. It lives in the
+    settings file now."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        base = Path(self.td.name)
+        env = {"ENCORE_STUDIO_SETTINGS_FILE": str(base / "settings.json"),
+               "ENCORE_STUDIO_SETTINGS_DIR": str(base / "state")}
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.base = base
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell script ffmpeg")
+    def test_pick_survives_and_clears(self):
+        from encore_studio import (clear_ffmpeg_path, ffmpeg_override,
+                                   find_ffmpeg, set_ffmpeg_path)
+        fake = self.base / "ffmpeg"
+        fake.write_text("#!/bin/sh\necho 'ffmpeg version 7.1-test'\n")
+        fake.chmod(0o755)
+        set_ffmpeg_path(fake)
+        self.assertEqual(find_ffmpeg(), str(fake))
+        self.assertEqual(ffmpeg_override(), fake)
+        clear_ffmpeg_path()
+        self.assertIsNone(ffmpeg_override())
+
+
+if __name__ == "__main__":
+    unittest.main()

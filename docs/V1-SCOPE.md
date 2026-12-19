@@ -294,6 +294,11 @@ on a card or a folder the player chooses.
 - How FFmpeg is supplied is settled for v1 (Dec 17, 2026): the player's
   own FFmpeg, found on PATH or picked in the app and validated by running
   its `-version`; Studio bundles nothing and downloads nothing. FFmpeg
+  Replaced Dec 19, 2026: Studio still bundles nothing, but it can now
+  download the pinned FFmpeg (and vgmstream-cli) on the player's own
+  yes, into Studio's own tools folder; see `docs/NOTICES.md`, section
+  "Tool downloads", and the README section "Tools Studio can
+  download". The player's own FFmpeg still works exactly as above.
   does decode and preparation only: WAV, FLAC, MP3, OGG, Opus, AAC,
   and AIFF inputs, first audio stream, resample to 44.1 kHz stereo, trim,
   and fade. Loudness control is out of v1, so there is no loudnorm option or

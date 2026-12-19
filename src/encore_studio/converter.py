@@ -3,7 +3,9 @@
 FFmpeg decodes, trims, fades and resamples, and writes the ADX frames.
 FFmpeg's own ADX header has no loop fields, so for a looping track Studio
 copies those frames byte for byte behind a standard version 3 loop header
-(see adx.with_loop) and checks the result with its own reader. Encore
+(see adx.with_loop) and checks the result with its own reader. When a
+vgmstream-cli is available, Studio also asks it to read the loop back
+and refuses the file if the loop points differ (see tools.py). Encore
 reads loops from the file, as its custom_tracks README says. Looping has
 not been played on a Switch by Studio's makers yet, and the app says so.
 
@@ -30,6 +32,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import tools as _tools
 from .adx import (NO_LOOP_WARNING, RATE, SAMPLES_PER_BLOCK, track_name_problem,
                   verify_adx, with_loop)
 from .common import Refusal, conflict_key, sha256_file
@@ -70,61 +73,35 @@ class ConvertResult:
     verify_reason: str
 
 
-_ffmpeg_override: Path | None = None
-
-
 def find_ffmpeg() -> str | None:
-    global _ffmpeg_override
-    if _ffmpeg_override is not None:
-        if _ffmpeg_override.is_file():
-            return str(_ffmpeg_override)
-        # The picked file is gone (moved, drive unplugged, deleted):
-        # drop the pick rather than report or run a path that is not
-        # there, and fall back to PATH. Validation ran when the pick
-        # was made; existence is re-checked on every lookup.
-        _ffmpeg_override = None
-    return shutil.which("ffmpeg")
+    """The FFmpeg Studio will use, from the tools registry (plan
+    Dec 19, 2026): the player's picked file first, then the copy in
+    Studio's own tools folder, then PATH. The first copy that passes
+    its probe wins. A picked file that has gone away is dropped from
+    the settings rather than reported or run."""
+    status = _tools.find_tool("ffmpeg")
+    return status.path if status.ok else None
 
 
 def ffmpeg_override() -> Path | None:
     """The user's current pick, or None. Lets the UI say honestly that
-    an earlier pick is still in use when a new pick is refused."""
-    return _ffmpeg_override
+    an earlier pick is still in use when a new pick is refused. The
+    pick lives in the settings file now, so it survives a restart."""
+    return _tools.user_tool_path("ffmpeg")
 
 
 def set_ffmpeg_path(path: str | Path) -> FfmpegStatus:
-    """Use an FFmpeg executable the user picked themselves (Dec 17
-    supply call: v1 bundles no FFmpeg; PATH or a user-picked file).
-    The pick is verified by running its -version before anything else
-    uses it, and a pick that does not answer like FFmpeg is refused
-    and not kept. Nothing is downloaded and nothing is searched."""
-    global _ffmpeg_override
-    p = Path(path)
-    if not p.is_file():
-        raise Refusal("That FFmpeg file is not there, so Studio will not "
-                      "use it.", code="no_ffmpeg")
-    if not p.name.casefold().startswith("ffmpeg"):
-        raise Refusal("That file is not named like FFmpeg, so Studio will "
-                      "not run it as FFmpeg.", code="no_ffmpeg")
-    try:
-        result = subprocess.run([str(p), "-hide_banner", "-version"],
-                                capture_output=True, text=True, timeout=15,
-                                stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Refusal(f"Studio could not run that file as FFmpeg ({exc}), "
-                      "so it will not use it.", code="no_ffmpeg")
-    first = (result.stdout or "").splitlines()
-    if result.returncode != 0 or not first or \
-            not first[0].startswith("ffmpeg version"):
-        raise Refusal("That file did not answer like FFmpeg, so Studio "
-                      "will not use it.", code="no_ffmpeg")
-    _ffmpeg_override = p
+    """Use an FFmpeg executable the user picked themselves. The pick
+    is verified by running its -version probe before anything else
+    uses it (see tools.set_user_tool), a pick that does not answer
+    like FFmpeg is refused and not kept, and a good pick is kept in
+    the settings file so it survives a restart."""
+    _tools.set_user_tool("ffmpeg", path)
     return ffmpeg_status()
 
 
 def clear_ffmpeg_path() -> None:
-    global _ffmpeg_override
-    _ffmpeg_override = None
+    _tools.forget_user_tool("ffmpeg")
 
 
 @dataclass(frozen=True)
@@ -136,22 +113,27 @@ class FfmpegStatus:
 
 
 def ffmpeg_status() -> FfmpegStatus:
-    """The Convert screen state, before any file is chosen. FFmpeg from
-    PATH or a file the user picked: Studio bundles no FFmpeg, downloads
-    nothing, and looping stays gated whatever is found."""
+    """The Convert screen state, before any file is chosen. The tools
+    registry decides which FFmpeg counts: the player's pick, Studio's
+    downloaded copy, or one on PATH. Studio bundles no FFmpeg."""
     path = find_ffmpeg()
     if path is None:
         return FfmpegStatus(
             False, None,
             "FFmpeg was not found on this PC. Encore Studio needs FFmpeg "
-            "for conversion, does not bundle one and does not download "
-            "it for you. If you have FFmpeg, choose its file here. "
+            "for conversion and does not bundle one. Studio can download "
+            "the pinned FFmpeg for you in Settings > Tools, or you can "
+            "put FFmpeg on PATH or choose its file here. "
             "Staging finished ADX tracks still works without it.")
-    picked = _ffmpeg_override is not None
+    picked = ffmpeg_override()
+    if picked is not None and str(picked) == path:
+        lead = "FFmpeg is the file you picked. "
+    elif _tools.find_tool("ffmpeg").source == "Studio's tools folder":
+        lead = "FFmpeg is the copy Studio downloaded for you. "
+    else:
+        lead = "FFmpeg is on this PC. "
     return FfmpegStatus(
-        True, path,
-        ("FFmpeg is the file you picked. " if picked else
-         "FFmpeg is on this PC. ") +
+        True, path, lead +
         "Studio can make a track that plays once or one that loops. "
         + LOOP_UNTESTED_NOTE, looping_available=True)
 
@@ -230,20 +212,35 @@ def encode_looping_adx(prepared_wav: str | Path, destination: str | Path,
         if not result.ok or result.info.loop is None:
             raise Refusal("The looping track failed Studio's own check"
                           + (f": {result.reason}." if not result.ok else "."))
+        note = _vgm_loop_gate(scratch, result.info.loop)
         _commit(scratch, dest, False)
     finally:
         if scratch.exists():
             scratch.unlink()
-    return ConvertResult(dest, True, (LOOP_UNTESTED_NOTE,), result.reason)
+    return ConvertResult(dest, True, (LOOP_UNTESTED_NOTE, note),
+                         result.reason)
 
 
 def _ffmpeg() -> str:
     path = find_ffmpeg()
     if not path:
-        raise Refusal("FFmpeg was not found. Encore Studio needs FFmpeg for "
-                      "conversion and does not download it for you.",
-                      code="no_ffmpeg")
+        raise Refusal("FFmpeg was not found. Encore Studio needs FFmpeg "
+                      "for conversion. Studio can download it in "
+                      "Settings > Tools, or you can choose its file on "
+                      "the Convert screen.", code="no_ffmpeg")
     return path
+
+
+def _vgm_loop_gate(scratch: Path, loop) -> str:
+    """The vgmstream read-back for a freshly looped file (plan Dec 19,
+    2026, section 6). Returns the note that belongs in the result. A
+    mismatch refuses the file, so nothing is kept; "not checked" is a
+    note, never a failure."""
+    check = _tools.check_loop(scratch, loop.start_sample, loop.end_sample)
+    if check.state == "mismatch":
+        raise Refusal("The loop check failed, so the track was not "
+                      "kept. " + check.note, code="loop_check_mismatch")
+    return check.note
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
@@ -485,12 +482,15 @@ def convert_track(source: str | Path, destination: str | Path,
             raise Refusal(f"Converted output failed Studio's own check: {result.reason}.")
         if loop_points is not None and result.info.loop is None:
             raise Refusal("The converted track lost its loop, so it was not kept.")
+        note = _vgm_loop_gate(scratch, result.info.loop) \
+            if loop_points is not None else None
         _commit(scratch, dest, options.overwrite)
     finally:
         if scratch.exists():
             scratch.unlink()
     if loop_points is not None:
-        return ConvertResult(dest, True, (LOOP_UNTESTED_NOTE,), result.reason)
+        return ConvertResult(dest, True, (LOOP_UNTESTED_NOTE, note),
+                             result.reason)
     return ConvertResult(dest, False, _warnings(options), result.reason)
 
 
@@ -586,11 +586,15 @@ def render_joined_track(sources: list[str | Path], destination: str | Path,
         result = verify_adx(scratch)
         if not result.ok:
             raise Refusal(f"The joined track failed Studio's own check: {result.reason}.")
+        if loop and result.info.loop is None:
+            raise Refusal("The joined track lost its loop, so it was not kept.")
+        gate_note = _vgm_loop_gate(scratch, result.info.loop) if loop else None
         _commit(scratch, dest, overwrite)
     finally:
         if scratch.exists():
             scratch.unlink()
-    notes = (JOINED_UNTESTED_NOTE,) + ((LOOP_UNTESTED_NOTE,) if loop else (NO_LOOP_WARNING,))
+    notes = (JOINED_UNTESTED_NOTE,) + ((LOOP_UNTESTED_NOTE, gate_note)
+                                       if loop else (NO_LOOP_WARNING,))
     return ConvertResult(dest, loop, notes, result.reason)
 
 

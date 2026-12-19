@@ -158,6 +158,11 @@ every line from the environment that actually builds it. In short:
   honestly shows its no-FFmpeg state until the player supplies one. A
   pinned LGPL build shipped as a separate replaceable executable stays a
   possible later shape, with the obligations in `docs/NOTICES.md`.
+  Replaced Dec 19, 2026: the download shape landed instead. Studio can
+  fetch the pinned FFmpeg and vgmstream-cli on the player's own yes,
+  into Studio's own per-user tools folder, hash-checked against the
+  pins in `src/encore_studio/tool_pins.json`. Still nothing bundled.
+  See `docs/NOTICES.md`, section "Tool downloads".
 - Looping encoder: nothing extra to bundle. On the features branches
   Studio writes the ADX loop header itself in the core, so no encoder
   binary rides along; the loop feature itself stays gated for release

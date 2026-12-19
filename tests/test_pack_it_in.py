@@ -407,7 +407,7 @@ class UglyAndConverter(Base):
         with mock.patch.object(converter, "find_ffmpeg", return_value=None):
             status = ffmpeg_status()
             self.assertFalse(status.available or status.looping_available)
-            self.assertIn("does not download", status.detail)
+            self.assertIn("does not bundle", status.detail)
 
     @unittest.skipUnless(has_ffmpeg(), "ffmpeg not on PATH")
     def test_convert_progress_cancel_and_no_partial(self):
