@@ -225,6 +225,21 @@ on Linux. A version that happened to be installed is not a pin.
 To pin at build, before any public zip: `packaging/build-pins.example.txt`
 is the sheet, and `docs/RELEASE-CHECKLIST.md` is the gate.
 
+## JSRF modding formats (no code used)
+
+Mod packs (`src/encore_studio/mods.py`) write files in formats the JSRF
+modding community documented. Studio's code is its own, written from the
+format descriptions, and copies no code from these projects:
+
+- neodoso's JSRF graffiti and texture tools (GPL-3.0): the graffiti texture
+  (DXT3 with the DDS header removed) and TGA preview pairing, the `Mark/TEX`
+  folder, and the slot naming and size families.
+- chrisderwahre's JSRF music work (MIT): stock songs as ADX under
+  `Media/Z_ADX/BGM`.
+
+The PNG reader, DXT3 encoder and TGA writer are new code under Studio's MIT
+licence.
+
 ## ADX, CRI, and game data
 
 ADX is a CRI Middleware format and mark. Encore Studio writes ADX-format files

@@ -348,7 +348,7 @@ class ZipGraffitiManifest(Base):
         self.assertTrue(entries["piece.png"].ok)
         self.assertEqual(entries["piece.png"].info.width, 40)
         self.assertFalse(entries["broken.png"].ok or entries["notes.txt"].ok)
-        self.assertIn("will not guess", shelves[-1].note)
+        self.assertIn("has not been checked on a Switch yet", shelves[-1].note)
         self.assertEqual(tree_snapshot(self.root), before)
 
     def test_manifest_summary_states_and_unpack_note(self):

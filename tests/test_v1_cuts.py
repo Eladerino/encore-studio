@@ -101,9 +101,12 @@ class CutSurfaceTests(Base):
         self.assertIn("Studio does not unpack your game", detail)
         self.assertNotIn("at least", detail)
 
-    def test_graffiti_prep_wording_promises_no_pack(self):
-        self.assertNotIn("pack", PREP_LABEL.lower())
-        self.assertIn("cannot import custom graffiti yet", PREP_LABEL)
+    def test_graffiti_prep_wording_is_honest(self):
+        # Shelves alone never reach the game; the in-game route is Mods,
+        # and it says it needs mod support and is not yet played.
+        self.assertIn("Nothing on a shelf shows up in game", PREP_LABEL)
+        self.assertIn("mod support", PREP_LABEL)
+        self.assertIn("not been played on a Switch", PREP_LABEL)
 
 
 class ArchiveCutTests(Base):

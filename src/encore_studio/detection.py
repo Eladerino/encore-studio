@@ -57,6 +57,12 @@ class Layout:
         return self.game_dir / "custom_tracks"
 
     @property
+    def mods_dir(self) -> Path:
+        """Encore's read-only mods folder: one folder per pack, each laid
+        out like the game folder. Made by Encore builds with mod support."""
+        return self.game_dir / "mods"
+
+    @property
     def game_data_dir(self) -> Path:
         return self.game_dir / "game"
 

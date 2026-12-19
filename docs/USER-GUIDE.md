@@ -27,9 +27,10 @@ Read this first, because the honest list is long.
   Studio writes standard ADX loop points and says so in the app; if a loop
   sounds wrong in Encore, convert or join again with Play once. There is no
   loudness control.
-- Custom graffiti is prep only. Encore cannot import it yet, and nothing in
-  the Graffiti tab will show up in game yet.
-- There are no loose-file mods and no presets. Studio copies your saves to
+- Mod packs (graffiti and songs) need an Encore build with mod support, and
+  have not been played on a Switch yet. Packs count from the next time
+  Encore starts.
+- There are no presets. Studio copies your saves to
   the PC before every change, but it does not put them back for you: that
   is a few steps by hand, written out on the Backups page.
 - It cannot tell whether your game is the supported version, that an install
@@ -123,14 +124,45 @@ to 30 minutes for now, because long ones have not been played on a Switch
 yet. It goes into your PC library like a converted song; turn it on to copy
 it to the card.
 
-## Graffiti prep
+## Mods
 
-Prep only, library only, bluntly labelled in the window. Individual PNGs on
-SS, S, M, L, and XL shelves that you choose, previews on a checkerboard and
-plain dark and light backgrounds, and transparency checks. Previews do not
-show in-game size, there are no guessed canvas dimensions or alpha rules, no
-pack import, and no fake in-game mockup. Your originals are not targeted for
-writing. Nothing here is staged into the game folder.
+An Encore build with mod support reads a `mods` folder beside its game
+folder (`switch/jsrf-encore/mods`). Each folder inside is a pack that mirrors
+the game's own layout, so `mods/My songs/Media/Z_ADX/BGM/concept.adx` plays
+in place of the stock song `concept`. The game folder is never changed, and
+taking a pack off brings the stock file back. Where two packs carry the same
+file, the later pack in name order wins, and Studio names the winner.
+Encore makes the `mods` folder the first time it starts; Studio will not
+create it.
+
+This is new. It has not been played on a Switch yet, and packs count from
+the next time Encore starts, not mid-game.
+
+- **Make graffiti.** Select a design on a shelf, press Make graffiti and pick
+  the stock graffiti it should stand in for. Studio writes the game's
+  texture (DXT3) and preview (TGA) for that slot into the pack `My graffiti`
+  on your PC. Art that is not the slot's size is scaled to fit, keeping its
+  shape, on a clear background. Art with no transparent pixels shows as a
+  solid rectangle, and Studio says so. Canvas sizes come from the community
+  graffiti tool's documented table, which has not been checked on a Switch
+  yet. If your game's own file for a slot is a different size from what
+  that table makes, Studio names the slot and will not write graffiti for it.
+- **Replace a song.** Pick a stock song, your own audio file, and whether it
+  loops the whole song or plays once. Studio converts it with FFmpeg into the
+  pack `My songs`.
+- **Put on card** copies a pack to the card behind Review, with backups and
+  undo like every other change. **Take off card** removes it the same way.
+
+Studio lists stock graffiti and songs from your game folder by file name
+and size only. It never opens, hashes or copies game files, and mod files never count
+toward the 64 custom tracks.
+
+## Graffiti shelves
+
+Individual PNGs on SS, S, M, L, and XL shelves that you choose, previews on a
+checkerboard and plain dark and light backgrounds, and transparency checks.
+Shelves keep your art on the PC; nothing on a shelf reaches the game until
+you make it into graffiti. Your originals are never changed.
 
 ## Backups and undo
 

@@ -21,7 +21,7 @@
 ---
 
 > **Status: pre-release desk prototype.** Every feature Studio promises is built and wired into the
-> window, and 200 synthetic tests pass. Nothing here has been tested on a real SD card or a console
+> window, and 224 synthetic tests pass. Nothing here has been tested on a real SD card or a console
 > yet, so looping and long joined tracks are labelled untested in the app. This repo stays private
 > until JSRF Encore ships, then a preview release follows.
 
@@ -36,7 +36,7 @@
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshots/tracks.png" alt="The Tracks page: seven custom tracks on the card, each with its length, size and checks"><br><sub><b>Tracks.</b> Your library on the PC, the copies on the card, and 7 of Encore's 64 places used.</sub></td>
-    <td width="50%"><img src="docs/screenshots/graffiti.png" alt="The Graffiti page: empty SS to XL shelves for preparing PNG designs"><br><sub><b>Graffiti, prep only.</b> Shelves for your own PNGs. Nothing goes to the card yet.</sub></td>
+    <td width="50%"><img src="docs/screenshots/graffiti.png" alt="The Mods page: two mod packs on the card, a note on which one wins a shared file, and the graffiti shelves below"><br><sub><b>Mods.</b> Graffiti and song packs, put on the card and taken off behind Review. Shown with made-up packs.</sub></td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/screenshots/backups.png" alt="The Backups page: change records, change copies and two save copies with Show buttons"><br><sub><b>Backups.</b> Every change recorded, undo while its checks pass, and a save copy before every card change.</sub></td>
@@ -86,7 +86,8 @@ own music.
 | **Custom tracks** | Keeps a track library on your PC (under Documents), enables and disables tracks on the card with hash read-back, and counts only valid, listable ADX tracks toward Encore's 64. | Built, synthetic tests |
 | **Converter** | Turns your own audio into ADX through FFmpeg (on PATH, picked and checked in the app, or the pinned copy Studio downloads for you). Loops by default: Studio writes the loop points into the ADX header itself, from any point you pick back to the end. Play once is a labelled choice. When vgmstream-cli is available, every looped conversion is read back by it and refused if the loop points differ. | Built, synthetic tests; looping not yet played on a Switch |
 | **Join songs** | Crossfades 2 to 40 of your songs (or ADX tracks) into one looping or play-once track, up to 30 minutes, shown as one entry in Encore's menu. | Built, synthetic tests; long tracks not yet played on a Switch |
-| **Graffiti** | Checks your own PNG art and keeps it safe in the PC library, ready for later. Writes nothing to the card: Encore cannot import custom graffiti yet. | Prep only |
+| **Mods** | Builds mod packs on your PC: turns a PNG into the game's graffiti format for a stock slot you pick, or converts your song, looping or played once, to play in place of a stock song. Puts a pack on the card's `mods` folder and takes it off again behind Review, with backups and undo. Stock names come from your game folder by name and size only; Studio never opens or copies game files, and refuses a graffiti slot whose stock file size disagrees with the documented canvas. | Built, synthetic tests; needs the Encore build with mod support, not yet played on a Switch |
+| **Graffiti shelves** | Checks your own PNG art and keeps it safe in the PC library, ready to make into graffiti. | Built, synthetic tests |
 | **Safety** | Dry-run preview, per-change backups of anything replaced or removed, a journal of every change, and undo that refuses when its checks fail. | Built, synthetic tests |
 | **Save backup** | Copies your saves (`game/UDATA`) and Encore's settings file to the PC before every change to the card and before every undo, reads every file back, and stops the change if the copy fails. A Copy my saves now button too. Putting a copy back is a few steps by hand, written out on the Backups page. | Built, synthetic tests |
 | **Access** | An accessible name on every control, checked offscreen on every page, and a true Windows high contrast mode. | Built, checked offscreen |
@@ -196,7 +197,8 @@ encore-studio/
 │   ├── settings.py             per-user settings file (tool picks, installed copies)
 │   ├── tool_pins.json          the pinned tool downloads (asset, size, SHA-256)
 │   ├── saves.py                save copies to the PC before every change
-│   ├── graffiti.py             graffiti prep checks
+│   ├── graffiti.py             graffiti shelf checks
+│   ├── mods.py                 mod packs: graffiti and song packs, put on and off the card
 │   ├── transactions.py         dry run, backups, journal, undo
 │   ├── archive.py              safe handling of zip archives
 │   └── assets/                 icon, banner and bundled fonts
@@ -216,7 +218,7 @@ encore-studio/
 
 Proven so far, all on synthetic data at a desk:
 
-- The core and the window, with 200 tests passing.
+- The core and the window, with 224 tests passing.
 - A first PyInstaller onedir build as a packaging proof, not published.
 - Windows high contrast, read from the system setting.
 
@@ -246,5 +248,6 @@ Details and file hashes are in [`docs/NOTICES.md`](docs/NOTICES.md).
 - Inter and Sedgwick Ave Display, under OFL-1.1.
 - Python, PySide6 and Qt.
 - FFmpeg, supplied by the player for audio preparation.
+- Mod packs follow file formats and paths that the JSRF modding community worked out: neodoso's JSRF graffiti and texture tools (GPL-3.0) for the graffiti texture and preview layout and slot names, and chrisderwahre's JSRF music work (MIT) for where stock songs live. Studio's code is written fresh and copies no code from either.
 
 Unofficial fan project, not affiliated with or endorsed by SEGA. No game data is included.
