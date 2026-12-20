@@ -499,16 +499,53 @@ def song_target(layout: Layout, stem: str, pack: str = DEFAULT_SONG_PACK) -> Pat
     return _pack_path(layout, pack, BGM_DIR, stem + ".adx")
 
 
+SONG_NAME_MAX = 120
+
+
+def default_song_title(source: str | Path) -> str:
+    """The name a song gets on the tape when the player gives none: its
+    file name, the way Encore names a custom track."""
+    return clean_song_name(Path(source).stem.replace("_", " "))
+
+
+def clean_song_name(text: str | None) -> str:
+    """One line, no control characters, capped, so the name file stays the
+    two plain lines Encore reads."""
+    text = "".join(" " if (c < " " or c == "\x7f") else c for c in (text or ""))
+    return " ".join(text.split())[:SONG_NAME_MAX]
+
+
+def write_song_name(adx: Path, title: str, artist: str = "") -> Path | None:
+    """Write the name file Encore reads beside a song: <song>.txt, title on
+    the first line, artist on the second. Without it Encore shows the pack's
+    name, so a replaced song never shows the stock song's name. Written to a
+    scratch name first and moved into place, so a half-written file never
+    stands beside the song. Returns None when there is no title to write."""
+    title, artist = clean_song_name(title), clean_song_name(artist)
+    if not title:
+        return None
+    target = adx.with_suffix(".txt")
+    for sibling in (adx.parent.iterdir() if adx.parent.is_dir() else ()):
+        if conflict_key(sibling.name) == conflict_key(target.name):
+            target = sibling
+    scratch = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
+    scratch.write_text(title + "\n" + (artist + "\n" if artist else ""), encoding="utf-8")
+    os.replace(scratch, target)
+    return target
+
+
 def make_song(layout: Layout, source: str | Path, stem: str,
               pack: str = DEFAULT_SONG_PACK, overwrite: bool = False,
               progress_callback=None, cancel_event=None,
-              play_once: bool = True):
+              play_once: bool = True, title: str | None = None,
+              artist: str = ""):
     """Convert a song into an ADX that stands in for a stock song, in a
     pack in the PC library. Uses the same converter as the Tracks page:
     plays once by default, the row 91 gate's default; the caller can
     choose a whole-song loop instead with play_once=False. The choice is
     explicit, so play_once doubles as the converter's play-once
-    acknowledgement."""
+    acknowledgement. The song's name for the tape (title, default its
+    file name, and artist) goes in a name file beside it."""
     from .converter import ConvertOptions, LoopRequest, convert_track
     src = Path(source)
     problem = source_problem(layout, src)
@@ -518,11 +555,14 @@ def make_song(layout: Layout, source: str | Path, stem: str,
     for sibling in (dest.parent.iterdir() if dest.parent.is_dir() else ()):
         if conflict_key(sibling.name) == conflict_key(dest.name):
             dest = sibling
-    return convert_track(src, dest, ConvertOptions(overwrite=overwrite),
-                         None if play_once else LoopRequest(),
-                         acknowledge_no_loop=play_once,
-                         progress_callback=progress_callback,
-                         cancel_event=cancel_event)
+    result = convert_track(src, dest, ConvertOptions(overwrite=overwrite),
+                           None if play_once else LoopRequest(),
+                           acknowledge_no_loop=play_once,
+                           progress_callback=progress_callback,
+                           cancel_event=cancel_event)
+    write_song_name(Path(result.path), title if title is not None
+                    else default_song_title(src), artist)
+    return result
 
 
 # ------------------------------------------------------------- PNG decode

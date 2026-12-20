@@ -82,6 +82,7 @@ from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
 from .mods import (NO_GAME_NAMES, UNTESTED_NOTE, list_packs, make_graffiti,
                    make_song, pack_overlaps, pack_summary, plan_pack_off_card,
                    plan_pack_on_card, song_target, stock_graffiti, stock_songs,
+                   clean_song_name, default_song_title,
                    graffiti_target)
 from .library import default_library_dir, nearest_existing
 from .saves import PUT_BACK_STEPS, copy_saves
@@ -3769,6 +3770,18 @@ class StudioWindow(QMainWindow):
         if not ok:
             return
         play_once = modes.index(mode) == 1
+        # Encore shows this on the NOW PLAYING banner and the Deck tape; left
+        # out, the tape would show the pack's name instead of the song's.
+        title, ok = QInputDialog.getText(
+            self, "Song name", "The name shown in the game when your song "
+            "plays:", text=default_song_title(picked))
+        if not ok:
+            return
+        artist, ok = QInputDialog.getText(
+            self, "Artist", "The artist, shown with the name (you can leave "
+            "this empty):")
+        if not ok:
+            return
         overwrite = self._ask_replace(song_target(self.layout, stem), stem)
         if overwrite is None:
             return
@@ -3776,7 +3789,9 @@ class StudioWindow(QMainWindow):
 
         def on_ok(result):
             how = "playing once" if play_once else "looping the whole song"
-            self.done_text = (f"Made {stem} from {source.name}, {how}, in "
+            shown = clean_song_name(title) or default_song_title(source)
+            self.done_text = (f"Made {stem} from {source.name}, {how}, shown "
+                              f"in the game as {shown}, in "
                               "your song pack on this PC. Put the pack on the "
                               "card under Mods. " + UNTESTED_NOTE)
             self.done_title = "SONG READY"; self.done_undo = False
@@ -3788,7 +3803,8 @@ class StudioWindow(QMainWindow):
             "Converting your song",
             lambda emit: make_song(self.layout, source, stem, overwrite=overwrite,
                                    progress_callback=emit, cancel_event=cancel,
-                                   play_once=play_once),
+                                   play_once=play_once,
+                                   title=title or None, artist=artist),
             on_ok, "graffiti", ["Song", "Working", "Done"],
             warn_title="The card is not being touched",
             warn="Conversion writes a checked scratch file beside the target "
