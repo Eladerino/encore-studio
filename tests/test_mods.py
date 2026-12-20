@@ -400,8 +400,33 @@ class SongNameTests(Base):
         self.assertIsNone(mods.write_song_name(adx, " \t ", "Artist"))
         self.assertFalse((self.base / "a.txt").exists())
 
-    def test_name_is_capped(self):
-        self.assertEqual(len(mods.clean_song_name("x" * 500)), mods.SONG_NAME_MAX)
+    def test_clearing_the_name_removes_the_old_file(self):
+        adx = self.base / "a.adx"
+        adx.write_bytes(b"x")
+        (self.base / "A.TXT").write_text("Old Name\n", encoding="utf-8")
+        self.assertIsNone(mods.write_song_name(adx, "", ""))
+        self.assertEqual([p.name for p in self.base.iterdir() if p.suffix.lower() == ".txt"], [])
+        self.assertTrue(adx.is_file())
+
+    def test_names_are_capped_in_bytes_on_a_character_boundary(self):
+        title = mods.clean_song_name("\u00e9" * 200)          # two bytes each
+        self.assertEqual(len(title.encode("utf-8")), mods.TITLE_MAX_BYTES)
+        cut = mods.clean_song_name("a" + "\u6f22" * 60)        # three bytes each
+        self.assertLessEqual(len(cut.encode("utf-8")), mods.TITLE_MAX_BYTES)
+        self.assertEqual(cut, "a" + "\u6f22" * 49)
+        artist = mods.clean_song_name("x" * 500, mods.ARTIST_MAX_BYTES)
+        self.assertEqual(len(artist), mods.ARTIST_MAX_BYTES)
+        adx = self.base / "b.adx"
+        adx.write_bytes(b"x")
+        out = mods.write_song_name(adx, "t" * 400, "y" * 400)
+        first, second = out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual((len(first.encode()), len(second.encode())),
+                         (mods.TITLE_MAX_BYTES, mods.ARTIST_MAX_BYTES))
+
+    def test_tape_unshown_names_what_the_tape_cannot_draw(self):
+        self.assertEqual(mods.tape_unshown("Rockin' the Mic (Remix) & More?"), "")
+        self.assertEqual(mods.tape_unshown("Caf\u00e9 \u00dcber"), "")
+        self.assertEqual(mods.tape_unshown("Song #1 \u2013 \u6f22\u6f22"), "#\u2013\u6f22")
 
 
 if __name__ == "__main__":

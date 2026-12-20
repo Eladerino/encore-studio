@@ -499,7 +499,17 @@ def song_target(layout: Layout, stem: str, pack: str = DEFAULT_SONG_PACK) -> Pat
     return _pack_path(layout, pack, BGM_DIR, stem + ".adx")
 
 
-SONG_NAME_MAX = 120
+# Encore reads a song's name into fixed buffers: 160 bytes for the title
+# and 96 for the artist, each with its terminator. The caps leave room, and
+# count UTF-8 bytes, not characters, because an accented or non-Latin name
+# takes two to four bytes a character.
+TITLE_MAX_BYTES = 150
+ARTIST_MAX_BYTES = 90
+
+# What the Deck HUD's tape can draw: its lettering has capitals, digits and
+# this punctuation, and Encore folds accented Latin letters (e with an acute
+# and the like) to plain ones. Anything else on the tape is a gap.
+_TAPE_PUNCT = set(" -.,:!'()&?/")
 
 
 def default_song_title(source: str | Path) -> str:
@@ -508,11 +518,41 @@ def default_song_title(source: str | Path) -> str:
     return clean_song_name(Path(source).stem.replace("_", " "))
 
 
-def clean_song_name(text: str | None) -> str:
-    """One line, no control characters, capped, so the name file stays the
-    two plain lines Encore reads."""
+def clean_song_name(text: str | None, max_bytes: int = TITLE_MAX_BYTES) -> str:
+    """One line, no control characters, cut to max_bytes of UTF-8 on a
+    character boundary, so the name file stays the two plain lines Encore
+    reads and nothing is cut mid-character."""
     text = "".join(" " if (c < " " or c == "\x7f") else c for c in (text or ""))
-    return " ".join(text.split())[:SONG_NAME_MAX]
+    text = " ".join(text.split())
+    raw = text.encode("utf-8")
+    if len(raw) > max_bytes:
+        text = raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+    return text
+
+
+def tape_unshown(text: str) -> str:
+    """The characters in a name that the Deck tape cannot draw, in order of
+    first use, for a warning. Letters with an accent that Encore folds to a
+    plain letter (Latin-1) count as shown."""
+    out = []
+    for c in text or "":
+        if c.isascii():
+            ok = c.isalnum() or c in _TAPE_PUNCT
+        else:
+            ok = 0xC0 <= ord(c) <= 0xFF and c not in "\u00d7\u00f7"
+        if not ok and c not in out:
+            out.append(c)
+    return "".join(out)
+
+
+def _name_file(adx: Path) -> Path:
+    """The song's name file, under the case already on disk if there is one,
+    so a rewrite or a clear never leaves two."""
+    target = adx.with_suffix(".txt")
+    for sibling in (adx.parent.iterdir() if adx.parent.is_dir() else ()):
+        if conflict_key(sibling.name) == conflict_key(target.name):
+            return sibling
+    return target
 
 
 def write_song_name(adx: Path, title: str, artist: str = "") -> Path | None:
@@ -520,14 +560,16 @@ def write_song_name(adx: Path, title: str, artist: str = "") -> Path | None:
     the first line, artist on the second. Without it Encore shows the pack's
     name, so a replaced song never shows the stock song's name. Written to a
     scratch name first and moved into place, so a half-written file never
-    stands beside the song. Returns None when there is no title to write."""
-    title, artist = clean_song_name(title), clean_song_name(artist)
+    stands beside the song. An empty title clears the name: an old name file
+    is removed, so the song is not left wearing a name the player took off.
+    Returns the file written, or None when there is none now."""
+    title = clean_song_name(title, TITLE_MAX_BYTES)
+    artist = clean_song_name(artist, ARTIST_MAX_BYTES)
+    target = _name_file(adx)
     if not title:
+        if target.is_file():
+            target.unlink()
         return None
-    target = adx.with_suffix(".txt")
-    for sibling in (adx.parent.iterdir() if adx.parent.is_dir() else ()):
-        if conflict_key(sibling.name) == conflict_key(target.name):
-            target = sibling
     scratch = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
     scratch.write_text(title + "\n" + (artist + "\n" if artist else ""), encoding="utf-8")
     os.replace(scratch, target)
@@ -544,8 +586,9 @@ def make_song(layout: Layout, source: str | Path, stem: str,
     plays once by default, the row 91 gate's default; the caller can
     choose a whole-song loop instead with play_once=False. The choice is
     explicit, so play_once doubles as the converter's play-once
-    acknowledgement. The song's name for the tape (title, default its
-    file name, and artist) goes in a name file beside it."""
+    acknowledgement. The song's name for the tape goes in a name file
+    beside it: title None means its file name; an empty title clears the
+    name, removing an old name file."""
     from .converter import ConvertOptions, LoopRequest, convert_track
     src = Path(source)
     problem = source_problem(layout, src)
