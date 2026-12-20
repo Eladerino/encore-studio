@@ -148,8 +148,14 @@ the next time Encore starts, not mid-game.
   yet. If your game's own file for a slot is a different size from what
   that table makes, Studio names the slot and will not write graffiti for it.
 - **Replace a song.** Pick a stock song, your own audio file, and whether it
-  loops the whole song or plays once. Studio converts it with FFmpeg into the
-  pack `My songs`.
+  loops the whole song or plays once, then the name and artist for JSRF
+  Encore to show when it plays (the name starts as your file's name). Studio
+  converts it with FFmpeg into the pack `My songs` and writes the name in a
+  small text file beside it, for Encore's NOW PLAYING banner and the Deck
+  HUD's tape; showing it has not been checked on a Switch yet. Leave the name
+  empty and the file is removed, so Encore shows the pack's name. The tape
+  draws capitals, numbers and a little punctuation, and Studio says which of
+  your characters it will leave as gaps.
 - **Put on card** copies a pack to the card behind Review, with backups and
   undo like every other change. **Take off card** removes it the same way.
 

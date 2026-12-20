@@ -21,7 +21,7 @@
 ---
 
 > **Status: pre-release desk prototype.** Every feature Studio promises is built and wired into the
-> window, and 224 synthetic tests pass. Nothing here has been tested on a real SD card or a console
+> window, and 231 synthetic tests pass. Nothing here has been tested on a real SD card or a console
 > yet, so looping and long joined tracks are labelled untested in the app. This repo stays private
 > until JSRF Encore ships, then a preview release follows.
 
@@ -218,7 +218,7 @@ encore-studio/
 
 Proven so far, all on synthetic data at a desk:
 
-- The core and the window, with 224 tests passing.
+- The core and the window, with 231 tests passing.
 - A first PyInstaller onedir build as a packaging proof, not published.
 - Windows high contrast, read from the system setting.
 

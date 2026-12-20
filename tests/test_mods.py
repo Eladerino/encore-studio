@@ -359,8 +359,10 @@ class SongPackTests(Base):
         with self.assertRaises(Refusal):
             mods.make_song(self.layout, src, "Funky")
         mods.make_song(self.layout, src, "funky", overwrite=True)
-        self.assertEqual([p.name for p in result.path.parent.iterdir()
-                          if not p.name.startswith(".")], ["Funky.adx"])
+        self.assertEqual(sorted(p.name for p in result.path.parent.iterdir()
+                                if not p.name.startswith(".")), ["Funky.adx", "Funky.txt"])
+        self.assertEqual((result.path.parent / "Funky.txt").read_text(encoding="utf-8"),
+                         "mine\n")
 
     def test_song_can_play_once_by_choice(self):
         src = tone_wav(self.base / "mine.wav", seconds=2.0)
@@ -368,6 +370,63 @@ class SongPackTests(Base):
         self.assertTrue(verify_adx(result.path).ok)
         self.assertIsNone(read_loop(result.path))
         self.assertFalse(result.looping)
+
+    def test_song_name_file_has_title_and_artist(self):
+        src = tone_wav(self.base / "late_night_tag.wav", seconds=2.0)
+        result = mods.make_song(self.layout, src, "concept",
+                                title="  Late Night\nTag ", artist="DJ Somebody")
+        self.assertEqual(result.path.with_suffix(".txt").read_text(encoding="utf-8"),
+                         "Late Night Tag\nDJ Somebody\n")
+
+
+class SongNameTests(Base):
+    def test_default_title_is_the_file_name(self):
+        self.assertEqual(mods.default_song_title("/x/My_Song.mp3"), "My Song")
+
+    def test_name_file_replaces_one_in_another_case(self):
+        folder = self.base / "BGM"
+        folder.mkdir()
+        adx = folder / "concept.adx"
+        adx.write_bytes(b"x")
+        (folder / "CONCEPT.TXT").write_text("old\n", encoding="utf-8")
+        out = mods.write_song_name(adx, "Caf\u00e9 Theme", "")
+        self.assertEqual(out.name, "CONCEPT.TXT")
+        self.assertEqual(out.read_text(encoding="utf-8"), "Caf\u00e9 Theme\n")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["CONCEPT.TXT", "concept.adx"])
+
+    def test_no_title_writes_nothing(self):
+        adx = self.base / "a.adx"
+        adx.write_bytes(b"x")
+        self.assertIsNone(mods.write_song_name(adx, " \t ", "Artist"))
+        self.assertFalse((self.base / "a.txt").exists())
+
+    def test_clearing_the_name_removes_the_old_file(self):
+        adx = self.base / "a.adx"
+        adx.write_bytes(b"x")
+        (self.base / "A.TXT").write_text("Old Name\n", encoding="utf-8")
+        self.assertIsNone(mods.write_song_name(adx, "", ""))
+        self.assertEqual([p.name for p in self.base.iterdir() if p.suffix.lower() == ".txt"], [])
+        self.assertTrue(adx.is_file())
+
+    def test_names_are_capped_in_bytes_on_a_character_boundary(self):
+        title = mods.clean_song_name("\u00e9" * 200)          # two bytes each
+        self.assertEqual(len(title.encode("utf-8")), mods.TITLE_MAX_BYTES)
+        cut = mods.clean_song_name("a" + "\u6f22" * 60)        # three bytes each
+        self.assertLessEqual(len(cut.encode("utf-8")), mods.TITLE_MAX_BYTES)
+        self.assertEqual(cut, "a" + "\u6f22" * 49)
+        artist = mods.clean_song_name("x" * 500, mods.ARTIST_MAX_BYTES)
+        self.assertEqual(len(artist), mods.ARTIST_MAX_BYTES)
+        adx = self.base / "b.adx"
+        adx.write_bytes(b"x")
+        out = mods.write_song_name(adx, "t" * 400, "y" * 400)
+        first, second = out.read_text(encoding="utf-8").splitlines()
+        self.assertEqual((len(first.encode()), len(second.encode())),
+                         (mods.TITLE_MAX_BYTES, mods.ARTIST_MAX_BYTES))
+
+    def test_tape_unshown_names_what_the_tape_cannot_draw(self):
+        self.assertEqual(mods.tape_unshown("Rockin' the Mic (Remix) & More?"), "")
+        self.assertEqual(mods.tape_unshown("Caf\u00e9 \u00dcber"), "")
+        self.assertEqual(mods.tape_unshown("Song #1 \u2013 \u6f22\u6f22"), "#\u2013\u6f22")
 
 
 if __name__ == "__main__":
