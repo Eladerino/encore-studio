@@ -51,7 +51,7 @@ VSVersionInfo(
             StringStruct('InternalName', 'EncoreStudio'),
             StringStruct('LegalCopyright',
                          'Copyright (c) 2026 Encore Studio contributors. '
-                         'MIT License; see LICENSE and NOTICES.md.'),
+                         'GPL-3.0-only; see LICENSE and NOTICES.md.'),
             StringStruct('OriginalFilename', 'EncoreStudio.exe'),
             StringStruct('ProductName', 'Encore Studio'),
             StringStruct('ProductVersion', '{version}'),

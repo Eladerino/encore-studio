@@ -11,6 +11,11 @@
 > the app labels looping and long joins as not yet played on a Switch. The
 > record below is kept as it was decided on Dec 17.
 
+> **Dec 20, 2026 licence correction.** Call (2) below reads "MIT", but the
+> owner's Dec 17 pick for Studio was GPL-3.0-only. The repo now matches
+> that pick: `LICENSE` is the GPL-3.0 text and the README, notices and
+> version info say GPL-3.0-only.
+
 Desk record, Dec 17, 2026, reconciled Dec 17 after the user directly
 confirmed seven calls at 08:47 NST: (1) a generated build-side package
 manifest in the Encore release, with no NRO change for that manifest

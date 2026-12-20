@@ -10,8 +10,10 @@ has been chosen, or that this list is complete enough for a release zip yet.
 The release version of this file is checked against the folder that was
 actually zipped, not against this desk record.
 
-Encore Studio itself is licensed under the MIT License. See `LICENSE` in the
-project root.
+Encore Studio itself is licensed under the GNU General Public License,
+version 3 only (SPDX: `GPL-3.0-only`). See `LICENSE` in the project root.
+
+Copyright (C) 2026 Encore Studio contributors.
 
 ## Design credit
 
@@ -39,16 +41,11 @@ The licence boundary, written out (audit completed Dec 17, 2026):
   `encore-banner.svg` SHA-256
   `014be62822e6c38cb1f0778c5f24f408068f8d9ef23b3a97906350aa5dcd608c`
   (both verified against the preserved board inventory, Dec 17, 2026).
-- Licence split: Studio's code is MIT (above). These two artwork files
-  are GPL-3.0, the Encore project's licence for its artwork, and they do
-  not become MIT by sitting in this tree. Any zip that ships them carries
-  the full GPL-3.0 text beside the MIT text, and the artwork is credited
-  to the Encore project. A derived `.ico` made from the icon is GPL-3.0
-  artwork on the same terms.
-- The one open call is the owner's: keep the artwork GPL-3.0 on those
-  terms, or dual-license it from the Encore side. Until the owner decides,
-  the files stay local-use only and no release zip includes them. See
-  `docs/PACKAGING.md`.
+- Licence: these two artwork files are GPL-3.0, the Encore project's
+  licence for its artwork, and Studio's code is GPL-3.0-only (above), so
+  there is no licence split. The GPL-3.0 text in `LICENSE` covers both,
+  and the artwork is credited to the Encore project. A derived `.ico` made
+  from the icon is GPL-3.0 artwork on the same terms.
 
 ## Bundled fonts, in the tree today
 
@@ -164,8 +161,8 @@ on Linux. A version that happened to be installed is not a pin.
   the corresponding-source obligation for the exact Qt and PySide6 versions
   shipped, including the source of any local modification, of which there
   are none today. If any component in the folder turns out GPL-only, it
-  comes out of the folder or the licensing call goes back to the owner. It
-  does not ship quietly beside MIT code.
+  must be compatible with GPL-3.0-only and is listed here with its licence
+  text before it ships; if it is not compatible, it comes out of the folder.
 - shiboken6 and whichever PySide6 wheels the pinned build uses are inventoried
   the same way, each with its version and licence text.
 - PyInstaller, if it is the packaging tool at release, is a build tool whose
@@ -194,8 +191,8 @@ Players supply their own game and their own music.
 ## Before this file can ship
 
 This is a working notice, not a finished release notice. Before a public
-build, the owner still has outward calls to make, the artwork GPL/MIT
-boundary and the FFmpeg supply model must be resolved, the encoder and
+build, the owner still has outward calls to make, the FFmpeg supply model
+must be resolved, the encoder and
 runtime pins above must be filled in from the real build, and the full
 licence texts for everything inside the zip must sit beside this file in the
 zip. The fonts are the one part already pinned, by hash, above.

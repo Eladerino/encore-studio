@@ -17,9 +17,8 @@ installed sans (heavy italic wordmark, never a system cursive, per spec
 section 7) and records that in ``FONT_VERDICT``.
 
 Artwork: assets/encore-icon.svg and encore-banner.svg are copied from the
-board project for local use. Their licence/provenance (board says GPL-3.0,
-separate from the MIT code) was unverified in the reconciliation, so
-bundling them in a release stays gated on confirming it.
+board project. They are GPL-3.0, the Encore project's artwork licence, and
+Studio's code is GPL-3.0-only, so one licence text covers both.
 
 Shell: startup clamped to the logical work area, keyboard order and
 focus restoration, accessible names on the painted widgets, and real
@@ -3810,10 +3809,9 @@ class StudioWindow(QMainWindow):
                 "Graffiti and B-side/Deck design direction Studio follows "
                 "rather than redraws. Ideas from Duet, including the meter "
                 "and label-strip ideas.",
-                "Encore Studio · MIT",
-                "JSRF Encore icon and banner artwork · separate from the MIT "
-                "code; its licence and provenance are still to confirm "
-                "before a release bundles it",
+                "Encore Studio · GPL-3.0-only",
+                "JSRF Encore icon and banner artwork · GPL-3.0, from the "
+                "Encore project",
                 "Qt for Python (PySide6) and Qt · LGPL; the exact versions, "
                 "components and licence texts belong in the release notices, "
                 "pinned from the real folder that ships",

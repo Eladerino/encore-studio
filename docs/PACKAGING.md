@@ -153,13 +153,12 @@ every line from the environment that actually builds it. In short:
 the design board project for local use. The boundary is now written, in
 `docs/NOTICES.md`: provenance cleared at the source (the Encore project's
 own branding drawings, made in the Encore repo, OFL-lettered), Studio's
-copies hash-verified byte-identical, code MIT and these two artwork files
-GPL-3.0, GPL text to travel in any zip that ships them. The remaining
-call is the owner's alone: ship the artwork GPL-3.0 on those terms, or
-dual-license it from the Encore side. Until the owner decides, the SVGs
-are local-use only, no `.ico` is generated from them, and no zip
-containing them is a release. A desk test build containing them is still
-a desk test. This file flags the gate; it does not decide it.
+copies hash-verified byte-identical. Since Dec 20, 2026 Studio's code is
+GPL-3.0-only (the owner's Dec 17 call), the same licence family as the
+artwork, so there is no licence split and the `LICENSE` text covers both.
+The licence gate on the artwork is closed; any `.ico` made from the icon is
+GPL-3.0 artwork on the same terms. A desk test build is still a desk test
+until the other release gates pass.
 
 ## Verifying the download, for players
 

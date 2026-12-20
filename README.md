@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <code>Windows first</code> · <code>Python 3.12 + PySide6</code> · <code>offline, no account, no telemetry</code> · <code>MIT code</code>
+  <code>Windows first</code> · <code>Python 3.12 + PySide6</code> · <code>offline, no account, no telemetry</code> · <code>GPL-3.0-only code</code>
 </p>
 
 ---
@@ -205,9 +205,9 @@ Still to prove before a preview release (full list in
 <a name="licence"></a>
 <img src="docs/readme/h-licence.svg" alt="Licence" height="44">
 
-- **Code:** MIT. See [`LICENSE`](LICENSE).
+- **Code:** GPL-3.0-only (GNU General Public License, version 3 only). See [`LICENSE`](LICENSE).
 - **Icon and banner artwork** (`encore-icon.svg`, `encore-banner.svg`): GPL-3.0, as JSRF Encore's
-  own art. Any zip that carries them also carries the GPL-3.0 text.
+  own art, the same licence as the code.
 - **Fonts:** Inter and Sedgwick Ave Display, unmodified, under the SIL Open Font Licence 1.1.
 
 Details and file hashes are in [`docs/NOTICES.md`](docs/NOTICES.md).

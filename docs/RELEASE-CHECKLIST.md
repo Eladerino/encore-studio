@@ -72,15 +72,13 @@ Synthetic tests and offscreen captures are not any of these.
 
 ## Licence and notices
 
-- [ ] The `LICENSE` copyright line has had the owner's outward call. The
+- [ ] The copyright line in `docs/NOTICES.md` has had the owner's outward call. The
       current collective line is a placeholder for that call, not a
       decision. If it changes, `packaging/make_version_info.py` changes
       with it. No personal name or handle in repo content either way.
-- [ ] The artwork GPL/MIT boundary is decided and written down: which files
-      are GPL-3.0, which are MIT, provenance confirmed, the GPL text shipped
-      if the artwork stays GPL, and the repo and zip saying so plainly.
-      Until then the icon and banner SVGs are local-use only and no `.ico`
-      is generated from them. See `docs/PACKAGING.md`.
+- [x] The artwork licence boundary is decided and written down: Studio's
+      code is GPL-3.0-only and the icon and banner artwork is GPL-3.0, so
+      one licence text covers both (Dec 20, 2026). See `docs/NOTICES.md`.
 - [ ] The FFmpeg supply model is resolved, the player's own FFmpeg or a
       pinned LGPL bundle, and `docs/NOTICES.md` says which one shipped. If
       bundled, the exact corresponding source and notices sit beside the

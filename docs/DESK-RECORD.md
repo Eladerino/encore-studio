@@ -36,7 +36,7 @@ The user directly confirmed seven calls at 08:47 NST:
    in", never verified safe or authentic, and the player's own game is
    never read or hashed. Exact package approval and the freeze SHA remain
    JSRF-side and user matters, not blockers for the Studio consumer.
-2. MIT. See `LICENSE`.
+2. GPL-3.0-only (corrected Dec 20, 2026; the Dec 17 pick). See `LICENSE`.
 3. Unsigned v1 plus SHA-256. See `docs/PACKAGING.md`. Never disable SmartScreen or antivirus for this tool.
 4. Its own repo after Encore ships. The outward step still needs the user's
    go at the time. The local JSRF branch holding this prototype is
@@ -70,7 +70,7 @@ is planned only and unbuilt, and restore is cut.
 Unresolved and not enacted (detail in `docs/V1-SCOPE.md`): joined-track layout
 if its gate is met; the user's own FFmpeg versus pinned packaging; whole-file
 loop only versus sample loop points; whether repair should ever cover more than the current custom_tracks only, and
-any stated unpack space; the artwork GPL/MIT boundary; and the Backups
+any stated unpack space; and the Backups
 screen, which exists but is thin because the core has no history list.
 
 ## What is here
@@ -79,7 +79,7 @@ screen, which exists but is thin because the core has no history list.
   calls, the Dec 17 v1 cuts and gates, the unresolved list, and the gates
   before any headline claim.
 - `LICENSE`, `docs/PACKAGING.md`, `docs/NOTICES.md`,
-  `docs/RELEASE-CHECKLIST.md`, and `docs/USER-GUIDE.md`: MIT licence,
+  `docs/RELEASE-CHECKLIST.md`, and `docs/USER-GUIDE.md`: GPL-3.0-only licence,
   packaging shape with the exact unsigned-download player text, credits and
   licence obligations, the one gate list, and a pre-release guide written
   from verified behaviour only.
@@ -87,7 +87,7 @@ screen, which exists but is thin because the core has no history list.
   generator, documented Windows build script, and the build pin sheet.
   Prepared, never run: PyInstaller was absent from the machine they were
   prepared on and nothing was downloaded or installed. There is no `.ico`
-  yet, the artwork GPL/MIT boundary is gated, and FFmpeg supply is unresolved.
+  yet, and FFmpeg supply is unresolved.
 - `src/encore_studio/qt_app.py`: the PySide6 window, built from Claude's
   23 boards and adjusted only for the accepted cuts, gates and unbuilt core,
   deviations named in the project records. It starts empty and touches no drive

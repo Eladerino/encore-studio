@@ -51,7 +51,7 @@ function Invoke-Py {
 
 Write-Host "Encore Studio $Version, mode $Mode"
 Write-Host "Gates this script cannot check stay on docs/RELEASE-CHECKLIST.md:"
-Write-Host "  artwork GPL/MIT boundary, FFmpeg supply, looping encoder,"
+Write-Host "  FFmpeg supply, looping encoder,"
 Write-Host "  hardware flights, real card test, the owner's go."
 
 # 1. Interpreter and tools, present already or stop. No pip, ever.
