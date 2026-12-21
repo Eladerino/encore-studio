@@ -23,7 +23,7 @@ from encore_studio import tools
 from encore_studio.common import Refusal
 
 
-def fake_probe(name, path):
+def fake_probe(name, path, timeout=None, deadline=None):
     """A tool answers if its file starts with the tool stem and does
     not carry the BADPROBE marker."""
     p = Path(path)

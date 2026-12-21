@@ -276,6 +276,7 @@ def _run(args: list[str], timeout: float = RUN_TIMEOUT_SECONDS) -> subprocess.Co
     hung FFmpeg is a refusal in words, never an endless wait."""
     try:
         result = subprocess.run(args, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
                                 timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Refusal("FFmpeg took too long and was stopped. Nothing "
@@ -292,7 +293,9 @@ def _run(args: list[str], timeout: float = RUN_TIMEOUT_SECONDS) -> subprocess.Co
 def probe_duration(path: str | Path, timeout: float = PROBE_TIMEOUT_SECONDS) -> float:
     try:
         result = subprocess.run([_ffmpeg(), "-hide_banner", "-i", str(path)],
-                                capture_output=True, text=True, timeout=timeout)
+                                capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
+                                timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Refusal(f"Could not read the duration of {Path(path).name}: "
                       "FFmpeg took too long to answer.",
@@ -300,7 +303,11 @@ def probe_duration(path: str | Path, timeout: float = PROBE_TIMEOUT_SECONDS) -> 
     except OSError as exc:
         raise Refusal(f"Could not read the duration of {Path(path).name}: "
                       f"FFmpeg could not be run ({exc}).")
-    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", result.stderr)
+    # Anchored to FFmpeg's own indented "  Duration: HH:MM:SS.ss," line:
+    # the input path and the Metadata block print first, and a tag
+    # value or file name can contain the same words.
+    m = re.search(r"^\s+Duration: (\d+):(\d+):([\d.]+),",
+                  result.stderr, re.M)
     if not m:
         raise Refusal(f"Could not read the duration of {Path(path).name}. "
                       "It may not be an audio file FFmpeg understands.")
@@ -336,9 +343,15 @@ def _run_with_progress(args, duration, progress_callback, cancel_event,
         raise Refusal("Conversion was cancelled before it started. "
                       "Nothing was written.", code="cancelled")
     err = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
-    proc = subprocess.Popen(args + ["-progress", "pipe:1", "-nostats"],
-                            stdout=subprocess.PIPE, stderr=err,
-                            text=True)
+    try:
+        proc = subprocess.Popen(args + ["-progress", "pipe:1", "-nostats"],
+                                stdout=subprocess.PIPE, stderr=err,
+                                text=True, encoding="utf-8",
+                                errors="replace")
+    except OSError as exc:
+        err.close()
+        raise Refusal(f"FFmpeg could not be run: {exc}",
+                      code="ffmpeg_failed")
     lines: queue.Queue = queue.Queue()
 
     def _drain():
@@ -513,10 +526,31 @@ def _commit(scratch: Path, dest: Path, overwrite: bool) -> None:
         raise Refusal(f"{dest.name} appeared while converting, so "
                       "it was not overwritten.")
     except OSError:
-        with open(scratch, "rb") as a, open(dest, "xb") as b:
-            shutil.copyfileobj(a, b)
-            b.flush()
-            os.fsync(b.fileno())
+        # No hard links here (FAT/exFAT, some shares): copy instead,
+        # and never leave a half-written track behind at the target.
+        try:
+            b = open(dest, "xb")
+        except FileExistsError:
+            raise Refusal(f"{dest.name} appeared while converting, so "
+                          "it was not overwritten.")
+        except OSError as exc:
+            raise Refusal(f"{dest.name} could not be written: {exc}",
+                          code="write_failed")
+        try:
+            with b, open(scratch, "rb") as a:
+                shutil.copyfileobj(a, b)
+                b.flush()
+                os.fsync(b.fileno())
+        except BaseException as exc:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            if isinstance(exc, OSError):
+                raise Refusal(f"{dest.name} could not be written, so "
+                              f"nothing was kept: {exc}",
+                              code="write_failed")
+            raise
 
 
 def convert_track(source: str | Path, destination: str | Path,
@@ -600,15 +634,15 @@ JOINED_UNTESTED_NOTE = (
 
 def render_joined_track(sources: list[str | Path], destination: str | Path,
                         crossfade_seconds: float = 4.0,
-                        loop: bool = True,
+                        loop: bool = False,
                         overwrite: bool = False,
                         progress_callback=None,
                         cancel_event=None, on_stalled=None) -> ConvertResult:
     """Render two or more songs into one crossfaded ADX in the library.
 
     Every source is decoded by FFmpeg (ADX tracks included), joined with
-    a real crossfade, and written as one track that loops the whole join
-    by default. A missing or unreadable song refuses the whole join with
+    a real crossfade, and written as one track that plays once by
+    default (the row 91 gate: Loop is a choice, never the default). A missing or unreadable song refuses the whole join with
     its name. The result is capped at MAX_JOINED_SECONDS."""
     srcs = [Path(x) for x in sources]
     if len(srcs) < 2:

@@ -143,7 +143,8 @@ def name_problem(name: str, *, suffix: str | None = None,
         return "the file name is empty"
     if "/" in name or "\\" in name:
         return flat_reason
-    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+    if any(ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) <= 0x9F
+           or c in "\u2028\u2029" for c in name):
         return "control characters in the name"
     bad = sorted(set(name) & _INVALID_CHARS)
     if bad:

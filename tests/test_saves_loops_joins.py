@@ -218,7 +218,7 @@ class ConvertAndJoinTests(unittest.TestCase):
         b = tone_wav(self.d / "b.wav", 660, 3.0)
         c = self.d / "c.adx"
         c.write_bytes(tone_adx_bytes(550, 3.0))
-        r = render_joined_track([a, b, c], self.d / "Joined.adx", 1.0)
+        r = render_joined_track([a, b, c], self.d / "Joined.adx", 1.0, loop=True)
         info = verify_adx(r.path).info
         self.assertTrue(r.looping)
         self.assertEqual(info.loop.start_sample, 0)

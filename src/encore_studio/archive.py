@@ -83,6 +83,8 @@ def inspect_zip(path: str | Path, max_total_bytes: int = MAX_TOTAL_BYTES,
             refusals.append(ArchiveRefusal(
                 p.name, f"{len(infos)} entries is more than Studio will import at once"))
         seen: dict[str, str] = {}
+        file_keys: dict[str, str] = {}
+        folder_keys: dict[str, str] = {}
         for info in infos:
             name = info.filename
             # zipfile rewrites backslashes to forward slashes on Windows
@@ -145,8 +147,13 @@ def inspect_zip(path: str | Path, max_total_bytes: int = MAX_TOTAL_BYTES,
                        "or Unicode spelling is ignored, which is how a card may see it")
                 continue
             seen[key] = name
+            for depth in range(1, len(parts)):
+                folder_keys.setdefault(conflict_key("/".join(parts[:depth])),
+                                       name)
             if info.is_dir():
+                folder_keys.setdefault(key, name)
                 continue
+            file_keys[key] = name
             low = name.lower()
             suffix = "." + low.rsplit(".", 1)[-1] if "." in low.rsplit("/", 1)[-1] else ""
             if suffix in CODE_EXTENSIONS:
@@ -174,6 +181,12 @@ def inspect_zip(path: str | Path, max_total_bytes: int = MAX_TOTAL_BYTES,
             if (info.file_size > RATIO_FLOOR_BYTES and info.compress_size > 0
                     and info.file_size / info.compress_size > MAX_RATIO):
                 refuse("decompression ratio looks like a zip bomb, not audio or art")
+        # A name used as both a file and a folder ("a.adx" beside
+        # "a.adx/b.adx") cannot be extracted: one would block the other.
+        for key in sorted(set(file_keys) & set(folder_keys)):
+            refusals.append(ArchiveRefusal(
+                file_keys[key], f"the same name is also a folder in this zip "
+                f"({folder_keys[key]}), so it cannot be unpacked"))
     if total > max_total_bytes:
         refusals.append(ArchiveRefusal(
             p.name, f"{total} bytes unpacked is more than Studio will import at once"))

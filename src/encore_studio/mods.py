@@ -150,7 +150,8 @@ def stock_songs(layout: Layout) -> tuple[str, ...]:
     if folder is None:
         return ()
     names = {conflict_key(e.name[:-4]): e.name[:-4] for e in folder.iterdir()
-             if len(e.name) > 4 and e.name.lower().endswith(".adx")}
+             if len(e.name) > 4 and e.name.lower().endswith(".adx")
+             and not e.name.startswith("._")}  # macOS AppleDouble
     return tuple(sorted(names.values(), key=_natural))
 
 
@@ -571,8 +572,18 @@ def write_song_name(adx: Path, title: str, artist: str = "") -> Path | None:
             target.unlink()
         return None
     scratch = target.with_name(f".{target.name}.{uuid.uuid4().hex}.part")
-    scratch.write_text(title + "\n" + (artist + "\n" if artist else ""), encoding="utf-8")
-    os.replace(scratch, target)
+    # Bytes, so the lines end in LF on Windows too (text mode would
+    # write CRLF, and a CR would reach the tape as part of the name).
+    data = (title + "\n" + (artist + "\n" if artist else "")).encode("utf-8")
+    try:
+        scratch.write_bytes(data)
+        os.replace(scratch, target)
+    except BaseException:
+        try:
+            scratch.unlink()
+        except OSError:
+            pass
+        raise
     return target
 
 

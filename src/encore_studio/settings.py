@@ -21,6 +21,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 TOOL_NAMES = ("ffmpeg", "vgmstream")
@@ -126,6 +127,23 @@ def load_settings(path: Path | None = None) -> dict:
     return data
 
 
+def _replace_with_retry(tmp: str, target: Path, attempts: int = 6,
+                        pause: float = 0.1) -> None:
+    """os.replace, retried briefly on PermissionError. On Windows a
+    replace fails while another handle holds the file without delete
+    sharing (a second Studio reading it, an antivirus scan, OneDrive);
+    those holds last moments, so a short retry turns a spurious
+    failure into a save. The last failure is still raised."""
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(pause)
+
+
 def save_settings(data: dict, path: Path | None = None) -> Path:
     """Write the settings atomically (temp file + replace)."""
     target = Path(path) if path is not None else settings_path()
@@ -138,7 +156,7 @@ def save_settings(data: dict, path: Path | None = None) -> Path:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, target)
+        _replace_with_retry(tmp, target)
     except BaseException:
         try:
             os.unlink(tmp)

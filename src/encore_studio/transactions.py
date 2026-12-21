@@ -1129,7 +1129,18 @@ def _writer_lock(layout: Layout):
     try:
         os.write(fd, f"{token} pid={os.getpid()}\n".encode())
         os.fsync(fd)
+    except BaseException:
+        # A lock Studio could not finish writing is removed at once;
+        # left behind empty, it would refuse every later change as
+        # "locked" until someone deleted it by hand.
         os.close(fd)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
         yield
     finally:
         try:
@@ -1137,6 +1148,24 @@ def _writer_lock(layout: Layout):
                 path.unlink()
         except (OSError, IndexError):
             pass
+
+
+def _error_text(exc: BaseException) -> str:
+    """What a journal's error record says: the kind of failure and the
+    OS reason, never str(exc), whose OSError form carries the full
+    personal path (the journal promises no absolute paths)."""
+    if isinstance(exc, OSError):
+        parts = [type(exc).__name__]
+        if exc.errno is not None:
+            parts.append(f"errno {exc.errno}")
+        if exc.strerror:
+            parts.append(exc.strerror)
+        if exc.filename:
+            leaf = str(exc.filename).replace("\\", "/").rstrip("/")
+            parts.append(f"on {leaf.rsplit('/', 1)[-1]}")
+        return ": ".join(parts[:1]) + (" (" + ", ".join(parts[1:]) + ")"
+                                       if parts[1:] else "")
+    return str(exc)
 
 
 def _journal_dir(layout: Layout) -> Path:
@@ -1738,7 +1767,14 @@ def _check_plan_drift(layout: Layout, plan: Plan) -> None:
         if op.kind == "add" and _folded_siblings(op.target):
             problems.append(f"{op.target.name} appeared since the preview")
         if op.kind in ("replace", "remove"):
-            if (not op.target.is_file() or sha256_file(op.target) != op.existing_sha256
+            # The same exact-spelling test the last-moment check applies,
+            # made here before anything is written: otherwise a case-only
+            # rename (song.adx on disk, Song.adx in the plan) passes this
+            # check and stops the change part way through.
+            if [e.name for e in _folded_siblings(op.target)] != [op.target.name]:
+                problems.append(f"{op.target.name} is spelled differently on "
+                                "disk now, or has a same-name twin")
+            elif (not op.target.is_file() or sha256_file(op.target) != op.existing_sha256
                     or op.target.stat().st_size != op.existing_size):
                 problems.append(f"{op.target.name} changed since the preview")
     if problems:
@@ -1856,7 +1892,10 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
             if data["staged"] and op.content is not None:
                 staged_path = _from_ref(layout, data["staged"])
                 staged_path.parent.mkdir(parents=True, exist_ok=True)
-                staged_path.write_bytes(op.content)
+                with open(staged_path, "wb") as fh:
+                    fh.write(op.content)
+                    fh.flush()
+                    os.fsync(fh.fileno())  # durable, like every staged copy
                 if sha256_file(staged_path) != op.source_sha256:
                     raise Refusal(
                         f"The staged copy of {op.target.name} did not "
@@ -1890,7 +1929,7 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
             _notify(progress_callback, "step_done", step, len(ops))
     except BaseException as exc:
         try:
-            _append_journal(journal, {"event": "error", "id": txid, "error": str(exc)})
+            _append_journal(journal, {"event": "error", "id": txid, "error": _error_text(exc)})
         except OSError:
             pass  # the journal stays unclosed; do not mask the real error
         raise
@@ -1940,6 +1979,11 @@ def _undo_problems(layout: Layout, ops: list[dict]) -> list[str]:
         if op["kind"] in ("add", "replace"):
             if not target.is_file():
                 problems.append(f"{target.name} is missing")
+            elif [e.name for e in _folded_siblings(target)] != [target.name]:
+                # Same test as the last-moment check, so an undo is
+                # refused up front, never stopped half done.
+                problems.append(f"{target.name} is spelled differently on "
+                                "disk now, or has a same-name twin")
             elif sha256_file(target) != op["source_sha256"]:
                 problems.append(f"{target.name} was changed by hand or another tool")
         if op["kind"] == "remove" and _folded_siblings(target):
@@ -2134,6 +2178,22 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
     if any(op["target"]["root"] == "card" for op in ops):
         _check_fingerprint(layout, begin.get("card_fingerprint"))
 
+    # The folder checks apply makes, repeated under the lock: the
+    # preview's check can be minutes old, and restoring a file must not
+    # quietly recreate a custom_tracks or mods folder the player removed.
+    targets = [_from_ref(layout, op["target"]) for op in ops]
+    if any(_in_tracks(layout, t) for t in targets) and (
+            layout.custom_tracks.is_symlink()
+            or not layout.custom_tracks.is_dir()):
+        raise Refusal("custom_tracks is not there as a plain folder, so "
+                      "Studio will not create it behind an undo. Use the "
+                      "folder repair on the Card tab first. Nothing was "
+                      "written.", code="missing_folder")
+    if any(_in_mods(layout, t) for t in targets) and (
+            layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
+        raise Refusal(MODS_FOLDER_MISSING + " Nothing was written.",
+                      code="missing_folder")
+
     problems = _undo_problems(layout, ops)
     cap = _undo_cap_refusals(layout, _undo_operations(layout, begin))
     if cap and not problems:
@@ -2203,7 +2263,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                                       "index": op["index"]})
     except BaseException as exc:
         try:
-            _append_journal(journal, {"event": "error", "id": txid, "error": str(exc)})
+            _append_journal(journal, {"event": "error", "id": txid, "error": _error_text(exc)})
         except OSError:
             pass  # the journal stays unclosed; do not mask the real error
         raise
