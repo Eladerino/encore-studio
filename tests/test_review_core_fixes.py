@@ -277,22 +277,31 @@ class EarlySpellingCheckTests(TmpCase):
         src.write_bytes(tone_adx_bytes(440, 1.0))
         tx.apply_plan(self.lay, tx.plan_install_tracks(self.lay, [src]))
 
-    def test_undo_with_a_spelling_twin_refuses_before_writing(self):
+    @staticmethod
+    def _case_rename(folder: Path, old: str, new: str) -> None:
+        """A case-only rename, as Explorer does it; works on case-
+        sensitive and case-insensitive file systems alike."""
+        tmp = folder / (old + ".tmp-rename")
+        os.rename(folder / old, tmp)
+        os.rename(tmp, folder / new)
+
+    def test_undo_after_a_case_only_rename_refuses_before_writing(self):
         lib = self.lay.library_dir / "tracks"
-        shutil.copy(lib / "Song.adx", lib / "SONG.adx")
         preview = tx.plan_undo_last(self.lay)
+        self._case_rename(lib, "Song.adx", "song.adx")
         with self.assertRaises(Refusal):
             tx.apply_undo_plan(self.lay, preview)
-        self.assertTrue((self.lay.custom_tracks / "Song.adx").exists())
+        self.assertEqual([p.name for p in self.lay.custom_tracks.iterdir()
+                          if p.suffix.lower() == ".adx"], ["Song.adx"])
         self.assertEqual(tx.find_unclosed_journals(self.lay), [])
 
-    def test_apply_with_a_spelling_twin_refuses_before_writing(self):
+    def test_apply_after_a_case_only_rename_refuses_before_writing(self):
         plan = tx.plan_disable_tracks(self.lay, ["Song.adx"])
-        shutil.copy(self.lay.custom_tracks / "Song.adx",
-                    self.lay.custom_tracks / "SONG.adx")
+        self._case_rename(self.lay.custom_tracks, "Song.adx", "song.adx")
         with self.assertRaises(Refusal):
             tx.apply_plan(self.lay, plan)
-        self.assertTrue((self.lay.custom_tracks / "Song.adx").exists())
+        self.assertEqual([p.name for p in self.lay.custom_tracks.iterdir()
+                          if p.suffix.lower() == ".adx"], ["song.adx"])
         self.assertEqual(tx.find_unclosed_journals(self.lay), [])
 
 
