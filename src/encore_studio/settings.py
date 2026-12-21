@@ -56,6 +56,39 @@ def _defaults() -> dict:
                       "setup_prompt_seen": False}}
 
 
+def settings_file_damaged(path: Path | None = None) -> bool:
+    """True when a settings file exists but cannot be read as a
+    settings object. A missing file is not damaged: it is a first run."""
+    target = Path(path) if path is not None else settings_path()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(raw, dict)
+
+
+def preserve_damaged_settings(path: Path | None = None) -> Path | None:
+    """Copy a damaged settings file aside as settings.json.damaged,
+    before any save can overwrite it, and return the copy's path.
+    Returns None when the file is not damaged, and never raises: a
+    copy that cannot be made must not stop Studio starting. An
+    existing aside copy with the same bytes is kept as it is."""
+    target = Path(path) if path is not None else settings_path()
+    try:
+        if not settings_file_damaged(target):
+            return None
+        aside = target.with_name(target.name + ".damaged")
+        data = target.read_bytes()
+        if aside.is_file() and aside.read_bytes() == data:
+            return aside
+        aside.write_bytes(data)
+        return aside
+    except OSError:
+        return None
+
+
 def load_settings(path: Path | None = None) -> dict:
     """The settings, with defaults filling anything missing or damaged.
 

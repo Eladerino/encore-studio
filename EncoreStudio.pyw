@@ -10,6 +10,12 @@ without PySide6; the shebang makes it pick Python 3.12, which has
 PySide6. If the file is ever started by an interpreter without PySide6
 anyway, it re-execs once with the Python 3.12 pythonw beside the usual
 per-user install, and otherwise lets the import error stand.
+
+A failure before the window exists must not be silent in this
+no-console path (audit M9): the last-resort reporter in
+encore_studio.startup_report (standard library only, so it imports
+even when PySide6 does not) logs the failure and shows a plain
+message where the platform allows.
 """
 import os
 import sys
@@ -33,13 +39,32 @@ def _reexec_python312() -> None:
                                 *sys.argv[1:]])
 
 
+def _report(exc) -> None:
+    try:
+        from encore_studio.startup_report import report_startup_failure
+        report_startup_failure(exc)
+    except Exception:
+        pass
+
+
 try:
     import PySide6  # noqa: F401
-except ImportError:
+except ImportError as exc:
     _reexec_python312()
+    _report(exc)
     raise
 
-from encore_studio.qt_app import main  # noqa: E402
+try:
+    from encore_studio.qt_app import main  # noqa: E402
+except BaseException as exc:  # noqa: BLE001 - pre-window, report it
+    _report(exc)
+    raise
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - pre-window, report it
+        _report(exc)
+        raise SystemExit(1) from exc

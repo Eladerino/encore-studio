@@ -65,10 +65,12 @@ from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
                            QShortcut, QKeySequence, QCursor)
 from PySide6.QtCore import QPointF
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox,
+                               QDialog,
                                QFileDialog, QInputDialog, QMessageBox,
                                QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QProgressBar, QScrollArea,
+                               QMainWindow, QProgressBar, QRadioButton,
+                               QScrollArea,
                                QSizePolicy, QStyle,
                                QVBoxLayout, QWidget)
 
@@ -1143,11 +1145,14 @@ def dur(seconds):
 
 
 def free_of(path):
+    """(free, total) in bytes, or (None, None) when the space cannot
+    be read (audit M10): unknown is not zero, and no caller may turn
+    an unreadable volume into a claim of "0 bytes free"."""
     try:
         u = shutil.disk_usage(nearest_existing(Path(path)))
         return u.free, u.total
     except OSError:
-        return 0, 0
+        return None, None
 
 
 def esc(text):
@@ -1386,6 +1391,121 @@ class _ToolsDialog(QDialog):
         self.reject()
 
 
+class _ReplaceSongDialog(QDialog):
+    """Replace a song, in one Studio-owned dialog (audit M5, Claude's
+    ruled shape, Dec 21, 2026). Every field lives here: the stock song,
+    your song file, loop or play once, the name and the artist, and the
+    tape-character note. Cancelling keeps the choices on the window, so
+    reopening Replace a song in the same session brings them back; they
+    are forgotten only when the window closes."""
+
+    def __init__(self, window, songs, choices=None):
+        super().__init__(window)
+        self.window = window
+        self.setWindowTitle("Replace a song")
+        self.setModal(True)
+        choices = choices or {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(L("Replace a song", 18, W, 900, True))
+        lay.addWidget(L(
+            "Your song is converted and put in your song pack on this "
+            "PC, in place of the stock song you pick. The card is not "
+            "changed until you put the pack on it.", 13.5, W, wrap=True))
+        lay.addWidget(L("Which stock song should yours play in place of?",
+                        13.5, W, 700))
+        self.song = QComboBox(self)
+        self.song.addItems(list(songs))
+        if choices.get("stem") in list(songs):
+            self.song.setCurrentText(choices["stem"])
+        lay.addWidget(self.song)
+        lay.addWidget(L("Your song file", 13.5, W, 700))
+        file_row = QWidget(); fb = hbox(file_row, spacing=10)
+        self.file_label = L(choices.get("picked") or "No file chosen yet",
+                            13, DIM, wrap=True)
+        fb.addWidget(self.file_label, 1)
+        fb.addWidget(Btn("Choose your song…", on_click=self._choose_file,
+                         desc="Choose the audio file to convert."))
+        lay.addWidget(file_row)
+        self._picked = choices.get("picked") or ""
+        lay.addWidget(L("How should it play?", 13.5, W, 700))
+        self.mode_loop = QRadioButton(
+            "Loop the whole song. Looping has not been played on a "
+            "Switch yet.", self)
+        self.mode_once = QRadioButton(
+            "Play once, then silence. The area stays quiet until the "
+            "next song is picked.", self)
+        if choices.get("play_once") is False:
+            self.mode_loop.setChecked(True)
+        else:
+            self.mode_once.setChecked(True)
+        lay.addWidget(self.mode_loop)
+        lay.addWidget(self.mode_once)
+        lay.addWidget(L("The name for JSRF Encore to show when your song "
+                        "plays (leave it empty for none). Not yet checked "
+                        "on a Switch:", 13.5, W, wrap=True))
+        self.title = QLineEdit(choices.get("title") or "", self)
+        lay.addWidget(self.title)
+        lay.addWidget(L("The artist, shown with the name (you can leave "
+                        "this empty):", 13.5, W, wrap=True))
+        self.artist = QLineEdit(choices.get("artist") or "", self)
+        lay.addWidget(self.artist)
+        self.tape_note = L("", 13, Y1, wrap=True)
+        lay.addWidget(self.tape_note)
+        self._refresh_tape_note()
+        self.title.textChanged.connect(lambda _t: self._refresh_tape_note())
+        self.artist.textChanged.connect(lambda _t: self._refresh_tape_note())
+        buttons = QWidget(); bb = hbox(buttons, spacing=10)
+        bb.addWidget(Btn("Replace the song", "primary",
+                         on_click=self._replace,
+                         desc="Convert your song and put it in the "
+                              "song pack, in place of the stock song."))
+        bb.addWidget(Btn("Cancel", "ghost", on_click=self.reject,
+                         desc="Close this dialog. Your choices stay "
+                              "here if you open Replace a song again "
+                              "before closing Studio."))
+        bb.addStretch(1)
+        lay.addWidget(buttons)
+
+    def _choose_file(self):
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Choose your song", "",
+            "Audio (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus *.wma);;"
+            "All files (*)")
+        if not picked:
+            return
+        self._picked = picked
+        self.file_label.setText(picked)
+        if not self.title.text():
+            self.title.setText(default_song_title(picked))
+
+    def _refresh_tape_note(self):
+        unshown = tape_unshown(self.title.text() + self.artist.text())
+        if unshown:
+            self.tape_note.setText(
+                "Some characters will not show on the Deck tape: "
+                f"{unshown}  The Deck HUD's tape draws capitals, numbers "
+                "and a little punctuation, and accented letters as plain "
+                "ones. The name file keeps them as you typed.")
+        else:
+            self.tape_note.setText("")
+
+    def choices(self):
+        return {"stem": self.song.currentText(),
+                "picked": self._picked,
+                "play_once": not self.mode_loop.isChecked(),
+                "title": self.title.text(),
+                "artist": self.artist.text()}
+
+    def _replace(self):
+        if not self._picked:
+            self.tape_note.setText(
+                "Choose your song file first. Nothing has been made yet.")
+            return
+        self.accept()
+
+
 # ------------------------------------------------------- window frame
 # Frameless main window (Brandon's call, Dec 21, 2026; feasibility in
 # checkpoints/icon-and-download-2026-12-20.md, item 4). The geometry
@@ -1622,6 +1742,24 @@ class StudioWindow(QMainWindow):
         self._closing = False  # window going away; drop late callbacks
         self._about_return = "card"; self._bucket = None
         self._tools_remove_armed = None  # tool name armed for removal
+        self._replace_choices = None  # Replace-a-song fields (M5)
+        # A damaged settings file is preserved aside and said once,
+        # before any save can overwrite it and lose the tool picks
+        # and install records it held (audit M10).
+        self._settings_damaged_path = None
+        try:
+            self._settings_damaged_path = \
+                studio_settings.preserve_damaged_settings()
+        except Exception:
+            self._settings_damaged_path = None
+        if self._settings_damaged_path is not None:
+            self.error = (
+                "Studio's settings file was damaged, so it is starting "
+                "with default settings. A copy of the damaged file was "
+                "kept as settings.json.damaged beside it, so nothing "
+                "was overwritten. Tool picks and install records from "
+                "that file were not loaded; choose them again if you "
+                "need them.")
         if card_path:
             try:
                 self.layout = detect_layout(card_path, self.library_base)
@@ -1836,23 +1974,48 @@ class StudioWindow(QMainWindow):
 
     def _install_tools(self, names):
         cancel = threading.Event()
+        labels = {"ffmpeg": "FFmpeg", "vgmstream": "vgmstream-cli"}
 
         def work(_emit):
             # Which tools are missing is decided here, in the worker,
-            # not by probing on the GUI thread (H1).
+            # not by probing on the GUI thread (H1). Each tool is
+            # installed on its own and its result collected (audit
+            # M3): one tool failing or a cancel part way must not hide
+            # that an earlier tool installed and stayed installed.
             missing = [n for n in names
                        if not studio_tools.find_tool(n).ok]
-            return [studio_tools.install(n, cancel=cancel)
-                    for n in missing]
+            installed, failed = [], []
+            for n in missing:
+                if cancel.is_set():
+                    failed.append((n, "cancelled before it started"))
+                    continue
+                try:
+                    installed.append(studio_tools.install(n, cancel=cancel))
+                except Exception as exc:
+                    failed.append((n, str(exc) or type(exc).__name__))
+            return {"installed": installed, "failed": failed,
+                    "cancelled": cancel.is_set()}
 
-        def on_ok(results):
-            if not results:
+        def on_ok(outcome):
+            installed = outcome["installed"]; failed = outcome["failed"]
+            if not installed and not failed:
+                return self.render()
+            if not installed:
+                self.page = self.plan_back
+                self.error = " ".join(
+                    f"{labels.get(n, n)} was not installed: {why}"
+                    for n, why in failed)
                 return self.render()
             self.done_title = "TOOLS READY"; self.done_undo = False
-            self.done_text = " ".join(
+            text = " ".join(
                 f"{r.name} {r.version} is installed in Studio's tools "
                 "folder, hash-checked and started once to prove it "
-                "runs." for r in results)
+                "runs." for r in installed)
+            if failed:
+                text += " Not installed: " + "; ".join(
+                    f"{labels.get(n, n)} was not installed ({why})"
+                    for n, why in failed) + "."
+            self.done_text = text
             self.go("done")
 
         self.plan_back = self.page if not self.page.startswith("about") \
@@ -1866,8 +2029,14 @@ class StudioWindow(QMainWindow):
                  "zip is opened. Nothing is installed system-wide, "
                  "and your card and library are not touched.",
             cancel_event=cancel,
-            cancel_text="Cancel asked for. The download stops and "
-                        "nothing is kept.")
+            cancel_label="Cancel download",
+            cancel_desc="Stop the download. A tool that already "
+                        "finished installing stays installed; Studio "
+                        "says which ones when it stops.",
+            cancel_text="Cancel asked for. The download stops. Any "
+                        "tool that already finished installing stays "
+                        "installed; Studio names what was installed "
+                        "and what was not when it stops.")
 
     def _pick_tool_file(self, name):
         label = {"ffmpeg": "FFmpeg", "vgmstream": "vgmstream-cli"}[name]
@@ -1937,7 +2106,10 @@ class StudioWindow(QMainWindow):
             _ToolsDialog(self, statuses).exec()
 
     def _forget_tool(self, name):
-        studio_tools.forget_user_tool(name)
+        try:
+            studio_tools.forget_user_tool(name)
+        except Exception as exc:
+            return self.fail(exc)
         self._invalidate_tools()
         self.render()
 
@@ -1946,7 +2118,10 @@ class StudioWindow(QMainWindow):
             self._tools_remove_armed = name
             return self.render()
         self._tools_remove_armed = None
-        studio_tools.remove_installed_tool(name)
+        try:
+            studio_tools.remove_installed(name)
+        except Exception as exc:
+            return self.fail(exc)
         self._invalidate_tools()
         self.render()
 
@@ -2067,7 +2242,8 @@ class StudioWindow(QMainWindow):
                          "its own; Backups offers a choice only where the "
                          "observed files prove the exact state.",
                     progress_kind=None, progress_total=0, cancel_event=None,
-                    cancel_text=None):
+                    cancel_text=None, cancel_label=None, cancel_desc=None,
+                    stalled_text=None):
         # Every fn takes emit (the one _Worker contract). progress_kind
         # only says how the bar reads the payloads: "steps" means
         # emit((phase, done, total)) from the core callback, "fraction"
@@ -2081,7 +2257,10 @@ class StudioWindow(QMainWindow):
                       "progress_kind": progress_kind,
                       "progress_total": progress_total, "progress": None,
                       "cancel_event": cancel_event, "cancel_asked": False,
-                      "cancel_text": cancel_text}
+                      "cancel_text": cancel_text,
+                      "cancel_label": cancel_label,
+                      "cancel_desc": cancel_desc,
+                      "stalled_text": stalled_text}
         self.page = "working"; self.render()
         self._thread = QThread(self)
         self._worker = _Worker(fn)
@@ -2131,6 +2310,7 @@ class StudioWindow(QMainWindow):
             if self._p_text is not None:
                 try:
                     self._p_text.setText(
+                        self._work.get("stalled_text") or
                         "FFmpeg has stopped reporting progress. It may "
                         "be stuck. You can keep waiting, or cancel: "
                         "cancel stops FFmpeg and no partial track is "
@@ -2179,9 +2359,8 @@ class StudioWindow(QMainWindow):
             self._p_cancel.setEnabled(False)
         if self._p_text is not None:
             self._p_text.setText(self._work.get("cancel_text") or
-                                 "Cancel asked for. FFmpeg is stopped, "
-                                 "and no partial track is left at the "
-                                 "target.")
+                                 "Cancel asked for. The work is being "
+                                 "stopped; nothing is written part way.")
 
     def fail(self, exc):
         self.error = str(exc); self.render()
@@ -2252,7 +2431,9 @@ class StudioWindow(QMainWindow):
             shown = QFontMetrics(F(12.5, 700)).elidedText(
                 name, Qt.TextElideMode.ElideMiddle, 230)
             pill = Pill("card", [(shown + "  ·  ", True),
-                                 (human_bytes(free) + " free", True)])
+                                 ((human_bytes(free) + " free")
+                                  if free is not None else
+                                  "space unknown", True)])
             pill.setToolTip(name); pill.setAccessibleDescription(name)
             b.addWidget(pill, 0, Qt.AlignmentFlag.AlignBottom)
         else:
@@ -2261,7 +2442,9 @@ class StudioWindow(QMainWindow):
         if self.width() >= 1050:
             free, _ = free_of(self.library_dir)
             b.addWidget(Pill("pc", [("Library on this PC  ·  ", False),
-                                    (human_bytes(free) + " free", True)]),
+                                    ((human_bytes(free) + " free")
+                                     if free is not None else
+                                     "space unknown", True)]),
                         0, Qt.AlignmentFlag.AlignBottom)
         about = Btn("About & Help", "hlink", icon=None,
                     on_click=lambda: self.go("about"))
@@ -2651,6 +2834,12 @@ class StudioWindow(QMainWindow):
             self.refusal = ""
         except Refusal as exc:
             self.layout = None; self.refusal = str(exc)
+        except (OSError, RuntimeError) as exc:
+            # An unexpected detection failure is a banner, not a
+            # crash or silence (audit M10).
+            self.layout = None
+            self.refusal = ("Studio could not read that folder: "
+                            + (str(exc) or type(exc).__name__))
         self.page = "card"; self.render()
 
     def _check_again(self):
@@ -2669,6 +2858,11 @@ class StudioWindow(QMainWindow):
             self.refusal = ""
         except Refusal as exc:
             self.layout = None; self.refusal = str(exc)
+        except (OSError, RuntimeError) as exc:
+            self.error = ("Studio could not check the folder again: "
+                          + (str(exc) or type(exc).__name__)
+                          + " Nothing was changed.")
+            return self.render()
         self.page = "card"; self.render()
 
     def _card(self):
@@ -2876,11 +3070,16 @@ class StudioWindow(QMainWindow):
             free, total = free_of(path)
             w = QWidget(); b = hbox(w, spacing=14); b.setContentsMargins(0, 5, 0, 5)
             lab = L(name, 13.5, W, 600); lab.setFixedWidth(96); b.addWidget(lab)
-            b.addWidget(Meter(1 - free / total if total else 0,
-                              label=f"{name}: {human_bytes(free)} free of "
-                                    f"{human_bytes(total)}"), 1)
-            txt = L(f"{human_bytes(free)} free of {human_bytes(total)}",
-                    13.5, W, wrap=True)
+            if free is None or not total:
+                b.addWidget(Meter(0, label=f"{name}: space unknown"), 1)
+                txt = L("Space unknown: Studio could not read this "
+                        "volume's free space.", 13.5, W, wrap=True)
+            else:
+                b.addWidget(Meter(1 - free / total,
+                                  label=f"{name}: {human_bytes(free)} free of "
+                                        f"{human_bytes(total)}"), 1)
+                txt = L(f"{human_bytes(free)} free of {human_bytes(total)}",
+                        13.5, W, wrap=True)
             txt.setMinimumWidth(120); txt.setMaximumWidth(180); b.addWidget(txt)
             rows.append(w)
         bar = actionbar(Btn("Check again", icon="loop", on_click=self._check_again),
@@ -2965,6 +3164,13 @@ class StudioWindow(QMainWindow):
             row.box.addWidget(Chip("Changed on card", "warn"))
         elif checked.ok:
             row.box.addWidget(Chip("Checks out", "ok"))
+            # The loop state is already read by the verify above for
+            # every row, at no extra scan cost, so healthy rows show
+            # it too (audit M6): Loops, or Plays once.
+            if checked.info is not None:
+                row.box.addWidget(Chip(
+                    "Loops" if checked.info.loop is not None
+                    else "Plays once", "mute"))
         else:
             row.box.addWidget(Chip("Invalid", "bad"))
         if self.width() >= 1050:
@@ -3670,16 +3876,22 @@ class StudioWindow(QMainWindow):
                                "finishes."))
         bar = None
         if work.get("cancel_event") is not None:
+            # The cancel wording comes from the work item (audit M4):
+            # a tool download is not a conversion, and its button and
+            # description must say what cancelling that work does.
             self._p_cancel = Btn(
-                "Cancel conversion", icon="bad", focus_id="btn:cancel-convert",
-                desc="Stop FFmpeg. No partial track is left at the target, "
+                work.get("cancel_label") or "Cancel conversion",
+                icon="bad", focus_id="btn:cancel-convert",
+                desc=work.get("cancel_desc") or
+                     "Stop FFmpeg. No partial track is left at the target, "
                      "and the card is not being touched.",
                 on_click=self._cancel_work)
             self._p_cancel.setProperty("keep_enabled", True)
             self._p_cancel.setEnabled(not work.get("cancel_asked"))
             bar = actionbar(self._p_cancel,
-                            "Cancel is real here, and only here: a conversion "
-                            "has a safe stop, a journalled change does not.")
+                            "Cancel is real here, and only here: this "
+                            "work has a safe stop, a journalled change "
+                            "does not.")
         return sub, self._main(rows, bar), help_rail("What's happening", [
             "Studio copies first and changes the card last, where a card "
             "is involved at all.",
@@ -4528,13 +4740,30 @@ class StudioWindow(QMainWindow):
         self._plan(lambda: plan_pack_off_card(self.layout, name), "graffiti")
 
     def _ask_replace(self, path, what):
+        """Ask about replacing an existing pack entry, in words that
+        keep the answers apart (audit M5): Yes returns True, Choose
+        another returns "another" so the caller can offer a different
+        name, slot or pack instead of a silent abort, and Cancel,
+        close and Escape return None (a plain cancel)."""
         if not (path.exists() or path.is_symlink()):
             return False
-        answer = QMessageBox.question(
-            self, "Replace it?",
+        box = QMessageBox(self)
+        box.setWindowTitle("Replace it?")
+        box.setText(
             f"{what} is already in that pack on this PC. Replace it? The "
             "card is not changed until you put the pack on it.")
-        return None if answer != QMessageBox.StandardButton.Yes else True
+        yes = box.addButton("Replace it",
+                            QMessageBox.ButtonRole.AcceptRole)
+        another = box.addButton("Choose another",
+                                QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is yes:
+            return True
+        if clicked is another:
+            return "another"
+        return None
 
     def _make_graffiti(self):
         if not self.layout or not self.sel_png or self.busy:
@@ -4550,13 +4779,22 @@ class StudioWindow(QMainWindow):
                   for s in slots]
         picked, ok = QInputDialog.getItem(
             self, "Make graffiti", "Which stock graffiti should your design "
-            "stand in for?", labels, 0, False)
+            "stand in for? (Cancel stops; nothing is made.)", labels, 0, False)
         if not ok:
-            return
+            self.mods_note = ("Make graffiti cancelled. No slot was "
+                              "picked and nothing was made.")
+            return self.render()
         slot = slots[labels.index(picked)]
         overwrite = self._ask_replace(graffiti_target(self.layout, slot.stem), slot.stem)
+        if overwrite == "another":
+            self.mods_note = ("Nothing was replaced. Pick a different "
+                              "design or slot and choose Make graffiti "
+                              "again.")
+            return self.render()
         if overwrite is None:
-            return
+            self.mods_note = ("Make graffiti cancelled at the replace "
+                              "question. Nothing was made or replaced.")
+            return self.render()
         png = Path(self.sel_png)
 
         def on_ok(result):
@@ -4583,54 +4821,37 @@ class StudioWindow(QMainWindow):
         if not songs:
             self.mods_note = NO_GAME_NAMES
             return self.render()
-        stem, ok = QInputDialog.getItem(
-            self, "Replace a song", "Which stock song should yours play "
-            "in place of?", list(songs), 0, False)
-        if not ok:
-            return
-        picked, _ = QFileDialog.getOpenFileName(
-            self, "Choose your song", "",
-            "Audio (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus *.wma);;All files (*)")
-        if not picked:
-            return
-        # Asked before converting, not reported after: under the looping
-        # gate the player picks loop or play once knowingly, as on Convert,
-        # with Play once preselected.
-        modes = ["Loop the whole song. Looping has not been played on a "
-                 "Switch yet.",
-                 "Play once, then silence. The area stays quiet until the "
-                 "next song is picked."]
-        mode, ok = QInputDialog.getItem(
-            self, "Loop or play once", "How should your song play in place "
-            f"of {stem}?", modes, 1, False)
-        if not ok:
-            return
-        play_once = modes.index(mode) == 1
-        # Encore reads this for its NOW PLAYING banner and the Deck tape;
-        # left empty, it shows the pack's name instead of the song's. The
-        # wording stays "for Encore to show" until a Switch has shown one.
-        title, ok = QInputDialog.getText(
-            self, "Song name", "The name for JSRF Encore to show when your "
-            "song plays (leave it empty for none). Not yet checked on a "
-            "Switch:", text=default_song_title(picked))
-        if not ok:
-            return
-        artist, ok = QInputDialog.getText(
-            self, "Artist", "The artist, shown with the name (you can leave "
-            "this empty):")
-        if not ok:
-            return
-        unshown = tape_unshown(title + artist)
-        if unshown:
-            QMessageBox.information(
-                self, "Some characters will not show",
-                "The Deck HUD's tape draws capitals, numbers and a little "
-                "punctuation, and accented letters as plain ones. These will "
-                f"show as gaps on the tape: {unshown}  The name file keeps "
-                "them as you typed.")
-        overwrite = self._ask_replace(song_target(self.layout, stem), stem)
-        if overwrite is None:
-            return
+        # One Studio-owned dialog holds every field (audit M5). Its
+        # choices are kept on the window, so a cancel here, however
+        # late, does not throw them away: reopening Replace a song in
+        # the same session shows them again.
+        while True:
+            dialog = _ReplaceSongDialog(self, list(songs),
+                                        self._replace_choices)
+            accepted = dialog.exec()
+            self._replace_choices = dialog.choices()
+            if not accepted:
+                self.mods_note = (
+                    "Replace a song cancelled. Nothing was made. Your "
+                    "choices stay in the dialog if you open it again "
+                    "before closing Studio.")
+                return self.render()
+            choices = self._replace_choices
+            stem = choices["stem"]; picked = choices["picked"]
+            play_once = choices["play_once"]
+            title = choices["title"]; artist = choices["artist"]
+            overwrite = self._ask_replace(
+                song_target(self.layout, stem), stem)
+            if overwrite == "another":
+                continue  # back to the dialog, choices intact
+            if overwrite is None:
+                self.mods_note = (
+                    "Replace a song cancelled at the replace question. "
+                    "Nothing was made or replaced. Your choices stay "
+                    "in the dialog if you open it again before closing "
+                    "Studio.")
+                return self.render()
+            break
         source = Path(picked)
 
         def on_ok(result):
@@ -4665,9 +4886,14 @@ class StudioWindow(QMainWindow):
             return
         if not self.layout:
             r = inspect_png(picked[0])
+            ignored = len(picked) - 1
             self.png_note = (f"{Path(picked[0]).name}: {r.reason}. Inspected "
                              "only: choose a card folder first so Studio knows "
-                             "the library a plan may write to. Nothing was copied.")
+                             "the library a plan may write to. Nothing was copied."
+                             + (f" The other {ignored} PNG file"
+                                f"{'s were' if ignored != 1 else ' was'} "
+                                "not inspected."
+                                if ignored > 0 else ""))
             return self.render()
         self._plan(lambda: plan_graffiti_import(self.layout, picked, self.shelf),
                    "graffiti")
@@ -5031,8 +5257,20 @@ class StudioWindow(QMainWindow):
                 "Studio can see now.")], actionbar(
                 Btn("Back", icon="undo",
                     on_click=lambda: self.go("backups")))), rail
-        options = recovery_options(self.layout, self.recovery_id)
-        choice = options[self.recovery_action]
+        try:
+            options = recovery_options(self.layout, self.recovery_id)
+            choice = options[self.recovery_action]
+        except Exception as exc:
+            # Same protection as the assessment above (audit M10):
+            # a failure here is a page in words, not an escape from
+            # the page builder.
+            return sub, self._main([empty_box(
+                "Studio could not work out the choices for that change",
+                "The options could not be read: " + str(exc)
+                + ". Nothing was written. Go back to Backups and look "
+                  "at what Studio can see now.")], actionbar(
+                Btn("Back", icon="undo",
+                    on_click=lambda: self.go("backups")))), rail
         finish = self.recovery_action == "finish"
         rows = [L("<b>Nothing has been written yet.</b> "
                   + ("Finish the stopped change." if finish
@@ -5337,9 +5575,10 @@ class StudioWindow(QMainWindow):
              "it, converting is refused and nothing is written. "
              "Importing a finished ADX still works."),
             ("My song plays once, then silence",
-             "It was converted with Play once. Convert it again with Loop "
-             "the song, which is the default. Tracks shows Loops or Plays "
-             "once for every file on the card. The next track does not "
+             "It was converted with Play once, which is the default. "
+             "Convert it again and choose Loop the song if you want it "
+             "to loop. Tracks shows Loops or Plays once for every file "
+             "that checks out. The next track does not "
              "start on its own. " + LOOP_UNTESTED_NOTE),
             ("Can I play several songs back to back?",
              JOINED_TRACKS_GATED),
@@ -5458,6 +5697,20 @@ class _Preview(_Focusable):
 
 
 def main(argv=None) -> int:
+    try:
+        return _main_inner(argv)
+    except BaseException as exc:  # noqa: BLE001 - pre-window reporter (M9)
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        try:
+            from .startup_report import report_startup_failure
+            report_startup_failure(exc)
+        except Exception:
+            pass
+        return 1
+
+
+def _main_inner(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
     app.setWindowIcon(app_icon())
     app.setApplicationVersion(__version__)
