@@ -9,6 +9,15 @@ player asks, each hash-checked against the pins shipped in the package
 The library is on the PC under Documents by default and keeps the master;
 the card holds an active copy.
 """
+
+# The one application version, and the only place it is written.
+# The release workflow refuses a version that differs from this
+# (release.yml check job), build-windows.ps1 refuses the same
+# mismatch, and the app reports this string in About and to Qt
+# (setApplicationVersion). Bump it in the commit that prepares
+# a release; nothing else stamps or invents a version.
+__version__ = "0.1.3"
+
 from .adx import (AdxInfo, AdxResult, LoopInfo, is_listable_adx, read_loop,
                   verify_adx, with_loop)
 from .settings import (installed_record, load_settings,
