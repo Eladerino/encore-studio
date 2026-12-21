@@ -57,7 +57,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import (QByteArray, QEvent, QObject, QRectF, QSize, Qt,
+from PySide6.QtCore import (QByteArray, QEvent, QObject, QRectF, QSize, Qt, Slot,
                             QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics, QIcon, QLinearGradient, QPainter,
@@ -1257,6 +1257,25 @@ class _Worker(QObject):
             self.failed.emit(str(exc) or type(exc).__name__)
 
 
+class _Invoker(QObject):
+    """Runs a one-shot callback on this object's thread (the GUI
+    thread) when a worker signal arrives."""
+
+    def __init__(self, on_obj, on_str):
+        super().__init__()
+        self._on_obj = on_obj; self._on_str = on_str
+
+    @Slot(object)
+    def call_obj(self, arg):
+        if self._on_obj is not None:
+            self._on_obj(arg)
+
+    @Slot(str)
+    def call_str(self, arg):
+        if self._on_str is not None:
+            self._on_str(arg)
+
+
 class _ToolsDialog(QDialog):
     """The first-launch tools offer (plan Dec 19, 2026, section 5).
 
@@ -1593,6 +1612,10 @@ class StudioWindow(QMainWindow):
         self._pins_error = None
         self._tools_prompt_deferred = False
         self._own_copy_deferred = False
+        # Snapshot generation: bumped on every invalidation, so a
+        # result computed before a write but delivered after it can
+        # never repopulate a cache the write just cleared.
+        self._snapshot_gen = 0
         self._p_bar = None; self._p_text = None; self._p_cancel = None
         self.busy = False; self._work = {}; self._thread = None
         self._worker = None; self._close_refused = False
@@ -2070,6 +2093,7 @@ class StudioWindow(QMainWindow):
             if self._closing or not _still_alive(self):
                 return  # window torn down; drop the late completion
             self.busy = False
+            self._snapshot_gen += 1
             self._recovery_cache = None  # the write may have changed journals
             self._scan_cache = None  # and the per-layout scans (H2)
             self._tool_cache = None  # a write may have installed tools (H1)
@@ -2079,6 +2103,7 @@ class StudioWindow(QMainWindow):
             if self._closing or not _still_alive(self):
                 return  # window torn down; drop the late failure
             self.busy = False
+            self._snapshot_gen += 1
             self._recovery_cache = None  # the write may have changed journals
             self._scan_cache = None
             self._tool_cache = None
@@ -2308,6 +2333,26 @@ class StudioWindow(QMainWindow):
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
+    def _wire_gui(self, worker, thread, on_obj, on_str=None):
+        """Connect a snapshot worker's signals so the callbacks land
+        on the GUI thread (see _Invoker), and the thread quits when
+        the worker reports. The invoker is kept alive on the window
+        until the thread finishes."""
+        invoker = _Invoker(on_obj, on_str)
+        if not hasattr(self, "_invokers"):
+            self._invokers = []
+        self._invokers.append(invoker)
+        worker.finished.connect(invoker.call_obj)
+        if on_str is not None:
+            worker.failed.connect(invoker.call_str)
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(
+            lambda inv=invoker: (self._invokers.remove(inv)
+                                if inv in self._invokers else None))
+
     # ------------------------------------------- Phase 1 snapshots
     def _tool_state(self):
         """(known, statuses): the cached tool snapshot. known is
@@ -2324,6 +2369,7 @@ class StudioWindow(QMainWindow):
         if (self.busy or self._closing or self._tool_thread is not None
                 or self._tool_cache is not None):
             return
+        gen = self._snapshot_gen
         thread = QThread(self)
         worker = _Worker(lambda _emit: {
             name: studio_tools.find_tool(name)
@@ -2335,16 +2381,16 @@ class StudioWindow(QMainWindow):
             self._tool_thread = None; self._tool_worker = None
             if self._closing or not _still_alive(self):
                 return
+            if gen != self._snapshot_gen:
+                return  # computed before a write; drop it
             if statuses is not None:
                 self._tool_cache = statuses
+            if self.busy:
+                return
             if not isinstance(QApplication.focusWidget(), QLineEdit):
                 self.render()
 
-        worker.finished.connect(lambda st: settle(st))
-        worker.failed.connect(lambda _m: settle(None))
-        worker.finished.connect(thread.quit); worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        self._wire_gui(worker, thread, settle, lambda _m: settle(None))
         thread.start()
 
     def _ffmpeg_status(self):
@@ -2364,6 +2410,7 @@ class StudioWindow(QMainWindow):
         return ffmpeg_status(tool_status=statuses["ffmpeg"])
 
     def _invalidate_tools(self):
+        self._snapshot_gen += 1
         self._tool_cache = None
 
     def _scan_state(self):
@@ -2398,6 +2445,7 @@ class StudioWindow(QMainWindow):
         if cache is not None and cache["key"][0] is self.layout:
             return
         layout = self.layout
+        gen = self._snapshot_gen
 
         def compute(_emit):
             try:
@@ -2426,19 +2474,19 @@ class StudioWindow(QMainWindow):
             self._scan_thread = None; self._scan_worker = None
             if self._closing or not _still_alive(self):
                 return
+            if gen != self._snapshot_gen:
+                return  # computed before a write; drop it
             if result is not None:
                 fingerprint, data = result
                 self._scan_cache = {"key": (layout, fingerprint),
                                     "data": data}
                 self._fp_known = fingerprint
+            if self.busy:
+                return
             if not isinstance(QApplication.focusWidget(), QLineEdit):
                 self.render()
 
-        worker.finished.connect(lambda r: settle(r))
-        worker.failed.connect(lambda _m: settle(None))
-        worker.finished.connect(thread.quit); worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        self._wire_gui(worker, thread, settle, lambda _m: settle(None))
         thread.start()
 
     def _kick_fingerprint_check(self):
@@ -2449,6 +2497,7 @@ class StudioWindow(QMainWindow):
                 or self._fp_thread is not None or self._fp_known is None):
             return
         layout = self.layout
+        gen = self._snapshot_gen
         thread = QThread(self)
         worker = _Worker(lambda _emit: card_fingerprint(layout))
         self._fp_thread = thread; self._fp_worker = worker
@@ -2458,17 +2507,15 @@ class StudioWindow(QMainWindow):
             self._fp_thread = None; self._fp_worker = None
             if self._closing or not _still_alive(self):
                 return
+            if gen != self._snapshot_gen:
+                return
             if fingerprint is not None and fingerprint != self._fp_known:
                 self._fp_known = fingerprint
                 self._scan_cache = None
                 self._recovery_cache = None
                 self.render()
 
-        worker.finished.connect(lambda fp: settle(fp))
-        worker.failed.connect(lambda _m: settle(None))
-        worker.finished.connect(thread.quit); worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        self._wire_gui(worker, thread, settle, lambda _m: settle(None))
         thread.start()
 
     def _tabs(self):
@@ -2614,6 +2661,7 @@ class StudioWindow(QMainWindow):
             return self.render()
         game = self.layout.game_dir
         self._close_zip(); self.plan = None; self.repair = None; self.queue = {}
+        self._snapshot_gen += 1
         self._scan_cache = None; self._recovery_cache = None
         self._fp_known = None
         try:
