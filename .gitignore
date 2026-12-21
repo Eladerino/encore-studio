@@ -5,3 +5,7 @@ dist/
 *.spec.bak
 .venv/
 venv/
+# Generated at build time by the scripts in packaging/
+packaging/encore-studio.ico
+packaging/version_info.txt
+packaging/build-pins.txt
