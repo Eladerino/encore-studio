@@ -77,6 +77,23 @@ jobs:
           fi
           echo "Version $VERSION, publish $PUBLISH, ref $REF" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check the version matches the app version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          app_version=$(python3 - <<'PYEOF'
+          import re
+          from pathlib import Path
+          text = Path("src/encore_studio/__init__.py").read_text(encoding="utf-8")
+          m = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.M)
+          print(m.group(1) if m else "")
+          PYEOF
+          )
+          if [[ "$app_version" != "$VERSION" ]]; then
+            echo "::error::Version '$VERSION' does not match __version__ '$app_version' in src/encore_studio/__init__.py. Bump __version__ to the version being released, or run the workflow with the matching version."; exit 1
+          fi
+          echo "App __version__ matches the release version: $app_version" >> "$GITHUB_STEP_SUMMARY"
+
   tests:
     name: Tests
     needs: check

@@ -54,6 +54,18 @@ Write-Host "Gates this script cannot check stay on docs/RELEASE-CHECKLIST.md:"
 Write-Host "  FFmpeg supply, looping encoder,"
 Write-Host "  hardware flights, real card test, the owner's go."
 
+# The build version and the app version are one string: refuse to
+# build a version the app does not claim in __init__.py. The release
+# workflow checks the same thing before it gets here.
+$InitPy = Join-Path $Root "src\encore_studio\__init__.py"
+$AppVersion = $null
+foreach ($Line in Get-Content $InitPy) {
+    if ($Line -match '^\s*__version__\s*=\s*"([^"]+)"') { $AppVersion = $Matches[1]; break }
+}
+if ($AppVersion -ne $Version) {
+    throw "version mismatch: -Version $Version but __version__ in src\encore_studio\__init__.py is '$AppVersion'. Bump __version__ to the version being built, or pass the matching -Version."
+}
+
 # 1. Interpreter and tools, present already or stop. No pip, ever.
 Invoke-Py @("-c", "import sys; print('Python', sys.version)")
 Invoke-Py @("-c", "import PySide6; print('PySide6', PySide6.__version__)")

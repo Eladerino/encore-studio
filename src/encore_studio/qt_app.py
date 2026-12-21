@@ -54,7 +54,7 @@ import random
 import shutil
 import sys
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import (QByteArray, QEvent, QObject, QRectF, QSize, Qt,
@@ -103,6 +103,7 @@ from .transactions import (apply_missing_folder_repair, apply_plan,
                            prepare_zip_track_import, recovery_options,
                            save_backup_status, source_problem,
                            transaction_history)
+from . import __version__
 
 # ------------------------------------------------------------------ tokens
 INK = QColor("#0c0c12"); W = QColor("#f8f8f2"); DIM = QColor("#b9bdcc")
@@ -1217,6 +1218,21 @@ def _still_alive(obj):
         return True
 
 
+def _log_line(text):
+    """One line in Studio's own log (studio.log in the settings
+    folder), so a swallowed failure can still be diagnosed later.
+    Best effort by design: logging must never break the thing it is
+    reporting on, so every failure here is dropped."""
+    try:
+        folder = studio_settings.settings_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(folder / "studio.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {text}\n")
+    except Exception:
+        pass
+
+
 class _Worker(QObject):
     """One real core call off the GUI thread. Progress crosses back as a
     Qt signal, so the core callback never touches a widget: the worker
@@ -1551,6 +1567,9 @@ class StudioWindow(QMainWindow):
         self.join_fade = "4.0"; self.join_loop = True
         self.done_title = "WRITTEN"; self.done_undo = True
         self._needs_attention = False
+        self._recovery_cache = None  # (layout, known, items) or None
+        self._recovery_thread = None  # background recovery check
+        self._recovery_worker = None
         self._p_bar = None; self._p_text = None; self._p_cancel = None
         self.busy = False; self._work = {}; self._thread = None
         self._worker = None; self._close_refused = False
@@ -1692,6 +1711,12 @@ class StudioWindow(QMainWindow):
             # delivery is queued to this thread, which is about to
             # block in wait() and would never deliver it.
             thread.quit(); thread.wait()
+        recovery = self._recovery_thread
+        if recovery is not None and recovery.isRunning():
+            # The background recovery check gets the same treatment:
+            # its late result drops via _closing, and its QThread
+            # must not be destroyed while still running.
+            recovery.quit(); recovery.wait()
         self._close_zip()
         super().closeEvent(e)
 
@@ -1731,8 +1756,9 @@ class StudioWindow(QMainWindow):
                 studio_settings.mark_setup_prompt_seen()
                 return
             _ToolsDialog(self, statuses).exec()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_line("tools setup prompt did not run: "
+                      + (str(exc) or type(exc).__name__))
 
     def _install_tools(self, names):
         names = [n for n in names if not studio_tools.find_tool(n).ok]
@@ -1938,12 +1964,16 @@ class StudioWindow(QMainWindow):
         def done(result):
             if self._closing or not _still_alive(self):
                 return  # window torn down; drop the late completion
-            self.busy = False; on_ok(result)
+            self.busy = False
+            self._recovery_cache = None  # the write may have changed journals
+            on_ok(result)
 
         def failed(message):
             if self._closing or not _still_alive(self):
                 return  # window torn down; drop the late failure
-            self.busy = False; self.page = error_page
+            self.busy = False
+            self._recovery_cache = None  # the write may have changed journals
+            self.page = error_page
             self.error = message; self.render()
 
         self._worker.finished.connect(done)
@@ -2094,6 +2124,66 @@ class StudioWindow(QMainWindow):
         b.addWidget(holder, 0, Qt.AlignmentFlag.AlignBottom)
         return w
 
+    def _recovery_state(self):
+        """The cached recovery assessment for the current layout, as
+        (known, items). known is False when this layout has not been
+        checked yet, or its check failed; callers fail closed on
+        False, because a card Studio cannot read is exactly when the
+        Backups badge matters most (row 501, Dec 21, 2026)."""
+        if self.layout is None:
+            return True, []
+        cache = self._recovery_cache
+        if cache is not None and cache[0] is self.layout:
+            return cache[1], cache[2]
+        return False, None
+
+    def _kick_recovery_check(self):
+        """Run assess_recovery off the GUI thread, once per layout.
+
+        The assessment opens journals, fingerprints the card and
+        rehashes targets; on a slow card it stalls for as long as
+        that takes, so it never runs inside a render. Kicked from
+        _tabs when a render finds no cached result for the layout;
+        the result is cached per layout and the cache is invalidated
+        after each write (see _start_work), so later renders only
+        read the cache. A failed check is cached too: it is not
+        retried on every render, and it fails closed until the
+        layout changes or a write lands."""
+        if (self.layout is None or self.busy or self._closing
+                or self._recovery_thread is not None):
+            return
+        cache = self._recovery_cache
+        if cache is not None and cache[0] is self.layout:
+            return  # already checked for this layout, pass or fail
+        layout = self.layout
+        thread = QThread(self)
+        worker = _Worker(lambda _emit: assess_recovery(layout))
+        self._recovery_thread = thread
+        self._recovery_worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def settle(known, items):
+            self._recovery_thread = None
+            self._recovery_worker = None
+            if self._closing or not _still_alive(self):
+                return  # window torn down; drop the late result
+            self._recovery_cache = (layout, known, items)
+            self._needs_attention = bool(items) if known else True
+            # Repaint so the badge lands, unless the player is
+            # typing: a render rebuilds the window, and the next
+            # natural render picks the badge up in that case.
+            if not isinstance(QApplication.focusWidget(), QLineEdit):
+                self.render()
+
+        worker.finished.connect(lambda items: settle(True, list(items)))
+        worker.failed.connect(lambda _msg: settle(False, None))
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
     def _tabs(self):
         w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
         active = {"card": "card", "tracks": "tracks", "convert": "tracks",
@@ -2106,11 +2196,17 @@ class StudioWindow(QMainWindow):
         needs = self._needs_attention if self.busy else False
         if self.layout and not self.busy:
             # Never while a worker writes: assessing mid-journal races
-            # the write and can read a torn record as damage.
-            try:
-                needs = bool(assess_recovery(self.layout))
-            except Exception:
-                needs = False
+            # the write and can read a torn record as damage. The
+            # assessment never runs on this thread either (see
+            # _kick_recovery_check): a render only reads the cache,
+            # and a layout that is unchecked, or whose check failed,
+            # fails closed and shows the badge.
+            known, items = self._recovery_state()
+            if known:
+                needs = bool(items)
+            else:
+                needs = True
+                self._kick_recovery_check()
         self._needs_attention = needs
         for key, text, mini in (("card", "Card", None), ("tracks", "Tracks", None),
                                 ("graffiti", "Mods", "UNTESTED"),
@@ -2597,10 +2693,20 @@ class StudioWindow(QMainWindow):
             rows.append(banner("red", "Card changes are paused",
                                self.layout.staging_refusal))
         elif self._needs_attention:
-            rows.append(banner("red", "A change stopped partway",
-                               "Card changes are paused until you look at "
-                               "Backups. Studio has written nothing on its "
-                               "own, and it will not guess."))
+            known, _items = self._recovery_state()
+            if known:
+                rows.append(banner("red", "A change stopped partway",
+                                   "Card changes are paused until you look at "
+                                   "Backups. Studio has written nothing on its "
+                                   "own, and it will not guess."))
+            else:
+                rows.append(banner(
+                    "red",
+                    "Studio could not check this card's change records",
+                    "The recovery check has not finished, or the card "
+                    "could not be read. Studio has written nothing on "
+                    "its own, and it will not guess. Backups shows "
+                    "what Studio can see."))
         if count > MAX_ACTIVE_TRACKS:
             rows.append(banner(
                 "red", f"{count} tracks on the card, Encore lists "
@@ -4436,7 +4542,13 @@ class StudioWindow(QMainWindow):
         try:
             stopped = assess_recovery(self.layout)
         except Exception as exc:
-            stopped = []; self.error = str(exc)
+            stopped = []
+            rows.append(banner(
+                "red",
+                "Studio could not check this card's change records",
+                "The change records could not be read, so the stopped "
+                "changes below may be incomplete: "
+                + (str(exc) or type(exc).__name__)))
         rows += self._stopped_rows(stopped)
         rows.append(section("Change copies on this PC",
                             f"{human_bytes(history.backups_total_bytes)} in all"))
@@ -4642,17 +4754,18 @@ class StudioWindow(QMainWindow):
         entries = self._entries() if self.layout else []
         count = sum(1 for e in entries if e.active_path is not None
                     and is_listable_adx(e.active_path))
-        stopped = 0
         if self.layout:
-            try:
-                stopped = len(assess_recovery(self.layout))
-            except Exception:
-                stopped = 0
+            known, items = self._recovery_state()
+            stopped_text = (f"Stopped changes: {len(items)}" if known
+                            else "Stopped changes: could not check this "
+                                 "card's change records")
+        else:
+            stopped_text = "Stopped changes: 0"
         help_text = "\n".join([
-            f"Encore Studio (no version claimed) · {sys.platform}",
+            f"Encore Studio {__version__} · {sys.platform}",
             "Card: " + ("chosen" if self.layout else "none chosen"),
             f"Tracks on card: {count} of {MAX_ACTIVE_TRACKS} · library entries: {len(entries)}",
-            f"Stopped changes: {stopped}",
+            stopped_text,
             f"Fonts: {FONT_VERDICT}",
             f"High contrast: {HC_VERDICT}"])
         right = QWidget(); rb = vbox(right, spacing=7)
@@ -4935,6 +5048,7 @@ class _Preview(_Focusable):
 def main(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
     app.setWindowIcon(app_icon())
+    app.setApplicationVersion(__version__)
     if high_contrast_requested(app.arguments()[1:]):
         apply_high_contrast(app.palette(), app.font().family())
     args = [a for a in app.arguments()[1:] if not a.startswith("-")]
