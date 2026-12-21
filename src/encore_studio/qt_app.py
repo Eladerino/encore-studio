@@ -53,9 +53,9 @@ from pathlib import Path
 from PySide6.QtCore import (QByteArray, QObject, QRectF, QSize, Qt, QThread,
                             QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
-                           QFontMetrics, QLinearGradient, QPainter, QPalette,
-                           QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
-                           QKeySequence, QCursor)
+                           QFontMetrics, QIcon, QLinearGradient, QPainter,
+                           QPalette, QPainterPath, QPen, QPixmap, QPolygonF,
+                           QShortcut, QKeySequence, QCursor)
 from PySide6.QtCore import QPointF
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog,
@@ -311,6 +311,17 @@ def svg_pm(path, width, height):
         p.end()
     pm.setDevicePixelRatio(2)
     return pm
+
+
+def app_icon() -> QIcon:
+    """The Encore icon as a multi-size QIcon, rendered from the bundled
+    SVG. Set on the QApplication in main() so every window and dialog
+    (including the first-launch tools prompt) inherits it instead of
+    Qt's generic default."""
+    icon = QIcon()
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(svg_pm(ASSETS / "encore-icon.svg", size, size))
+    return icon
 
 
 def grad(x0, y0, x1, y1, a, b):
@@ -4614,6 +4625,7 @@ class _Preview(_Focusable):
 
 def main(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
+    app.setWindowIcon(app_icon())
     if high_contrast_requested(app.arguments()[1:]):
         apply_high_contrast(app.palette(), app.font().family())
     args = [a for a in app.arguments()[1:] if not a.startswith("-")]
