@@ -517,7 +517,7 @@ class Btn(_Button):
             self.setAccessibleDescription(desc); self.setToolTip(desc)
         self.setProperty("focus_id", focus_id or f"btn:{text}")
         if on_click:
-            self.clicked.connect(on_click)
+            self.clicked.connect(lambda _checked=False, f=on_click: f())
 
     def _font(self):
         return F(11.5 if self.small else 13, 900, italic=True, ls=.06)
@@ -596,7 +596,7 @@ class TabBtn(_Button):
         self.setAccessibleName(", ".join(said))
         self.setProperty("focus_id", f"tab:{text}")
         if on_click:
-            self.clicked.connect(on_click)
+            self.clicked.connect(lambda _checked=False, f=on_click: f())
 
     def sizeHint(self):
         w = QFontMetrics(F(15, 900, True, .08)).horizontalAdvance(self.text()) + 54
@@ -863,7 +863,7 @@ class Toggle(_Button):
             self.setAccessibleDescription(desc)
         self.setProperty("focus_id", f"toggle:{label}")
         if on_click:
-            self.clicked.connect(on_click)
+            self.clicked.connect(lambda _checked=False, f=on_click: f())
 
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -888,7 +888,7 @@ class RadioCard(_Button):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         if on_click:
-            self.clicked.connect(on_click)
+            self.clicked.connect(lambda _checked=False, f=on_click: f())
 
     def sizeHint(self):
         return self.layout().sizeHint() if self.layout() else super().sizeHint()
@@ -922,7 +922,8 @@ class SkewChip(_Button):
                                        ", done" if done else ""))
         self.setProperty("focus_id", focus_id or f"chip:{text}")
         if on_click:
-            self.clicked.connect(on_click); self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.clicked.connect(lambda _checked=False, f=on_click: f())
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:  # a label or step marker is not a control; keep it out of Tab
             self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
