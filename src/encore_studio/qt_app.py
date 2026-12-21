@@ -1195,13 +1195,16 @@ class _Worker(QObject):
     failed = Signal(str)
     progress = Signal(object)
 
-    def __init__(self, fn, wants_progress=False):
-        super().__init__(); self._fn = fn; self._wants = wants_progress
+    def __init__(self, fn):
+        super().__init__(); self._fn = fn
 
     def run(self):
+        # One contract for every caller: the work function always
+        # receives the emit callable, whether or not it reports
+        # progress. A callable that takes no emit broke two shipped
+        # buttons before this was made uniform (audit C1, Dec 21, 2026).
         try:
-            self.finished.emit(self._fn(self.progress.emit)
-                               if self._wants else self._fn())
+            self.finished.emit(self._fn(self.progress.emit))
         except Exception as exc:  # reported in words on the GUI thread
             self.failed.emit(str(exc) or type(exc).__name__)
 
@@ -1613,9 +1616,11 @@ class StudioWindow(QMainWindow):
                          "observed files prove the exact state.",
                     progress_kind=None, progress_total=0, cancel_event=None,
                     cancel_text=None):
-        # progress_kind "steps": fn(emit), emit((phase, done, total)) from
-        # the core callback. "fraction": emit(0..1) from FFmpeg. None: the
-        # core call reports no counts and the bar stays indeterminate.
+        # Every fn takes emit (the one _Worker contract). progress_kind
+        # only says how the bar reads the payloads: "steps" means
+        # emit((phase, done, total)) from the core callback, "fraction"
+        # means emit(0..1) from FFmpeg, None means the core call reports
+        # no counts and the bar stays indeterminate.
         if self.busy:
             return  # one worker, ever; a second start races the write
         self.busy = True; self._close_refused = False; self.error = ""
@@ -1627,7 +1632,7 @@ class StudioWindow(QMainWindow):
                       "cancel_text": cancel_text}
         self.page = "working"; self.render()
         self._thread = QThread(self)
-        self._worker = _Worker(fn, wants_progress=progress_kind is not None)
+        self._worker = _Worker(fn)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._on_progress)
@@ -2755,7 +2760,8 @@ class StudioWindow(QMainWindow):
                 self.repair = None; self.go("done")
             return self._start_work(
                 "Creating the folder",
-                lambda: apply_missing_folder_repair(layout, repair), on_ok,
+                lambda _emit: apply_missing_folder_repair(layout, repair),
+                on_ok,
                 self.plan_back, ["Choose", "Review", "Working", "Done"])
 
         def on_ok(result):
@@ -2773,7 +2779,8 @@ class StudioWindow(QMainWindow):
             # apply_undo_plan reports no step counts, so no counts are shown.
             return self._start_work(
                 "Undoing the latest change",
-                lambda: apply_undo_plan(layout, plan), on_ok, self.plan_back,
+                lambda _emit: apply_undo_plan(layout, plan), on_ok,
+                self.plan_back,
                 ["Choose", "Review", "Working", "Done"])
 
         def run(emit):
@@ -3892,7 +3899,8 @@ class StudioWindow(QMainWindow):
         self.plan_back = "backups"
         layout = self.layout
         self._start_work("Copying your saves",
-                         lambda: copy_saves(layout, "Copied on request"),
+                         lambda _emit: copy_saves(layout,
+                                                  "Copied on request"),
                          on_ok, "backups", ["Copy", "Done"],
                          warn_title="Leave the card in",
                          warn="Studio reads your saves and writes only to "
@@ -4232,7 +4240,7 @@ class StudioWindow(QMainWindow):
         self.plan_back = "backups"
         self._start_work("Finishing the change" if action == "finish"
                          else "Putting it back how it was",
-                         lambda: apply_recovery(layout, txid, action),
+                         lambda _emit: apply_recovery(layout, txid, action),
                          on_ok, "backups",
                          ["Choose", "Review", "Working", "Done"])
 
@@ -4248,7 +4256,7 @@ class StudioWindow(QMainWindow):
 
         self.plan_back = "backups"
         self._start_work("Copying the record",
-                         lambda: copy_recovery_evidence(layout, txid),
+                         lambda _emit: copy_recovery_evidence(layout, txid),
                          on_ok, "backups",
                          ["Choose", "Review", "Working", "Done"],
                          warn_title="The card is not being touched",
