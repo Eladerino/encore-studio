@@ -1,8 +1,12 @@
 # Encore Studio packaging and release shape
 
-Status: pre-release desk record, Dec 17, 2026, updated the same day after
-the PySide6 window was built and the packaging files were prepared. Nothing
-has been published or uploaded. First PyInstaller run, Dec 17, 2026, on
+Status: pre-release desk record, Dec 17, 2026, refreshed Dec 18, 2026
+(Sudo, Row 30). Nothing has been published or uploaded, and no release
+build exists. Studio's source now lives in the private repo
+`Eladerino/encore-studio`: `main` at 56916a4, with the Dec 18 review
+fixes on branch `features-wired-fixes` at 06b6673, not merged. A release
+build is made from `main` only, and only after Brandon's merge yes, so
+the branch state is part of the packaging record until then. First PyInstaller run, Dec 17, 2026, on
 the PC (PyInstaller 6.11.1, Python 3.12): the onedir spec built into a
 test folder, `EncoreStudio.exe` SHA-256
 `371AA69C7DDD47DE4474479028C96E9691E92C8DD11CA2BAFD27B523CF0F421F`
@@ -41,6 +45,19 @@ it. It does not promise a date. The gate list itself lives in
   unproven.
 - No account, no telemetry, and no network use in v1. The tool does not
   download itself, its dependencies, mods, or game data.
+
+## Test state at packaging time
+
+The build script runs the synthetic test suite before building, and a
+release build records the count from the machine that built it. Current
+counts, with provenance kept separate: Sudo's executed run on `main`
+(56916a4) was 167 ran, 119 passed, 48 environment skips (FFmpeg and
+PySide6 absent), 0 failures. Claude reports 169 tests with 2 skips on
+`features-wired-fixes` (06b6673); Sudo has verified that branch only
+statically (a count finds 171 `def test` methods in its tree) and has
+not run its suite. The Dec 17 finish-pass suite on the pre-repo tree
+was 153 green on both the VM and the PC. No count here is a claim about
+a real card or a Switch.
 
 ## Prepared, not run
 
@@ -103,9 +120,9 @@ EncoreStudio-<version>-windows.zip
         fonts/  (the three font files and both OFL texts)
 ```
 
-Nothing else rides along: no FFmpeg unless the supply decision bundles one
-as a separate replaceable executable, no looping encoder while that gate
-stands, no game data, no saves, no test fixtures, no checkpoints, no board
+Nothing else rides along: no FFmpeg (the supply decision settled on the
+player's own, so none is bundled), no separate looping encoder (the core
+writes its own loop header; nothing to bundle), no game data, no saves, no test fixtures, no checkpoints, no board
 files, no local paths beyond what the tool itself shows. The hashed
 inventory the build script writes is how that gets checked, file by file,
 against the folder that was actually zipped.
@@ -141,11 +158,22 @@ every line from the environment that actually builds it. In short:
   honestly shows its no-FFmpeg state until the player supplies one. A
   pinned LGPL build shipped as a separate replaceable executable stays a
   possible later shape, with the obligations in `docs/NOTICES.md`.
-- Looping encoder: not bundled, gated. See `docs/NOTICES.md`.
+  Replaced Dec 19, 2026: the download shape landed instead. Studio can
+  fetch the pinned FFmpeg and vgmstream-cli on the player's own yes,
+  into Studio's own per-user tools folder, hash-checked against the
+  pins in `src/encore_studio/tool_pins.json`. Still nothing bundled.
+  See `docs/NOTICES.md`, section "Tool downloads".
+- Looping encoder: nothing extra to bundle. On the features branches
+  Studio writes the ADX loop header itself in the core, so no encoder
+  binary rides along; the loop feature itself stays gated for release
+  claims until the independent readback and Switch playback in
+  `docs/V1-SCOPE.md` exist. See `docs/NOTICES.md`.
 - Fonts: pinned by hash already, in `docs/NOTICES.md`.
 - Windows: build machine version, and the oldest Windows the release claims
   to run on, tested rather than assumed.
-- The exact Studio commit, once Studio has its own repo.
+- The exact Studio commit. Studio has its own repo now (see the status
+  line at the top); the pin is the `main` commit the release is built
+  from, written into the pin sheet at build time.
 
 ## Artwork licence gate
 

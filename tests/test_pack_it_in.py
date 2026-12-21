@@ -236,6 +236,16 @@ class Recovery(Base):
         self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
         self.assertTrue(transaction_history(self.layout).entries[0].undoable)
 
+    def test_recovery_copies_saves_first(self):
+        from encore_studio.saves import list_save_copies
+        result = self.part_done_install()
+        before = len(list_save_copies(self.layout))
+        apply_recovery(self.layout, result.id, "finish")
+        copies = list_save_copies(self.layout)
+        self.assertEqual(len(copies), before + 1)
+        self.assertTrue(any(c.reason.startswith("Before recovery (finish)")
+                            for c in copies))
+
     def test_rollback_part_done_keeps_safety_copy(self):
         result = self.part_done_install()
         self.assertTrue(recovery_options(self.layout, result.id)["rollback"]["available"])
@@ -338,7 +348,7 @@ class ZipGraffitiManifest(Base):
         self.assertTrue(entries["piece.png"].ok)
         self.assertEqual(entries["piece.png"].info.width, 40)
         self.assertFalse(entries["broken.png"].ok or entries["notes.txt"].ok)
-        self.assertIn("will not guess", shelves[-1].note)
+        self.assertIn("has not been checked on a Switch yet", shelves[-1].note)
         self.assertEqual(tree_snapshot(self.root), before)
 
     def test_manifest_summary_states_and_unpack_note(self):
@@ -389,14 +399,15 @@ class UglyAndConverter(Base):
         old = detect_layout(old_root, library_base=self.base / "lib3")
         self.assertFalse(plan_install_tracks(
             old, [self.incoming("New.adx")]).ok)
-        self.assertEqual(save_backup_status(self.layout)["state"], "no_saves")
+        # options.txt is on every card and is part of the save set.
+        self.assertEqual(save_backup_status(self.layout)["state"], "ready")
         self.assertEqual(save_backup_status()["state"], "no_card")
 
     def test_ffmpeg_missing_state(self):
         with mock.patch.object(converter, "find_ffmpeg", return_value=None):
             status = ffmpeg_status()
             self.assertFalse(status.available or status.looping_available)
-            self.assertIn("does not download", status.detail)
+            self.assertIn("does not bundle", status.detail)
 
     @unittest.skipUnless(has_ffmpeg(), "ffmpeg not on PATH")
     def test_convert_progress_cancel_and_no_partial(self):

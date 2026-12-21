@@ -32,11 +32,14 @@ class GatedRefusal(Refusal):
 # Joined tracks, Dec 18, 2026: built. Studio renders the chosen songs
 # into one crossfaded ADX (converter.render_joined_track), capped at 30
 # minutes until a long one has been played on a Switch.
+# Joined tracks stay switched off in the app until a console run proves
+# how long a joined track can safely be (the accepted v1 cut). The join
+# code stays in the core for that run; only the app's way in is closed.
+JOINED_TRACKS_ENABLED = False
 JOINED_TRACKS_GATED = (
-    "Joined tracks are made with Join songs on the Tracks page: Studio "
-    "crossfades the songs you pick into one track, up to 30 minutes, which "
-    "shows as one entry in Encore's menu with no skip inside it. Long "
-    "joined tracks have not been played on a Switch yet.")
+    "Join songs is switched off for now. It crossfades several songs into "
+    "one track, and it opens once a joined track has been played on a "
+    "Switch and a safe length is known. Until then, add songs one by one.")
 JOINED_TRACKS_NOTE = JOINED_TRACKS_GATED
 
 # About text only. There is no updater in the core: no download, no

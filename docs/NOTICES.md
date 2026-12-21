@@ -50,8 +50,8 @@ The licence boundary, written out (audit completed Dec 17, 2026):
 ## Bundled fonts, in the tree today
 
 Two faces, bundled Dec 17, 2026 from the official google/fonts repository,
-loaded by the app from its own assets folder. The app downloads nothing and
-contacts no font service. Both are SIL Open Font License 1.1, and both full
+loaded by the app from its own assets folder. The app downloads no fonts
+and contacts no font service. Both are SIL Open Font License 1.1, and both full
 licence texts sit beside the font files and travel in any zip, in the assets
 tree and again in the top-level `licences/` folder.
 
@@ -101,6 +101,51 @@ exact version and commit, the exact build configuration, proof that
 the build is LGPL and not nonfree, the full licence texts for FFmpeg
 and everything statically included, the exact corresponding source
 beside the release, and the binary hash. Nothing in v1 does this.
+
+That Dec 17 supply call was replaced on Dec 19, 2026; see the next
+section. The record above stands as the history of the call.
+
+## Tool downloads: FFmpeg and vgmstream-cli (Dec 19, 2026)
+
+Studio still bundles neither tool. Since Dec 19, 2026 it can download
+each one, only when the player asks (the first-launch prompt or
+Settings > Tools), from the project's own release, into the player's
+own per-user folder (`%LOCALAPPDATA%\Encore Studio\tools` on Windows).
+Nothing is installed system-wide, no PATH or registry edits, no admin.
+Studio does not redistribute either tool: it fetches a copy for the
+player, on the player's machine, at the player's request.
+
+Each download is pinned in `src/encore_studio/tool_pins.json` (asset,
+size and SHA-256) and the checksum is verified before the zip is
+opened. The pins are two-party: one side picks and downloads the
+release and posts the pin values, the other side downloads the same
+asset separately and confirms size and SHA-256 before the branch is
+pushed. The pinned copies:
+
+- FFmpeg `n8.1.4-43-gfc652537fd`, static win64 LGPL build of the 8.1
+  release branch, from the BtbN/FFmpeg-Builds release
+  `autobuild-2026-12-18-12-47` (the Windows builds ffmpeg.org's
+  download page links to; BtbN publishes dated autobuild releases
+  rather than version-tagged ones, and this asset is the
+  numbered-branch build from that dated release, not the master
+  build). Asset `ffmpeg-n8.1.4-43-gfc652537fd-win64-lgpl-8.1.zip`,
+  170,559,970 bytes, SHA-256
+  `fa36f40b5a98ebe2ad825949600eede70ea70045f95dc0f5c389171b14400030`,
+  verified against that release's own `checksums.sha256`. Licence:
+  GNU Lesser General Public License, version 3, as the build's own
+  `LICENSE.txt` states it; that file is kept beside the installed
+  executable.
+- vgmstream-cli `r2168`, from the vgmstream/vgmstream release `r2168`.
+  Asset `vgmstream-win64.zip`, 4,574,355 bytes, SHA-256
+  `692d45070852a35c1fa42726aa3c9de528e44eec925d37d99b1074256b99a229`.
+  That release publishes no checksum file, so the hash is Studio's own
+  record of the download. Licence: the permissive licence stated in
+  the release's own `COPYING` file, which is kept beside the
+  installed executable.
+
+vgmstream-cli is used for one thing: reading a looped track back after
+conversion and comparing its loop points with what Studio wrote. A
+mismatch refuses the file.
 
 ## Looping ADX encoder candidates: not shipped yet
 
@@ -176,6 +221,21 @@ on Linux. A version that happened to be installed is not a pin.
 
 To pin at build, before any public zip: `packaging/build-pins.example.txt`
 is the sheet, and `docs/RELEASE-CHECKLIST.md` is the gate.
+
+## JSRF modding formats (no code used)
+
+Mod packs (`src/encore_studio/mods.py`) write files in formats the JSRF
+modding community documented. Studio's code is its own, written from the
+format descriptions, and copies no code from these projects:
+
+- neodoso's JSRF graffiti and texture tools (GPL-3.0): the graffiti texture
+  (DXT3 with the DDS header removed) and TGA preview pairing, the `Mark/TEX`
+  folder, and the slot naming and size families.
+- chrisderwahre's JSRF music work (MIT): stock songs as ADX under
+  `Media/Z_ADX/BGM`.
+
+The PNG reader, DXT3 encoder and TGA writer are new code under Studio's
+GPL-3.0-only licence.
 
 ## ADX, CRI, and game data
 

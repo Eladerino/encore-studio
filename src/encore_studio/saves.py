@@ -1,19 +1,21 @@
 """Save copies: JSRF Encore's saves, copied to the PC before every change.
 
-Where the saves are, from JSRF Encore's own Switch code
-(port/switch/jsrf_switch.c and its README, Dec 18, 2026): the game keeps
-its save files in the game folder, under UDATA, as an Xbox does, so on
-the card that is switch/jsrf-encore/game/UDATA. Encore's settings are
-the one file switch/jsrf-encore/settings. The save/ folder beside them
-holds only engine scratch (disk images Encore empties at every start,
-and a shader cache), so it is not copied.
+Where the saves are, from JSRF Encore's own Switch code at the v0.6.0
+freeze (port/switch/jsrf_switch.c and src/kernel/kernel_path.c): the
+title folder switch/jsrf-encore holds settings and options.txt; the
+game's own save drives map into the save/ folder, T: to save/TitleData
+and U: to save/UserData; and game/UDATA in the game folder is kept too.
+Those five are the save-bearing set, and Studio copies all of them. The
+rest of save/ (Cache, SystemData and the partition images Encore empties
+at every start) is engine scratch, so it is not copied.
 
-Studio reads only UDATA and the settings file here. It copies them whole
-to the PC library under save-copies/, with a SHA-256 manifest, and reads
-every copy back before it calls the copy done. A copy is made before
-every change Studio makes to the card, and on request. Studio never
-writes saves back to the card: putting a copy back is a step the player
-does by hand, with the steps shown in the app.
+Studio copies the save-bearing set whole to the PC library under
+save-copies/, keeping the card's own relative paths, with a SHA-256
+manifest, and reads every copy back before it calls the copy done. A
+copy is made before every change Studio makes to the card, including
+recovery, and on request. Studio never writes saves back to the card:
+putting a copy back is a step the player does by hand, with the steps
+shown in the app.
 """
 from __future__ import annotations
 
@@ -31,6 +33,9 @@ from .detection import Layout
 SAVE_COPIES = "save-copies"
 UDATA = "UDATA"
 SETTINGS = "settings"
+OPTIONS = "options.txt"
+SAVE_DIR = "save"
+SAVE_DRIVES = ("TitleData", "UserData")
 MAX_SAVE_BYTES = 512 * 1024 * 1024
 MAX_SAVE_FILES = 20000
 MANIFEST = "save-copy.json"
@@ -58,16 +63,29 @@ def _child(folder: Path, name: str) -> Path | None:
     return None
 
 
-def save_sources(layout: Layout) -> tuple[Path | None, Path | None]:
-    """(UDATA folder, settings file), each None when it is not there."""
-    game = layout.game_data_dir
-    udata = _child(game, UDATA) if game.is_dir() else None
-    if udata is not None and (udata.is_symlink() or not udata.is_dir()):
-        udata = None
-    settings = _child(layout.game_dir, SETTINGS)
-    if settings is not None and (settings.is_symlink() or not settings.is_file()):
-        settings = None
-    return udata, settings
+def save_sources(layout: Layout) -> list[tuple[str, Path]]:
+    """The save-bearing items present on the card, as (card-relative
+    name, path) pairs in a fixed order. Folders: game/UDATA,
+    save/TitleData, save/UserData. Files: settings, options.txt. An
+    item that is missing, or is a link, is left out."""
+    found: list[tuple[str, Path]] = []
+
+    def folder(parent: Path | None, name: str, rel: str) -> None:
+        if parent is None or not parent.is_dir() or parent.is_symlink():
+            return
+        p = _child(parent, name)
+        if p is not None and not p.is_symlink() and p.is_dir():
+            found.append((rel, p))
+
+    folder(layout.game_data_dir, UDATA, f"game/{UDATA}")
+    save = _child(layout.game_dir, SAVE_DIR)
+    for drive in SAVE_DRIVES:
+        folder(save, drive, f"{SAVE_DIR}/{drive}")
+    for name in (SETTINGS, OPTIONS):
+        p = _child(layout.game_dir, name)
+        if p is not None and not p.is_symlink() and p.is_file():
+            found.append((name, p))
+    return found
 
 
 def _walk(udata: Path) -> list[Path]:
@@ -87,25 +105,37 @@ def _walk(udata: Path) -> list[Path]:
                               code="save_link")
             files.append(p)
             if len(files) > MAX_SAVE_FILES:
-                raise Refusal("There are far more files in UDATA than saves "
-                              "need, so Studio stopped before copying. "
+                raise Refusal("There are far more files in your saves than "
+                              "saves need, so Studio stopped before copying. "
                               "Nothing was changed.", code="save_too_many")
     return sorted(files)
 
 
 def copy_saves(layout: Layout, reason: str = "Copied on request") -> SaveCopy | None:
-    """Copy UDATA and settings to the PC library and read them back.
+    """Copy the save-bearing set to the PC library and read it back.
 
-    Returns None when the card has no saves yet (no UDATA and no
-    settings), which is normal before the first play. Refuses, having
-    removed its own partial copy, when anything cannot be copied or read
-    back, so a change that needs a copy first does not go ahead."""
-    udata, settings = save_sources(layout)
-    if udata is None and settings is None:
+    Returns None when the card has none of it yet, which is normal
+    before the first start. Refuses, having removed its own partial
+    copy, when anything cannot be copied or read back, so a change that
+    needs a copy first does not go ahead."""
+    sources = save_sources(layout)
+    if not sources:
         return None
-    files = _walk(udata) if udata is not None else []
-    total = sum(p.stat().st_size for p in files) + (
-        settings.stat().st_size if settings is not None else 0)
+    pairs: list[tuple[Path, Path]] = []
+    empty_dirs: list[Path] = []
+    for rel, src in sources:
+        if src.is_dir():
+            files = _walk(src)
+            pairs += [(p, Path(rel) / p.relative_to(src)) for p in files]
+            if not files:
+                empty_dirs.append(Path(rel))
+        else:
+            pairs.append((src, Path(rel)))
+        if len(pairs) > MAX_SAVE_FILES:
+            raise Refusal("There are far more files in your saves than "
+                          "saves need, so Studio stopped before copying. "
+                          "Nothing was changed.", code="save_too_many")
+    total = sum(p.stat().st_size for p, _ in pairs)
     if total > MAX_SAVE_BYTES:
         raise Refusal("Your saves come to more than 512 MB, far more than "
                       "Encore's saves should be, so Studio stopped before "
@@ -117,9 +147,6 @@ def copy_saves(layout: Layout, reason: str = "Copied on request") -> SaveCopy | 
     entries = []
     try:
         partial.mkdir(parents=True)
-        pairs = [(p, Path(UDATA) / p.relative_to(udata)) for p in files]
-        if settings is not None:
-            pairs.append((settings, Path(SETTINGS)))
         for src, rel in pairs:
             digest = sha256_file(src)
             out = partial / rel
@@ -131,13 +158,12 @@ def copy_saves(layout: Layout, reason: str = "Copied on request") -> SaveCopy | 
                               "was changed.", code="save_readback")
             entries.append({"path": rel.as_posix(), "size": out.stat().st_size,
                             "sha256": digest})
-        if udata is not None and not files:
-            (partial / UDATA).mkdir(exist_ok=True)
+        for rel in empty_dirs:
+            (partial / rel).mkdir(parents=True, exist_ok=True)
         created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        manifest = {"format": FORMAT, "format_version": 1,
+        manifest = {"format": FORMAT, "format_version": 2,
                     "created_utc": created, "reason": reason,
-                    "udata_found": udata is not None,
-                    "settings_found": settings is not None,
+                    "found": [rel for rel, _ in sources],
                     "files": entries}
         (partial / MANIFEST).write_text(json.dumps(manifest, indent=1),
                                         encoding="utf-8")
@@ -188,7 +214,9 @@ def list_save_copies(layout: Layout) -> list[SaveCopy]:
 
 PUT_BACK_STEPS = (
     "To put a save copy back by hand: turn the Switch off and put the SD "
-    "card in your PC. In the save copy's folder, copy the UDATA folder over "
-    "switch/jsrf-encore/game/UDATA on the card, and the settings file over "
-    "switch/jsrf-encore/settings if you want your settings back too. Studio "
-    "does not write saves to the card itself.")
+    "card in your PC. The save copy's folder mirrors switch/jsrf-encore on "
+    "the card. Copy each of these that the copy holds over the same place "
+    "on the card: game/UDATA, save/TitleData and save/UserData (your "
+    "saves), and settings and options.txt if you want your settings and "
+    "options back too. Copy all of the save folders from one copy, never "
+    "mix copies. Studio does not write saves to the card itself.")

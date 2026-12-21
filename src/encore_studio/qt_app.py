@@ -11,7 +11,10 @@ change, the encoded timeline for a conversion, indeterminate otherwise.
 Fonts: Inter + Sedgwick Ave Display are bundled under assets/fonts/
 (OFL-1.1, licence texts beside them; downloaded Dec 17, 2026 from the
 official google/fonts repository, hashes in the checkpoint) and loaded with
-QFontDatabase.addApplicationFont. The app itself downloads nothing. If a
+QFontDatabase.addApplicationFont. The app downloads no fonts; the only
+downloads anywhere in Studio are the two free tools (FFmpeg and
+vgmstream-cli), fetched only when the player asks, in Settings > Tools
+or the first-launch prompt (plan Dec 19, 2026). If a
 bundled file is missing or fails to load it falls back to the closest
 installed sans (heavy italic wordmark, never a system cursive, per spec
 section 7) and records that in ``FONT_VERDICT``.
@@ -48,22 +51,25 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (QByteArray, QObject, QRectF, QSize, Qt, QThread,
-                            QUrl, Signal)
+                            QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics, QLinearGradient, QPainter, QPalette,
                            QPainterPath, QPen, QPixmap, QPolygonF, QShortcut,
                            QKeySequence, QCursor)
 from PySide6.QtCore import QPointF
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QAbstractButton, QApplication, QFileDialog,
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog,
+                               QFileDialog, QInputDialog, QMessageBox,
                                QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QProgressBar, QScrollArea,
                                QSizePolicy, QStyle,
                                QVBoxLayout, QWidget)
 
+from . import settings as studio_settings
+from . import tools as studio_tools
 from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
                   verify_adx)
-from .common import (JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
+from .common import (JOINED_TRACKS_ENABLED, JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
                      human_bytes)
 from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
                         ConvertOptions, LoopRequest, convert_track,
@@ -72,6 +78,11 @@ from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
 from .detection import checklist, detect_layout, unpack_note
 from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
                        list_graffiti_shelves, plan_graffiti_import)
+from .mods import (NO_GAME_NAMES, UNTESTED_NOTE, list_packs, make_graffiti,
+                   make_song, pack_overlaps, pack_summary, plan_pack_off_card,
+                   plan_pack_on_card, song_target, stock_graffiti, stock_songs,
+                   clean_song_name, default_song_title, tape_unshown,
+                   graffiti_target)
 from .library import default_library_dir, nearest_existing
 from .saves import PUT_BACK_STEPS, copy_saves
 from .manifest import manifest_summary
@@ -976,6 +987,11 @@ def panel(bg=PANEL, border=LINE):
     return f
 
 
+def _page_name(page):
+    """The tab name a page is shown under (the graffiti page is Mods)."""
+    return {"graffiti": "Mods"}.get(page, str(page).title())
+
+
 def section(title, right=None, right_widget=None):
     w = QWidget(); b = hbox(w, spacing=10); b.setContentsMargins(0, 8, 0, 2)
     b.addWidget(Strip(title), 0, Qt.AlignmentFlag.AlignVCenter); b.addStretch(1)
@@ -1190,6 +1206,105 @@ class _Worker(QObject):
             self.failed.emit(str(exc) or type(exc).__name__)
 
 
+class _ToolsDialog(QDialog):
+    """The first-launch tools offer (plan Dec 19, 2026, section 5).
+
+    Shown once, after the main window is up, only while a tool is
+    missing. One row per tool: found or not, what it is for, and for a
+    download its size, source release and licence. Any answer marks
+    the prompt as seen; Studio never downloads without the button
+    press, and never needs the network to start."""
+
+    _PURPOSE = {
+        "ffmpeg": "Converts your own songs into ADX tracks (Convert).",
+        "vgmstream": "Reads every looped track back after conversion "
+                     "and checks the loop points Studio wrote.",
+    }
+    _LABEL = {"ffmpeg": "FFmpeg", "vgmstream": "vgmstream-cli"}
+
+    def __init__(self, window, statuses):
+        super().__init__(window)
+        self.window = window
+        self.statuses = statuses
+        self.setWindowTitle("Two free tools Studio uses")
+        self.setModal(True)
+        try:
+            pins = studio_tools.load_pins()
+        except Exception:
+            pins = None
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(L("Two free tools Studio uses", 18, W, 900, True))
+        lay.addWidget(L(
+            "Studio does not bundle either tool. It can download each "
+            "one for you, from its own release, checked against a "
+            "pinned checksum before it is opened, into Studio's own "
+            "tools folder on this PC. Nothing is installed system-wide "
+            "and nothing else is downloaded. Or choose a copy you "
+            "already have, or do nothing and set this up later in "
+            "Settings > Tools.", 13.5, W, wrap=True))
+        for name in ("ffmpeg", "vgmstream"):
+            status = statuses[name]
+            pin = pins.get(name) if pins else None
+            if status.ok:
+                found = (f"Found: version {status.version}, from "
+                         f"{status.source}.")
+            else:
+                found = "Not found on this PC."
+            body = self._PURPOSE[name] + " " + found
+            if not status.ok and pin is not None:
+                body += (f" Download: {pin['asset']}, "
+                         f"{human_bytes(pin['size'])}, from the "
+                         f"release named in Studio's pins. Licence: "
+                         f"{pin['licence']}.")
+            lay.addWidget(L(self._LABEL[name], 14.5, W, 800))
+            lay.addWidget(L(body, 13, DIM, wrap=True))
+        buttons = QWidget(); bb = hbox(buttons, spacing=10)
+        missing = [n for n in ("ffmpeg", "vgmstream")
+                   if not statuses[n].ok]
+        if not sys.platform.startswith("win"):
+            lay.addWidget(L(
+                "On this system Studio cannot download the tools. "
+                "Install each one with your package manager, or choose "
+                "your own copy.", 13, DIM2, wrap=True))
+        elif pins is not None and missing:
+            bb.addWidget(Btn("Download and install", "primary",
+                             on_click=self._download,
+                             desc="Download the missing tools from "
+                                  "their own releases, with the "
+                                  "checksum checked before anything "
+                                  "is opened."))
+        bb.addWidget(Btn("I have my own copy…", on_click=self._own_copy,
+                         desc="Choose a tool file you already have. "
+                              "Studio checks it before using it."))
+        bb.addWidget(Btn("Not now", "ghost", on_click=self._not_now))
+        bb.addStretch(1)
+        lay.addWidget(buttons)
+
+    def _answer(self):
+        try:
+            studio_settings.mark_setup_prompt_seen()
+        except Exception:
+            pass  # the prompt may reappear; Studio must still start
+
+    def _download(self):
+        self._answer()
+        missing = [n for n in ("ffmpeg", "vgmstream")
+                   if not self.statuses[n].ok]
+        self.accept()
+        self.window._install_tools(missing)
+
+    def _own_copy(self):
+        self._answer()
+        self.accept()
+        self.window._pick_tools_missing()
+
+    def _not_now(self):
+        self._answer()
+        self.reject()
+
+
 class StudioWindow(QMainWindow):
     def __init__(self, card_path=None, library_dir=None):
         super().__init__()
@@ -1207,6 +1322,7 @@ class StudioWindow(QMainWindow):
         self.done_text = ""; self.error = ""
         self.jump = "All"; self.g_jump = "All"; self.preview = "Checker"
         self.shelf = "m"; self.sel_png = None; self.png_note = ""
+        self.mods_note = ""
         self.convert_source = None; self.convert_name = ""
         self.convert_start = "0.0"; self.convert_end = ""
         self.convert_fade = "2.0"
@@ -1219,7 +1335,7 @@ class StudioWindow(QMainWindow):
         self.recovery_id = ""; self.recovery_action = ""
         self.convert_ack = False; self.convert_probe = None
         self.convert_probe_note = ""
-        self.convert_loop = True; self.convert_loop_start = "0.0"
+        self.convert_loop = False; self.convert_loop_start = "0.0"
         self.join_picks = []; self.join_name = "My Joined Track"
         self.join_fade = "4.0"; self.join_loop = True
         self.done_title = "WRITTEN"; self.done_undo = True
@@ -1228,6 +1344,7 @@ class StudioWindow(QMainWindow):
         self.busy = False; self._work = {}; self._thread = None
         self._worker = None; self._close_refused = False
         self._about_return = "card"; self._bucket = None
+        self._tools_remove_armed = None  # tool name armed for removal
         if card_path:
             try:
                 self.layout = detect_layout(card_path, self.library_base)
@@ -1315,6 +1432,168 @@ class StudioWindow(QMainWindow):
             self._about_return = self.page
         self.page = page; self.error = ""; self.render()
 
+    # ------------------------------------------------------------- tools
+    def maybe_prompt_tools(self):
+        """First launch (plan Dec 19, 2026, section 5): once the
+        window is up, if the tools prompt has never been answered and
+        a tool is missing, offer the tools dialog once. Deciding never
+        needs the network, and a tools problem never stops Studio
+        starting, so every failure here is swallowed on purpose."""
+        try:
+            if studio_settings.setup_prompt_seen():
+                return
+            statuses = {name: studio_tools.find_tool(name)
+                        for name in ("ffmpeg", "vgmstream")}
+            if not studio_tools.should_prompt_setup(statuses, False):
+                studio_settings.mark_setup_prompt_seen()
+                return
+            _ToolsDialog(self, statuses).exec()
+        except Exception:
+            pass
+
+    def _install_tools(self, names):
+        names = [n for n in names if not studio_tools.find_tool(n).ok]
+        if not names:
+            return self.render()
+        cancel = threading.Event()
+
+        def work(_emit):
+            return [studio_tools.install(n, cancel=cancel) for n in names]
+
+        def on_ok(results):
+            self.done_title = "TOOLS READY"; self.done_undo = False
+            self.done_text = " ".join(
+                f"{r.name} {r.version} is installed in Studio's tools "
+                "folder, hash-checked and started once to prove it "
+                "runs." for r in results)
+            self.go("done")
+
+        self.plan_back = self.page if not self.page.startswith("about") \
+            else "about_tools"
+        self._start_work(
+            "Downloading the tools", work, on_ok, self.plan_back,
+            ["Tools", "Working", "Done"],
+            warn_title="Only Studio's tools folder changes",
+            warn="Each tool comes from its own release and is checked "
+                 "against the checksum pinned in Studio before the "
+                 "zip is opened. Nothing is installed system-wide, "
+                 "and your card and library are not touched.",
+            cancel_event=cancel,
+            cancel_text="Cancel asked for. The download stops and "
+                        "nothing is kept.")
+
+    def _pick_tool_file(self, name):
+        label = {"ffmpeg": "FFmpeg", "vgmstream": "vgmstream-cli"}[name]
+        picked, _ = QFileDialog.getOpenFileName(
+            self, f"Choose the {label} program file", "",
+            "Programs (*.exe);;All files (*)" if name == "vgmstream"
+            else "FFmpeg (ffmpeg ffmpeg.exe);;All files (*)")
+        if not picked:
+            return
+        try:
+            studio_tools.set_user_tool(name, Path(picked))
+        except Exception as exc:
+            self.error = str(exc)
+            kept = studio_tools.user_tool_path(name)
+            if kept is not None:
+                self.error += (f" Your earlier pick, {kept.name}, is "
+                               "still the one Studio will use.")
+        self.render()
+
+    def _pick_tools_missing(self):
+        for name in ("ffmpeg", "vgmstream"):
+            if not studio_tools.find_tool(name).ok:
+                self._pick_tool_file(name)
+
+    def _forget_tool(self, name):
+        studio_tools.forget_user_tool(name)
+        self.render()
+
+    def _remove_tool_copy(self, name):
+        if self._tools_remove_armed != name:
+            self._tools_remove_armed = name
+            return self.render()
+        self._tools_remove_armed = None
+        studio_tools.remove_installed_tool(name)
+        self.render()
+
+    def _about_tools(self):
+        rows = [section("The two free tools")]
+        rows.append(L(
+            "Studio uses FFmpeg to convert your songs and vgmstream-cli "
+            "to read looped tracks back and check their loop points. "
+            "Studio bundles neither. It can download each one, only "
+            "when you press the button, from its own release, checked "
+            "against a checksum pinned in Studio before the zip is "
+            "opened, into Studio's own tools folder in your user "
+            "folder. Nothing is installed system-wide, no PATH or "
+            "registry changes, no admin. Each tool's licence file is "
+            "kept beside it in that folder.", 13.5, W, wrap=True))
+        pins = None
+        try:
+            pins = studio_tools.load_pins()
+        except Exception:
+            pins = None
+        for name in ("ffmpeg", "vgmstream"):
+            label = {"ffmpeg": "FFmpeg",
+                     "vgmstream": "vgmstream-cli"}[name]
+            status = studio_tools.find_tool(name)
+            rows.append(section(label))
+            if status.ok:
+                rows.append(L(f"Found: version {status.version}, from "
+                              f"{status.source}. {status.path}",
+                              13.5, W, wrap=True))
+            else:
+                rows.append(banner("y", f"{label} not found",
+                                   "Studio looked in your picked file, "
+                                   "its own tools folder and PATH, and "
+                                   "none of them answered."))
+            pin = pins.get(name) if pins else None
+            if pin is not None:
+                rows.append(note(
+                    f"Pinned download: {pin['asset']} "
+                    f"({human_bytes(pin['size'])}) from the release "
+                    f"named in Studio's pins. Licence: {pin['licence']}."))
+            pair = QWidget(); pb = hbox(pair, spacing=10)
+            pb.addWidget(Btn("Recheck", "ghost",
+                             on_click=lambda: self.render(),
+                             desc=f"Look for {label} again."))
+            if sys.platform.startswith("win"):
+                pb.addWidget(Btn(
+                    "Download and install",
+                    on_click=lambda n=name: self._install_tools([n]),
+                    desc=f"Download the pinned {label} from its own "
+                         "release, checksum checked, into Studio's "
+                         "tools folder."))
+            pb.addWidget(Btn(
+                "Choose file…",
+                on_click=lambda n=name: self._pick_tool_file(n),
+                desc=f"Use a {label} file you already have. Studio "
+                     "checks it before using it."))
+            if studio_tools.user_tool_path(name) is not None:
+                pb.addWidget(Btn(
+                    "Forget my file", "ghost",
+                    on_click=lambda n=name: self._forget_tool(n),
+                    desc="Stop using the file you picked for "
+                         f"{label}. The file itself is not deleted."))
+            if studio_settings.installed_record(name) is not None:
+                armed = self._tools_remove_armed == name
+                pb.addWidget(Btn(
+                    "Click again to remove" if armed
+                    else "Remove Studio's copy", "ghost",
+                    on_click=lambda n=name: self._remove_tool_copy(n),
+                    desc="Delete the copy Studio downloaded into its "
+                         "tools folder. Your own files are not "
+                         "touched."))
+            pb.addStretch(1)
+            rows.append(pair)
+        if not sys.platform.startswith("win"):
+            rows.append(note(
+                "On this system Studio cannot download the tools. "
+                "Install each one with your package manager, or choose "
+                "your own copy above."))
+        return (self._about_sub("Tools"), self._main(rows), None)
+
     def _escape(self):
         if self.busy:
             return
@@ -1332,7 +1611,8 @@ class StudioWindow(QMainWindow):
                          "it observed. It does not finish or roll back on "
                          "its own; Backups offers a choice only where the "
                          "observed files prove the exact state.",
-                    progress_kind=None, progress_total=0, cancel_event=None):
+                    progress_kind=None, progress_total=0, cancel_event=None,
+                    cancel_text=None):
         # progress_kind "steps": fn(emit), emit((phase, done, total)) from
         # the core callback. "fraction": emit(0..1) from FFmpeg. None: the
         # core call reports no counts and the bar stays indeterminate.
@@ -1343,7 +1623,8 @@ class StudioWindow(QMainWindow):
                       "warn_title": warn_title, "warn": warn,
                       "progress_kind": progress_kind,
                       "progress_total": progress_total, "progress": None,
-                      "cancel_event": cancel_event, "cancel_asked": False}
+                      "cancel_event": cancel_event, "cancel_asked": False,
+                      "cancel_text": cancel_text}
         self.page = "working"; self.render()
         self._thread = QThread(self)
         self._worker = _Worker(fn, wants_progress=progress_kind is not None)
@@ -1409,9 +1690,10 @@ class StudioWindow(QMainWindow):
         if self._p_cancel is not None:
             self._p_cancel.setEnabled(False)
         if self._p_text is not None:
-            self._p_text.setText("Cancel asked for. FFmpeg stops at its next "
-                                 "progress report, and no partial track is "
-                                 "left at the target.")
+            self._p_text.setText(self._work.get("cancel_text") or
+                                 "Cancel asked for. FFmpeg stops at its "
+                                 "next progress report, and no partial "
+                                 "track is left at the target.")
 
     def fail(self, exc):
         self.error = str(exc); self.render()
@@ -1514,7 +1796,7 @@ class StudioWindow(QMainWindow):
                 needs = False
         self._needs_attention = needs
         for key, text, mini in (("card", "Card", None), ("tracks", "Tracks", None),
-                                ("graffiti", "Graffiti", "PREP ONLY"),
+                                ("graffiti", "Mods", "UNTESTED"),
                                 ("backups", "Backups", None)):
             b.addWidget(TabBtn(text, active == key, mini,
                                att=needs and key == "backups",
@@ -1536,7 +1818,8 @@ class StudioWindow(QMainWindow):
             pb.addWidget(k); pb.addWidget(L(text, 12.5, DIM, 600))
             b.addWidget(pair)
         b.addStretch(1)
-        right = elide("Offline · no account · nothing sent anywhere",
+        right = elide("No account · nothing sent anywhere · "
+                      "downloads only when you ask",
                       12.5, DIM2, 600)
         right.setAlignment(Qt.AlignmentFlag.AlignRight
                            | Qt.AlignmentFlag.AlignVCenter)
@@ -1603,6 +1886,7 @@ class StudioWindow(QMainWindow):
                 "backups": self._backups, "recovery": self._recovery,
                 "rename": self._rename,
                 "about": self._about, "about_windows": self._about_windows,
+                "about_tools": self._about_tools,
                 "about_troubleshooting": self._about_troubleshooting}[self.page]()
 
     # -------------------------------------------------------------- card
@@ -1947,7 +2231,7 @@ class StudioWindow(QMainWindow):
                     and is_listable_adx(e.active_path))
         join = Btn("Join songs…", icon="join", desc=JOINED_TRACKS_GATED,
                    on_click=lambda: self.go("join"))
-        join.setEnabled(bool(self.layout))
+        join.setEnabled(bool(self.layout) and JOINED_TRACKS_ENABLED)
         tool_btns = [Btn("Convert a song…", icon="plus",
                          on_click=lambda: self.go("convert")), join,
                      Btn("Import files…", icon="folder",
@@ -2303,7 +2587,7 @@ class StudioWindow(QMainWindow):
 
     def _review(self):
         back = self.plan_back
-        sub = [self._stepbar(f"Back to {back.title()}", back,
+        sub = [self._stepbar(f"Back to {_page_name(back)}", back,
                              ["Choose", "Review", "Working", "Done"], 2)]
         rail = help_rail("Review", [
             "Every change in Studio stops here first. You see each file on "
@@ -2373,8 +2657,8 @@ class StudioWindow(QMainWindow):
                     "folder, names Windows changes behind your back, code, "
                     "links, a graffiti pack or a joined recipe. Studio "
                     "refuses those by name, and one refusal refuses the zip.",
-                    "Graffiti pack import is not in this version; add PNG "
-                    "art individually in graffiti prep."])
+                    "Mod packs are not imported from zips; make graffiti "
+                    "and song packs under Mods."])
         if self.review_kind == "undo":
             head = L("<b>Nothing has been written yet.</b> This is the exact "
                      "undo the core planned, file by file. Your saves are "
@@ -2576,7 +2860,7 @@ class StudioWindow(QMainWindow):
             "racing it."])
 
     def _done(self):
-        sub = [self._stepbar(f"Back to {self.plan_back.title()}", self.plan_back,
+        sub = [self._stepbar(f"Back to {_page_name(self.plan_back)}", self.plan_back,
                              ["Choose", "Review", "Working", "Done"], 4)]
         head = QWidget(); hb = hbox(head, spacing=12)
         ic = QLabel(); ic.setPixmap(icon_pm("ok", C1, 30))
@@ -2590,26 +2874,43 @@ class StudioWindow(QMainWindow):
                              "card was not touched, and nothing is claimed "
                              "about how it sounds or loops.",
                 "COPIED": "A hash-checked copy on this PC. The original "
-                          "record, the card and the library were not changed."
+                          "record, the card and the library were not changed.",
+                "TOOLS READY": "Each tool was downloaded from its own "
+                          "release, its checksum matched the pin in "
+                          "Studio before the zip was opened, and it "
+                          "started once to prove it runs. The tools "
+                          "live in Studio's own folder on this PC; "
+                          "nothing was installed system-wide."
                 }.get(self.done_title,
                       "Studio wrote the files and read them back through "
                       "the operating system, which may be through a cache. "
                       "That is not proof of what is on the flash, and there "
                       "is no checked-on-the-card tier in this version.")
-        rows = [head, L(self.done_text + " Studio did not write to your saves.",
+        tools_done = self.done_title == "TOOLS READY"
+        rows = [head, L(self.done_text + ("" if tools_done else
+                        " Studio did not write to your saves."),
                         14.5, W, wrap=True),
                 section("How sure is Studio?"),
-                card_box("Now · " + self.done_title.title(), sure),
-                note("Use Safely Remove Hardware before taking the card out.")]
+                card_box("Now · " + self.done_title.title(), sure)]
+        if not tools_done:
+            rows.append(note("Use Safely Remove Hardware before taking "
+                             "the card out."))
         items = ([Btn("Undo this change…", icon="undo",
                       focus_id="btn:undo-this",
                       on_click=self._undo_review)] if self.done_undo else [])
         bar = actionbar(*items, None,
                         Btn("Done", "primary", "arrow",
                             on_click=lambda: self.go(self.plan_back)))
-        return sub, self._main(rows, bar), help_rail("Written, not yet checked", [
-            "Card readers can hold on to data after Windows thinks it's "
-            "written. Studio can't see inside them."])
+        if tools_done:
+            rail = help_rail("The tools", [
+                "The tools live in Studio's own folder in your user "
+                "folder. Settings > Tools can forget your own picked "
+                "file or remove Studio's copy at any time."])
+        else:
+            rail = help_rail("Written, not yet checked", [
+                "Card readers can hold on to data after Windows thinks "
+                "it's written. Studio can't see inside them."])
+        return sub, self._main(rows, bar), rail
 
     # ----------------------------------------------------------- convert
     def _pick_ffmpeg(self):
@@ -2647,7 +2948,7 @@ class StudioWindow(QMainWindow):
             self.convert_source = Path(picked)
             self.convert_name = self.convert_source.stem
             self.convert_ack = False  # the silence choice is per song
-            self.convert_loop = True; self.convert_loop_start = "0.0"
+            self.convert_loop = False; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
             if ffmpeg_status().available:
                 try:
@@ -2735,7 +3036,7 @@ class StudioWindow(QMainWindow):
         def pick(loop):
             self._save_convert_fields(); self.convert_loop = loop
             self.render()
-        rb.addWidget(self._radio("Loop the song",
+        rb.addWidget(self._radio("Loop the song (untested)",
                                  "When the song ends it goes back to the loop "
                                  "point and keeps playing, the way Encore's "
                                  "own music does. " + LOOP_UNTESTED_NOTE,
@@ -2775,8 +3076,8 @@ class StudioWindow(QMainWindow):
             rb.addWidget(empty_box(
                 "No song chosen yet",
                 "Choose one of your own songs on the left. Studio reads "
-                "it on this PC, downloads nothing, and writes nothing "
-                "until you review the conversion."))
+                "it on this PC and writes nothing until you review the "
+                "conversion."))
         rb.addWidget(card_box("You'll get",
                               f"{self.convert_name or 'your-song'}.adx · "
                               + ("loops" if self.convert_loop else "plays once")
@@ -2785,11 +3086,17 @@ class StudioWindow(QMainWindow):
         if not ff.available:
             rb.addWidget(banner("red", "FFmpeg not found", ff.detail
                                 + " Nothing was written."))
-            rb.addWidget(Btn("Choose FFmpeg…", icon="search",
+            rb.addWidget(Btn("Set up tools", icon="search",
+                             on_click=lambda: self.go("about_tools"),
+                             desc="Open Settings > Tools, where Studio "
+                                  "can download the pinned FFmpeg for "
+                                  "you, or you can choose your own "
+                                  "copy."))
+            rb.addWidget(Btn("Choose FFmpeg…", "ghost",
                              on_click=self._pick_ffmpeg,
                              desc="Use an FFmpeg program file you pick. "
                                   "Studio runs its version check before "
-                                  "using it and downloads nothing."))
+                                  "using it."))
         else:
             rb.addWidget(note(ff.detail + f" Found at {ff.path}."))
             rb.addWidget(Btn("Use a different FFmpeg…", "ghost",
@@ -2814,8 +3121,8 @@ class StudioWindow(QMainWindow):
             "Studio writes that into the file when you choose Loop.",
             "A song that plays once stops at the end, and the area stays "
             "quiet until the next track is picked.",
-            "Converting uses FFmpeg on this PC, on PATH or a file you "
-            "pick. Studio "
+            "Converting uses FFmpeg on this PC: a file you pick, the "
+            "copy Studio downloaded for you, or one on PATH. Studio "
             "checks the result is a standard 44.1 kHz stereo track before "
             "it is added. Conversion is a PC file, not a journalled "
             "change, so there is no undo for it."])
@@ -3167,9 +3474,9 @@ class StudioWindow(QMainWindow):
                           lambda i: (setattr(self, "g_jump", i), self.render())),
                ]
         holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
-        hb.addWidget(banner("c", "Encore can't import custom graffiti yet",
-                            "You can prepare designs here. They stay in your "
-                            "library on this PC, and your originals are never changed."))
+        hb.addWidget(banner("y", "Mods are new and untested",
+                            UNTESTED_NOTE + " Your originals are never "
+                            "changed, and the card only changes behind Review."))
         sub.append(holder)
         tools = QWidget(); tb = hbox(tools, spacing=10); tb.setContentsMargins(0, 8, 0, 0)
         tb.addWidget(Btn("Import PNG…", icon="plus", on_click=self._import_png))
@@ -3185,11 +3492,13 @@ class StudioWindow(QMainWindow):
                                   on_click=lambda n=name: (setattr(self, "preview", n),
                                                            self.render()),
                                   focus_id=f"preview-on:{name}"))
-        rows = [tools,
-                note("Shelves show relative size only. Exact in-game sizes "
-                     "aren't known yet, so Studio doesn't promise pixel sizes "
-                     "or show your design in a game scene. You choose the "
-                     "shelf; no pack import in this version.")]
+        rows = self._mods_rows() + [section("Graffiti shelves"), tools,
+                note("Shelves show relative size only, and you choose the "
+                     "shelf. Make graffiti turns a design into a pack for a "
+                     "stock slot at the canvas size the community graffiti "
+                     "tool documents for it, which hasn't been checked on a "
+                     "Switch yet. Studio doesn't show your design in a game "
+                     "scene.")]
         if self.png_note:
             rows.append(note(self.png_note, 13, DIM))
         if self.layout:
@@ -3256,12 +3565,17 @@ class StudioWindow(QMainWindow):
             rows.append(empty_box(
                 "No designs yet",
                 "Import PNG pictures and choose a shelf for each. Your "
-                "originals are never changed, and nothing goes to the "
-                "card: Encore cannot import custom graffiti yet."))
-        send = Btn("Send to card", icon="lock", desc=PREP_LABEL)
-        send.setEnabled(False)
+                "originals are never changed. A design reaches the card "
+                "only once you make it into graffiti and put that pack on "
+                "the card under Mods."))
+        send = Btn("Make graffiti…", "primary", icon="plus",
+                   desc="Turns the selected design into graffiti for a stock "
+                        "slot, in a pack on this PC. " + UNTESTED_NOTE,
+                   on_click=self._make_graffiti)
+        send.setEnabled(bool(self.layout and self.sel_png and not self.busy))
         bar = actionbar(Chip(f"{usable} designs · {human_bytes(size)}", "mute"),
-                        f"Kept in {self.library_dir / 'graffiti'}. Nothing goes to the card.",
+                        "Select a design, then make it into graffiti. The card "
+                        "only changes when you put a pack on it.",
                         send)
         chosen = next((x for _s, _l, e, _n in shelves for x in e
                        if str(x.path) == self.sel_png), None)
@@ -3278,10 +3592,234 @@ class StudioWindow(QMainWindow):
             paras.append(PREP_LABEL)
             rail = help_rail(chosen.name, paras)
         else:
-            rail = help_rail("Graffiti prep", [PREP_LABEL,
-                             "Import a PNG to see its real header facts here. "
-                             "Originals are never overwritten."])
+            rail = help_rail("Mods", [
+                "<b>Make graffiti</b> turns a design into the game's "
+                "graffiti format for a stock slot you pick. <b>Replace a "
+                "song</b> converts your song to play in place of a stock "
+                "song. Both build a pack on this PC.",
+                "<b>Put on card</b> copies a pack to the card's mods folder "
+                "behind Review, with backups and undo. <b>Take off card</b> "
+                "removes it, and the stock files come back.",
+                esc(UNTESTED_NOTE)])
         return sub, self._main(rows, bar), rail
+
+    def _mods_rows(self):
+        """The Mods half of the page: packs on this PC and on the card,
+        and the two ways to make one. Stock names come from the game
+        folder by name only."""
+        rows = [section("Mod packs")]
+        tools = QWidget(); tb = hbox(tools, spacing=10)
+        mk = Btn("Make graffiti…", icon="plus", on_click=self._make_graffiti,
+                 desc="Select a design on a shelf below first.")
+        mk.setEnabled(bool(self.layout and self.sel_png and not self.busy))
+        tb.addWidget(mk)
+        ff_ok = ffmpeg_status().available
+        song = Btn("Replace a song…", icon="plus", on_click=self._replace_song,
+                   desc="Converts your song to stand in for a stock song."
+                   if ff_ok else "Needs FFmpeg. Set up tools first.")
+        song.setEnabled(bool(self.layout and not self.busy and ff_ok))
+        tb.addWidget(song)
+        if not ff_ok:
+            tb.addWidget(Btn("Set up tools", "ghost", icon="search",
+                             on_click=lambda: self.go("about_tools"),
+                             desc="Open the Tools page, where Studio can "
+                                  "download the pinned FFmpeg for you, or "
+                                  "you can choose your own copy."))
+        tb.addStretch(1)
+        rows.append(tools)
+        if not ff_ok:
+            rows.append(note("Replace a song needs FFmpeg: "
+                             + ffmpeg_status().detail, 13, DIM))
+        if not self.layout:
+            rows.append(note("Choose your card folder on Card to make and "
+                             "manage mod packs.", 13, DIM))
+            return rows
+        if self.mods_note:
+            rows.append(note(self.mods_note, 13, DIM))
+        try:
+            packs = list_packs(self.layout)
+            overlaps = pack_overlaps(self.layout)
+        except Exception as exc:
+            rows.append(note(f"Studio could not list mod packs: {exc}", 13, DIM))
+            return rows
+        if not self.layout.mods_dir.is_dir():
+            rows.append(note("This card has no mods folder yet. Start an "
+                             "Encore build with mod support once and it "
+                             "makes one; Studio will not create it.", 13, DIM))
+        if not packs:
+            rows.append(empty_box(
+                "No mod packs yet",
+                "Make graffiti from a design on a shelf, or replace a stock "
+                "song with your own. Packs are built on this PC first."))
+        kinds = {"on": "ok", "off": "mute", "changed": "warn", "card_only": "info"}
+        for pack in packs:
+            row = panel(PANEL, TBORD); rb = hbox(row, (12, 8, 12, 8), 10)
+            col = vbox(spacing=3)
+            col.addWidget(elide(pack.name, 14, W, 800))
+            col.addWidget(L(pack_summary(pack), 12, DIM2))
+            for problem in pack.problems[:3]:
+                col.addWidget(L(problem, 11.5, DIM2, wrap=True))
+            rb.addLayout(col, 1)
+            rb.addWidget(Chip(pack.state_text, kinds[pack.state]))
+            if pack.library is not None and pack.state != "on":
+                put = Btn("Put on card", on_click=lambda n=pack.name: self._pack_on(n),
+                          desc=f"Copies {pack.name} to the card behind Review.")
+                put.setEnabled(not self.busy)
+                rb.addWidget(put)
+            if pack.card is not None:
+                off = Btn("Take off card", "ghost",
+                          on_click=lambda n=pack.name: self._pack_off(n),
+                          desc=f"Removes {pack.name} from the card behind "
+                               "Review, with a backup on this PC.")
+                off.setEnabled(not self.busy)
+                rb.addWidget(off)
+            rows.append(row)
+        if overlaps:
+            lines = [f"{name}: Encore uses {packs_[-1]}'s copy"
+                     for name, packs_ in list(overlaps.items())[:4]]
+            more = len(overlaps) - len(lines)
+            rows.append(note("Packs on the card that change the same file: "
+                             + "; ".join(lines)
+                             + (f"; and {more} more" if more > 0 else "")
+                             + ". In name order, the later pack wins.", 13, DIM))
+        return rows
+
+    def _pack_on(self, name):
+        self._plan(lambda: plan_pack_on_card(self.layout, name), "graffiti")
+
+    def _pack_off(self, name):
+        self._plan(lambda: plan_pack_off_card(self.layout, name), "graffiti")
+
+    def _ask_replace(self, path, what):
+        if not (path.exists() or path.is_symlink()):
+            return False
+        answer = QMessageBox.question(
+            self, "Replace it?",
+            f"{what} is already in that pack on this PC. Replace it? The "
+            "card is not changed until you put the pack on it.")
+        return None if answer != QMessageBox.StandardButton.Yes else True
+
+    def _make_graffiti(self):
+        if not self.layout or not self.sel_png or self.busy:
+            return
+        slots = stock_graffiti(self.layout)
+        if not slots:
+            self.mods_note = NO_GAME_NAMES
+            return self.render()
+        # label already carries the stem and canvas; a mismatched slot is
+        # named here so the refusal is not a surprise after picking it.
+        labels = [s.label + ("  (size differs from your game's file)"
+                             if s.size_matches is False else "")
+                  for s in slots]
+        picked, ok = QInputDialog.getItem(
+            self, "Make graffiti", "Which stock graffiti should your design "
+            "stand in for?", labels, 0, False)
+        if not ok:
+            return
+        slot = slots[labels.index(picked)]
+        overwrite = self._ask_replace(graffiti_target(self.layout, slot.stem), slot.stem)
+        if overwrite is None:
+            return
+        png = Path(self.sel_png)
+
+        def on_ok(result):
+            self.done_text = (f"Made {slot.stem} from {png.name} in the pack "
+                              f"{result.pack}. " + " ".join(result.notes)
+                              + " It is on this PC only; put the pack on the "
+                                "card under Mods. " + UNTESTED_NOTE)
+            self.done_title = "GRAFFITI MADE"; self.done_undo = False
+            self.plan_back = "graffiti"; self.go("done")
+
+        self.plan_back = "graffiti"
+        self._start_work(
+            "Making your graffiti",
+            lambda emit: make_graffiti(self.layout, png, slot, overwrite=overwrite),
+            on_ok, "graffiti", ["Design", "Working", "Done"],
+            warn_title="The card is not being touched",
+            warn="Studio reads your PNG and writes the graffiti files into a "
+                 "pack in your library. Your PNG is never changed.")
+
+    def _replace_song(self):
+        if not self.layout or self.busy or not ffmpeg_status().available:
+            return
+        songs = stock_songs(self.layout)
+        if not songs:
+            self.mods_note = NO_GAME_NAMES
+            return self.render()
+        stem, ok = QInputDialog.getItem(
+            self, "Replace a song", "Which stock song should yours play "
+            "in place of?", list(songs), 0, False)
+        if not ok:
+            return
+        picked, _ = QFileDialog.getOpenFileName(
+            self, "Choose your song", "",
+            "Audio (*.mp3 *.wav *.flac *.ogg *.m4a *.aac *.opus *.wma);;All files (*)")
+        if not picked:
+            return
+        # Asked before converting, not reported after: under the looping
+        # gate the player picks loop or play once knowingly, as on Convert,
+        # with Play once preselected.
+        modes = ["Loop the whole song. Looping has not been played on a "
+                 "Switch yet.",
+                 "Play once, then silence. The area stays quiet until the "
+                 "next song is picked."]
+        mode, ok = QInputDialog.getItem(
+            self, "Loop or play once", "How should your song play in place "
+            f"of {stem}?", modes, 1, False)
+        if not ok:
+            return
+        play_once = modes.index(mode) == 1
+        # Encore reads this for its NOW PLAYING banner and the Deck tape;
+        # left empty, it shows the pack's name instead of the song's. The
+        # wording stays "for Encore to show" until a Switch has shown one.
+        title, ok = QInputDialog.getText(
+            self, "Song name", "The name for JSRF Encore to show when your "
+            "song plays (leave it empty for none). Not yet checked on a "
+            "Switch:", text=default_song_title(picked))
+        if not ok:
+            return
+        artist, ok = QInputDialog.getText(
+            self, "Artist", "The artist, shown with the name (you can leave "
+            "this empty):")
+        if not ok:
+            return
+        unshown = tape_unshown(title + artist)
+        if unshown:
+            QMessageBox.information(
+                self, "Some characters will not show",
+                "The Deck HUD's tape draws capitals, numbers and a little "
+                "punctuation, and accented letters as plain ones. These will "
+                f"show as gaps on the tape: {unshown}  The name file keeps "
+                "them as you typed.")
+        overwrite = self._ask_replace(song_target(self.layout, stem), stem)
+        if overwrite is None:
+            return
+        source = Path(picked)
+
+        def on_ok(result):
+            how = "playing once" if play_once else "looping the whole song"
+            named = clean_song_name(title)
+            label = f"named {named}" if named else "with no name (Encore shows the pack's name)"
+            self.done_text = (f"Made {stem} from {source.name}, {how}, "
+                              f"{label}, in "
+                              "your song pack on this PC. Put the pack on the "
+                              "card under Mods. " + UNTESTED_NOTE)
+            self.done_title = "SONG READY"; self.done_undo = False
+            self.plan_back = "graffiti"; self.go("done")
+
+        self.plan_back = "graffiti"
+        cancel = threading.Event()
+        self._start_work(
+            "Converting your song",
+            lambda emit: make_song(self.layout, source, stem, overwrite=overwrite,
+                                   progress_callback=emit, cancel_event=cancel,
+                                   play_once=play_once,
+                                   title=title, artist=artist),
+            on_ok, "graffiti", ["Song", "Working", "Done"],
+            warn_title="The card is not being touched",
+            warn="Conversion writes a checked scratch file beside the target "
+                 "in your library, then keeps it. Your song is never changed.",
+            progress_kind="fraction", cancel_event=cancel)
 
     def _import_png(self):
         picked, _ = QFileDialog.getOpenFileNames(
@@ -3727,7 +4265,8 @@ class StudioWindow(QMainWindow):
         back.setFixedHeight(26)
         sb.addWidget(ic); sb.addWidget(back)
         sb.addWidget(L("ABOUT & HELP", 14, W, 900, True, ls=.08)); sb.addStretch(1)
-        pages = {"About": "about", "Windows warning": "about_windows",
+        pages = {"About": "about", "Tools": "about_tools",
+                 "Windows warning": "about_windows",
                  "Troubleshooting": "about_troubleshooting"}
         return [sub_w, self._jump(list(pages), current,
                                   lambda i: self.go(pages[i]))]
@@ -3739,7 +4278,9 @@ class StudioWindow(QMainWindow):
         for text in ("Start the game, or change Encore's program",
                      "Write to your saves or options",
                      "Download, supply or change game files",
-                     "Go online, or need an account",
+                     "Need an account, phone home, or send anything "
+                     "from your PC (the only download in Studio is the "
+                     "two free tools, when you ask for them)",
                      "Show loose-file mods as working",
                      "Put saves back for you, or change presets or loudness",
                      "Update itself, or update Encore for you"):
@@ -3756,14 +4297,16 @@ class StudioWindow(QMainWindow):
         lb.addWidget(section("Updating Encore"))
         lb.addWidget(L(MANUAL_UPDATE_ABOUT_TEXT, 13.5, W, wrap=True))
         lb.addWidget(section("Updating Studio"))
-        lb.addWidget(L("Studio does not check for updates, because it never "
-                       "goes online. There is no updater and no download "
-                       "button. A newer Studio is a new folder you extract "
-                       "yourself, from the official release page, after the "
-                       "hash check under Windows warning. Your library "
-                       "lives separately under Documents, so replacing the "
-                       "app folder is not a way to lose your tracks, "
-                       "designs or change records.", 13.5, W, wrap=True))
+        lb.addWidget(L("Studio does not check for updates and has no "
+                       "updater. The only download in Studio is the two "
+                       "free tools in Settings > Tools, fetched only when "
+                       "you press the button. A newer Studio is a new "
+                       "folder you extract yourself, from the official "
+                       "release page, after the hash check under Windows "
+                       "warning. Your library lives separately under "
+                       "Documents, so replacing the app folder is not a "
+                       "way to lose your tracks, designs or change "
+                       "records.", 13.5, W, wrap=True))
         lb.addWidget(section("Taking the card out"))
         lb.addWidget(L("Studio cannot eject your card, and it will not claim "
                        "a removal was safe, because it has no way to check. "
@@ -3816,11 +4359,14 @@ class StudioWindow(QMainWindow):
                 "components and licence texts belong in the release notices, "
                 "pinned from the real folder that ships",
                 "Python · PSF licence",
-                "FFmpeg · audio decode and resampling. This build uses an "
-                "FFmpeg already on this PC, on PATH or a file you pick; "
-                "none is included, "
-                "and v1 does not bundle one. Studio is "
-                "not an FFmpeg product.",
+                "FFmpeg · audio decode and resampling. Studio bundles "
+                "no FFmpeg: it uses one on this PC (on PATH or a file "
+                "you pick), or the pinned copy it can download for you "
+                "into its own tools folder when you ask in Settings > "
+                "Tools. Studio is not an FFmpeg product.",
+                "vgmstream-cli · reads looped tracks back so Studio can "
+                "check the loop points it wrote. Supplied the same "
+                "ways as FFmpeg; never bundled.",
                 "Looping ADX: Studio writes the loop points itself, in its "
                 "own code, on top of FFmpeg's ADX audio. No VGAudio, radx "
                 "or CRI SDK tools are used or included.",
@@ -3940,11 +4486,11 @@ class StudioWindow(QMainWindow):
              "never hashes your game, and without a package list it shows "
              "no version."),
             ("FFmpeg not found",
-             "Converting uses an FFmpeg already on this PC, on PATH or a "
-             "file you pick, "
-             "and Studio downloads nothing. Without it, converting "
-             "is refused and nothing is written. Importing a finished ADX "
-             "still works."),
+             "Converting uses an FFmpeg on this PC: on PATH, a file you "
+             "pick, or the pinned copy Studio can download for you in "
+             "Settings > Tools when you press the button there. Without "
+             "it, converting is refused and nothing is written. "
+             "Importing a finished ADX still works."),
             ("My song plays once, then silence",
              "It was converted with Play once. Convert it again with Loop "
              "the song, which is the default. Tracks shows Loops or Plays "
@@ -3954,7 +4500,7 @@ class StudioWindow(QMainWindow):
              JOINED_TRACKS_GATED),
             ("Where are loudness and presets?",
              "Loudness control, presets, putting saves back for you, "
-             "graffiti pack import and a holding folder are out of this "
+             "importing other people's mod packs and a holding folder are out of this "
              "version, rather than half-built. Save copies are made "
              "before every change; Backups says how to put one back."),
             ("How many tracks fit?",
@@ -3989,7 +4535,14 @@ class StudioWindow(QMainWindow):
              "then swapped in, so a volume briefly needs room for both. "
              "Card and PC space are checked separately, at the plan and "
              "again the moment you press the yellow button."),
-            ("Graffiti is not in the game",
+            ("How do I get my graffiti or songs into the game?",
+             "Mods makes a pack on this PC: graffiti from a shelf PNG for "
+             "a stock slot, or your song in place of a stock song. Put on "
+             "card copies the pack to the card's mods folder behind Review, "
+             "with backups and undo, and Take off card removes it. "
+             + UNTESTED_NOTE + " Studio lists stock names from your game "
+             "folder by name only and never reads or copies game files."),
+            ("Graffiti shelves",
              PREP_LABEL + " Designs stay in your library, originals are "
              "never changed, shelves show relative size only, and file "
              "dimensions are your file's, not an in-game size. Transparency "
@@ -3998,7 +4551,7 @@ class StudioWindow(QMainWindow):
              "Tab and Shift+Tab move in visual order, Enter or Space "
              "selects, Up and Down move within a list of rows or designs, "
              "Esc backs out, F1 opens this help, and Ctrl+1 to Ctrl+4 jump "
-             "between Card, Tracks, Graffiti and Backups. The focus ring is "
+             "between Card, Tracks, Mods and Backups. The focus ring is "
              "rectangular even where the paint is slanted; selection is the "
              "yellow bar. While a write is running, navigation waits."),
             ("Is my library synced or backed up?",
@@ -4066,6 +4619,9 @@ def main(argv=None) -> int:
     args = [a for a in app.arguments()[1:] if not a.startswith("-")]
     window = StudioWindow(card_path=args[0] if args else None)
     window.show()
+    # First-launch tools prompt, only after the window is up (plan
+    # Dec 19, 2026, section 5). It decides from local state alone.
+    QTimer.singleShot(0, window.maybe_prompt_tools)
     return app.exec()
 
 

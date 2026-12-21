@@ -35,8 +35,8 @@ The PC library keeps the master; the card holds an active copy.
 - Staged copies sit beside their target under a temporary name that is
   not an .adx file, so the final replace stays on one volume and a
   leftover staged file is never listed as a track.
-- Targets are restricted to custom_tracks/ on the card and tracks/ and
-  graffiti/ in the PC library. Saves, options.txt, the game and
+- Targets are restricted to custom_tracks/ and mods/ on the card and
+  tracks/, graffiti/ and mods/ in the PC library. Saves, options.txt, the game and
   everything else are refused as targets, so undo can never roll back
   saves or settings. Sources inside the game or save folders are refused
   before they are read.
@@ -79,15 +79,33 @@ def library_tracks(layout: Layout) -> Path:
 
 
 def _allowed_roots(layout: Layout) -> tuple[Path, ...]:
-    return (layout.custom_tracks, layout.library_dir / "tracks",
-            layout.library_dir / "graffiti")
+    return (layout.custom_tracks, layout.mods_dir,
+            layout.library_dir / "tracks", layout.library_dir / "graffiti",
+            layout.library_dir / "mods")
+
+
+def _in_tracks(layout: Layout, path: Path) -> bool:
+    """A target in custom_tracks: the folder the 64-track cap and the
+    custom_tracks folder checks are about. Mod packs are not tracks."""
+    return is_within(path, layout.custom_tracks)
+
+
+def _in_mods(layout: Layout, path: Path) -> bool:
+    return is_within(path, layout.mods_dir)
+
+
+MODS_FOLDER_MISSING = (
+    "Encore's mods folder is not there as a plain folder. Encore builds "
+    "with mod support make it at their first launch: put that build on "
+    "the card and start it once, then try again. Studio will not create "
+    "it behind a file change.")
 
 
 def _check_target(layout: Layout, path: Path) -> None:
     if not any(is_within(path, root) for root in _allowed_roots(layout)):
         raise Refusal(
-            f"Studio only changes custom_tracks on the card and its own PC "
-            f"library, so it will not touch {path.name} there. Saves and "
+            f"Studio only changes custom_tracks and mods on the card and "
+            f"its own PC library, so it will not touch {path.name} there. Saves and "
             "settings are not written by staging or undo.",
             code="forbidden_target")
 
@@ -102,7 +120,8 @@ def _source_problem(layout: Layout, path: Path) -> str | None:
         return "that is on the card outside custom_tracks"
     if (is_within(path, layout.library_dir)
             and not is_within(path, layout.library_dir / "tracks")
-            and not is_within(path, layout.library_dir / "graffiti")):
+            and not is_within(path, layout.library_dir / "graffiti")
+            and not is_within(path, layout.library_dir / "mods")):
         return "that is Studio bookkeeping in the PC library, not a track or art"
     return None
 
@@ -386,13 +405,16 @@ def _finish_plan(layout: Layout, plan: Plan, card_free_bytes: int | None = None,
                  same_volume: bool | None = None) -> Plan:
     if plan.touches_card and layout.staging_refusal:
         plan.refusals.insert(0, layout.staging_refusal)
-    if any(o.volume == "card" for o in plan.operations) and (
+    if any(_in_tracks(layout, o.target) for o in plan.operations) and (
             layout.custom_tracks.is_symlink()
             or not layout.custom_tracks.is_dir()):
         plan.refusals.append(
             "custom_tracks is not there as a plain folder. Use the folder "
             "repair on the Card tab first; Studio will not create it "
             "behind a file change.")
+    if any(_in_mods(layout, o.target) for o in plan.operations) and (
+            layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
+        plan.refusals.append(MODS_FOLDER_MISSING)
     plan.card_free_bytes = (_free(layout.switch_dir) if card_free_bytes is None
                             else card_free_bytes)
     plan.library_free_bytes = (_free(layout.library_dir)
@@ -432,7 +454,8 @@ def _cap_check(layout: Layout, plan: Plan, card_adds: int = 0) -> None:
              if is_listable_adx(p)}
     touched = False
     for op in plan.operations:
-        if op.volume != "card" or not is_adx_leaf(op.target.name):
+        if (op.volume != "card" or not is_adx_leaf(op.target.name)
+                or not _in_tracks(layout, op.target)):
             continue
         touched = True
         key = conflict_key(op.target.name)
@@ -1440,13 +1463,17 @@ def _check_plan_drift(layout: Layout, plan: Plan) -> None:
                            "; ".join(problems) + ". Nothing was written. "
                            "Look at the card and the library, then preview "
                            "the change again.")
-    if any(o.volume == "card" for o in plan.operations) and (
+    if any(_in_tracks(layout, o.target) for o in plan.operations) and (
             layout.custom_tracks.is_symlink()
             or not layout.custom_tracks.is_dir()):
         raise Refusal("custom_tracks is not there as a plain folder, so "
                       "Studio will not create it behind a file change. "
                       "Use the folder repair on the Card tab first. "
                       "Nothing was written.", code="missing_folder")
+    if any(_in_mods(layout, o.target) for o in plan.operations) and (
+            layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
+        raise Refusal(MODS_FOLDER_MISSING + " Nothing was written.",
+                      code="missing_folder")
     if any(o.volume == "card" for o in plan.operations) and layout.staging_refusal:
         raise Refusal(layout.staging_refusal + " Nothing was written.",
                       code="old_folder")
@@ -1456,7 +1483,8 @@ def _check_plan_drift(layout: Layout, plan: Plan) -> None:
     # valid track. Only a change that adds or replaces a card track is
     # gated, so disabling out of an over-64 card is never blocked.
     if any(o.volume == "card" and o.kind in ("add", "replace")
-           and is_adx_leaf(o.target.name) for o in plan.operations):
+           and is_adx_leaf(o.target.name) and _in_tracks(layout, o.target)
+           for o in plan.operations):
         probe = Plan(plan.description, list(plan.operations))
         _cap_check(layout, probe)
         if probe.refusals:
@@ -1663,7 +1691,8 @@ def _undo_cap_refusals(layout: Layout, operations: list[Operation]) -> list[str]
     by hand since, that restore must not land a 65th valid track. An
     undo that only removes is never gated."""
     if not any(o.volume == "card" and o.kind in ("add", "replace")
-               and is_adx_leaf(o.target.name) for o in operations):
+               and is_adx_leaf(o.target.name) and _in_tracks(layout, o.target)
+               for o in operations):
         return []
     probe = Plan("undo", list(operations))
     _cap_check(layout, probe)
@@ -2246,16 +2275,18 @@ def save_backup_status(layout: Layout | None = None) -> dict:
         return {"state": "no_card", "available": False,
                 "detail": "Choose your card first. Studio copies your saves "
                           "to this PC before every change it makes."}
-    udata, settings = save_sources(layout)
+    sources = save_sources(layout)
     copies = list_save_copies(layout)
-    if udata is None and settings is None:
+    if not sources:
         detail = ("No saves on this card yet. Encore keeps them in "
-                  "game/UDATA once you have saved in game. Studio will copy "
+                  "save/TitleData, save/UserData and game/UDATA, with its "
+                  "settings and options.txt beside them. Studio will copy "
                   "them to this PC before every change once they are there.")
         return {"state": "no_saves", "available": False, "detail": detail,
                 "copies": copies}
-    detail = ("Studio copies your saves (game/UDATA) and Encore's settings "
-              "to this PC before every change it makes to the card, and "
+    detail = ("Studio copies your saves (save/TitleData, save/UserData and "
+              "game/UDATA) with settings and options.txt to this PC before "
+              "every change it makes to the card, recovery included, and "
               "reads each copy back. It never writes saves to the card.")
     return {"state": "ready", "available": True, "detail": detail,
             "copies": copies}
@@ -2402,11 +2433,13 @@ def _recovery_context(layout: Layout, txid: str, action: str):
                     refusals.append(f"{target.name}: a different rollback staged copy is already there.")
     if not refusals:
         card_keys = {conflict_key(r["target"].name) for r in rows
-                     if r["op"]["volume"] == "card"}
+                     if r["op"]["volume"] == "card"
+                     and _in_tracks(layout, r["target"])}
         count = sum(1 for p in active_track_files(layout)
                     if conflict_key(p.name) not in card_keys and is_listable_adx(p))
         for r in rows:
-            if r["op"]["volume"] != "card":
+            if (r["op"]["volume"] != "card"
+                    or not _in_tracks(layout, r["target"])):
                 continue
             if action == "finish":
                 content = None if r["op"]["kind"] == "remove" else (
@@ -2493,6 +2526,8 @@ def apply_recovery(layout: Layout, txid: str, action: str,
             _same_volume(layout.switch_dir, layout.library_dir))
         if space:
             raise Refusal(" ".join(space), code="no_space")
+        if any(r["op"]["volume"] == "card" for r in rows):
+            _copy_saves_first(layout, f"Before recovery ({action}): {txid}")
         if not any(r["event"] == "recovery_started" for r in records):
             _append_journal(path, {"event": "recovery_started", "id": txid,
                                    "action": action})

@@ -1,6 +1,7 @@
-"""Graffiti prep only.
+"""Graffiti shelves (prep).
 
-Bluntly: JSRF Encore cannot import custom graffiti yet. This module
+Shelves alone put nothing in the game; mods.py turns a PNG into the
+game's graffiti format for an Encore build with mod support. This module
 checks PNG art and keeps the original file byte-identical in the PC
 library under Documents so it is ready later. Graffiti prep writes
 nothing to the card at all. It invents no canvas dimensions and no
@@ -26,9 +27,10 @@ from .transactions import (Operation, Plan, _existing_by_fold, _finish_plan,
                            _source_problem)
 
 PREP_LABEL = (
-    "Get your graffiti ready. JSRF Encore cannot import custom graffiti "
-    "yet. This checks and keeps your art so it is ready when it can. "
-    "Nothing here will show up in game yet."
+    "Your graffiti shelves check your art and keep it on this PC. Nothing "
+    "on a shelf shows up in game by itself. To use a design in game, make "
+    "it into graffiti for a stock slot under Mods; that needs an Encore "
+    "build with mod support, which has not been played on a Switch yet."
 )
 SLOTS = ("ss", "s", "m", "l", "xl")
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -149,8 +151,9 @@ def inspect_png(path: str | Path) -> PngResult:
     if depth == 16:
         warnings.append("16 bit PNG; the original is kept as is, and a later "
                         "import step may need a converted copy")
-    warnings.append("file dimensions only. Studio does not know the in-game "
-                    "canvas size for any graffiti size yet, and will not guess")
+    warnings.append("file dimensions only. Make graffiti fits art to the "
+                    "canvas the community graffiti tool documents for the "
+                    "slot, which has not been checked on a Switch yet")
     info = PngInfo(p, len(data), width, height, depth, color, bool(interlace),
                    has_alpha, has_trns, tuple(warnings))
     return PngResult(True, f"PNG, {width} by {height} pixels in the file, CRCs check out", info)
@@ -253,7 +256,8 @@ def list_graffiti_shelves(layout: Layout) -> tuple[GraffitiShelf, ...]:
                         result.reason, result.info))
         shelves.append(GraffitiShelf(
             slot, SHELF_LABELS[slot], directory, tuple(entries),
-            "You choose the shelf. Studio does not know the in-game "
-            "canvas size for any graffiti size yet, and will not guess; "
-            "dimensions shown are the file's own."))
+            "You choose the shelf. Make graffiti uses the canvas size "
+            "the community graffiti tool documents for the stock slot, "
+            "which has not been checked on a Switch yet; dimensions "
+            "shown are the file's own."))
     return tuple(shelves)
