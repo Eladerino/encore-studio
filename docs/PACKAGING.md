@@ -23,7 +23,7 @@ it. It does not promise a date. The gate list itself lives in
 
 Release zips are built by `.github/workflows/release.yml`, started by
 hand from `main` (see the README, "Making a release"). It runs the whole
-test suite on Linux and Windows first (`tests.yml`, the same workflow
+test suite on Linux, macOS and Windows first (`tests.yml`, the same workflow
 that runs on every push and pull request), then on a Windows runner:
 
 - installs the pinned build tools from `packaging/requirements-build.txt`

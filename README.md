@@ -185,9 +185,9 @@ PYTHONPATH=src:tests python3 -m unittest discover -s tests -v
 - Some fixtures are POSIX-only and skip on Windows.
 
 GitHub Actions runs the whole suite on every push and pull request
-([`tests.yml`](.github/workflows/tests.yml)), on Linux and on Windows. Linux runs all 231 with
-FFmpeg and PySide6 installed; Windows uses Studio's own pinned FFmpeg, and the POSIX-only fixtures
-skip there. Each run's summary lists what skipped and why.
+([`tests.yml`](.github/workflows/tests.yml)), on Linux, macOS and Windows. Linux and macOS run
+all 231 with FFmpeg and PySide6 installed; Windows uses Studio's own pinned FFmpeg, and the
+POSIX-only fixtures skip there. Each run's summary lists what skipped and why.
 
 ### Making a release
 

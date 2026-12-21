@@ -131,7 +131,8 @@ class RegistryTests(unittest.TestCase):
         (installed / "ffmpeg").write_bytes(b"FAKE ffmpeg")
         self.bindir = base / "bin"
         self.bindir.mkdir()
-        on_path = self.bindir / "ffmpeg"
+        # shutil.which on Windows only finds names with a PATHEXT suffix
+        on_path = self.bindir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
         on_path.write_bytes(b"FAKE ffmpeg")
         on_path.chmod(0o755)  # shutil.which only finds executables
         patcher = mock.patch.object(tools, "_probe", fake_probe)

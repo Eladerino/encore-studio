@@ -1,8 +1,9 @@
 # Runs Studio's whole test suite on every push, every pull request, and
 # as the first gate of the release workflow (release.yml calls this file).
 #
-# Linux runs all of it: FFmpeg from the distro and PySide6 with the Qt
-# system libraries, under Qt's offscreen platform. Windows runs it with
+# Linux and macOS run all of it: FFmpeg from apt or Homebrew and PySide6
+# (with the Qt system libraries on Linux), under Qt's offscreen platform.
+# Windows runs it with
 # Studio's own pinned FFmpeg build (src/encore_studio/tool_pins.json,
 # hash-checked); a few tests that use POSIX shell-script stand-ins for
 # FFmpeg and vgmstream skip there by design, and the run lists them.
@@ -22,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -46,6 +47,13 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             ffmpeg libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+
+      - name: Install FFmpeg (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install ffmpeg
 
       - name: Install Studio's pinned FFmpeg (Windows, hash checked)
         if: runner.os == 'Windows'
