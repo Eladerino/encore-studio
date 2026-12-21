@@ -54,11 +54,12 @@ import random
 import shutil
 import sys
 import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
 from PySide6.QtCore import (QByteArray, QEvent, QObject, QRectF, QSize, Qt, Slot,
-                            QThread, QTimer, QUrl, Signal)
+                            QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics, QIcon, QLinearGradient, QPainter,
                            QPalette, QPainterPath, QPen, QPixmap, QPolygonF,
@@ -1244,11 +1245,19 @@ def _log_line(text):
         pass
 
 
+def _call_work(fn, emit):
+    """The one work contract: the work function always receives the
+    emit callable, whether or not it reports progress. A callable
+    that takes no emit broke two shipped buttons before this was made
+    uniform (audit C1, Dec 21, 2026)."""
+    return fn(emit)
+
+
 class _Worker(QObject):
-    """One real core call off the GUI thread. Progress crosses back as a
-    Qt signal, so the core callback never touches a widget: the worker
-    thread emits, the GUI thread paints. Cancel exists only where the
-    core offers it (conversion); a journalled change has no safe stop."""
+    """The work contract as a QObject, kept for callers and tests that
+    run a work function in place. Studio's own background work does
+    not use it: it runs through _Job (see below), which keeps every Qt
+    object on the GUI thread."""
 
     finished = Signal(object)
     failed = Signal(str)
@@ -1258,33 +1267,131 @@ class _Worker(QObject):
         super().__init__(); self._fn = fn
 
     def run(self):
-        # One contract for every caller: the work function always
-        # receives the emit callable, whether or not it reports
-        # progress. A callable that takes no emit broke two shipped
-        # buttons before this was made uniform (audit C1, Dec 21, 2026).
         try:
-            self.finished.emit(self._fn(self.progress.emit))
+            self.finished.emit(_call_work(self._fn, self.progress.emit))
         except Exception as exc:  # reported in words on the GUI thread
             self.failed.emit(str(exc) or type(exc).__name__)
 
 
-class _Invoker(QObject):
-    """Runs a one-shot callback on this object's thread (the GUI
-    thread) when a worker signal arrives."""
+# Background work (suite crash class, Dec 21, 2026).
+#
+# Every background call runs in a plain Python thread, and nothing Qt
+# is created, touched, parented, moved or deleted in that thread. The
+# thread only calls the work function and posts plain Python tuples to
+# one dispatcher QObject that lives on the GUI thread; the dispatcher
+# runs every callback there, in order (progress before the result).
+#
+# The QThread + moveToThread pattern this replaces crashed the test
+# suite on all three systems (exit 139 on macOS and Linux, a crash or
+# a 30-minute hang on Windows). Its hazards were: lambda slots on
+# worker signals ran in the worker thread (rendering off the GUI
+# thread); the Python-owned worker QObject could be freed from the GUI
+# thread while its own thread was still unwinding, and was then also
+# handed to deleteLater; the invoker was freed in the worker thread
+# by the thread.finished lambda; closeEvent waited only on threads
+# whose attribute had not yet been cleared by their settle, so a
+# window could be destroyed with a QThread still running; and
+# QThread.wait() in closeEvent could block the GUI thread on a worker
+# that needed the GIL to finish.
+#
+# A job is registered in _LIVE_JOBS, not on the window, so a running
+# job is always reachable; the window is only weakly referenced. The
+# dispatcher joins the thread before it drops the job, so the last
+# reference to the job (and so to the window, through its callbacks)
+# is always released on the GUI thread, and the job's callbacks are
+# cleared once run so a finished job holds nothing of the window.
 
-    def __init__(self, on_obj, on_str):
-        super().__init__()
-        self._on_obj = on_obj; self._on_str = on_str
+_LIVE_JOBS = set()
+_LIVE_JOBS_LOCK = threading.Lock()
+_DISPATCHER = None
+
+
+class _Dispatcher(QObject):
+    """Lives on the GUI thread for the life of the application and
+    runs posted job events there. Posting is a queued signal, so it is
+    safe from any thread and always delivered later, never inline."""
+
+    post = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.post.connect(self._deliver,
+                          Qt.ConnectionType.QueuedConnection)
 
     @Slot(object)
-    def call_obj(self, arg):
-        if self._on_obj is not None:
-            self._on_obj(arg)
+    def _deliver(self, item):
+        job, kind, payload = item
+        if kind == "progress":
+            if job.on_progress is not None:
+                job.on_progress(payload)
+            return
+        # The thread posted this as its last act; wait for it to
+        # unwind so its own references go first, then let go here.
+        job.thread.join()
+        with _LIVE_JOBS_LOCK:
+            _LIVE_JOBS.discard(job)
+        callback = job.on_ok if kind == "ok" else job.on_fail
+        try:
+            if callback is not None:
+                callback(payload)
+        finally:
+            job.fn = job.on_ok = job.on_fail = job.on_progress = None
 
-    @Slot(str)
-    def call_str(self, arg):
-        if self._on_str is not None:
-            self._on_str(arg)
+
+def _dispatcher():
+    """The GUI-thread dispatcher, made on first use. Call this on the
+    GUI thread only. Parented to the QApplication so it goes with it;
+    remade if a later QApplication replaced the first."""
+    global _DISPATCHER
+    d = _DISPATCHER
+    if d is None or not _still_alive(d):
+        d = _Dispatcher(QApplication.instance())
+        _DISPATCHER = d
+    return d
+
+
+class _Job:
+    """One background call. isRunning() mirrors the QThread method the
+    window used to keep, so callers read it the same way."""
+
+    __slots__ = ("fn", "on_ok", "on_fail", "on_progress", "thread",
+                 "owner", "dispatcher", "__weakref__")
+
+    def __init__(self, owner, fn, on_ok, on_fail, on_progress):
+        self.owner = weakref.ref(owner)
+        self.fn = fn; self.on_ok = on_ok; self.on_fail = on_fail
+        self.on_progress = on_progress
+        self.dispatcher = _dispatcher()
+        self.thread = threading.Thread(target=_job_main, args=(self,),
+                                       name="encore-studio-work",
+                                       daemon=True)
+
+    def isRunning(self):
+        return self.thread.is_alive()
+
+    def _post(self, kind, payload):
+        try:
+            self.dispatcher.post.emit((self, kind, payload))
+        except RuntimeError:
+            pass  # the application is gone; nothing is left to tell
+
+    def _emit_progress(self, payload):
+        self._post("progress", payload)
+
+
+def _job_main(job):
+    """Runs in the worker thread. Touches no Qt object except the
+    dispatcher's thread-safe signal."""
+    try:
+        item = ("ok", _call_work(job.fn, job._emit_progress))
+    except Exception as exc:  # reported in words on the GUI thread
+        item = ("fail", str(exc) or type(exc).__name__)
+    job._post(*item)
+
+
+def _jobs_of(owner):
+    with _LIVE_JOBS_LOCK:
+        return [j for j in _LIVE_JOBS if j.owner() is owner]
 
 
 class _ToolsDialog(QDialog):
@@ -1775,8 +1882,7 @@ class StudioWindow(QMainWindow):
         self.done_title = "WRITTEN"; self.done_undo = True
         self._needs_attention = False
         self._recovery_cache = None  # (layout, known, items) or None
-        self._recovery_thread = None  # background recovery check
-        self._recovery_worker = None
+        self._recovery_thread = None  # background recovery check (a _Job)
         # Phase 1 snapshots (audit H1/H2, row 518): tool statuses and
         # the per-layout scan results are computed in workers, cached,
         # and read by renders. The scan snapshot is keyed on
@@ -1784,10 +1890,10 @@ class StudioWindow(QMainWindow):
         # both caches (see _start_work), tool changes invalidate the
         # tool cache, and Check again / a new Layout miss by identity.
         self._tool_cache = None  # {name: ToolStatus} or None
-        self._tool_thread = None; self._tool_worker = None
+        self._tool_thread = None  # a _Job while the probe runs
         self._scan_cache = None  # {"key": (layout, fingerprint), "data": {...}}
-        self._scan_thread = None; self._scan_worker = None
-        self._fp_thread = None; self._fp_worker = None
+        self._scan_thread = None  # a _Job while the scans run
+        self._fp_thread = None  # a _Job while the fingerprint runs
         self._fp_known = None  # last fingerprint seen for this layout
         self._pins_error = None
         self._tools_prompt_deferred = False
@@ -1798,15 +1904,14 @@ class StudioWindow(QMainWindow):
         self._update_state = "idle"
         self._update_version = ""
         self._update_url = ""
-        self._update_thread = None
-        self._update_worker = None
+        self._update_thread = None  # a _Job while the check runs
         # Snapshot generation: bumped on every invalidation, so a
         # result computed before a write but delivered after it can
         # never repopulate a cache the write just cleared.
         self._snapshot_gen = 0
         self._p_bar = None; self._p_text = None; self._p_cancel = None
         self.busy = False; self._work = {}; self._thread = None
-        self._worker = None; self._close_refused = False
+        self._close_refused = False
         self._closing = False  # window going away; drop late callbacks
         self._about_return = "card"; self._bucket = None
         self._tools_remove_armed = None  # tool name armed for removal
@@ -1963,22 +2068,14 @@ class StudioWindow(QMainWindow):
         # thread to finish before teardown (0.1.1 release-gate crash,
         # Dec 21, 2026).
         self._closing = True
-        thread = self._thread
-        if thread is not None and thread.isRunning():
-            # quit() directly, not only via the finished signal: that
-            # delivery is queued to this thread, which is about to
-            # block in wait() and would never deliver it.
-            thread.quit(); thread.wait()
-        recovery = self._recovery_thread
-        if recovery is not None and recovery.isRunning():
-            # The background recovery check gets the same treatment:
-            # its late result drops via _closing, and its QThread
-            # must not be destroyed while still running.
-            recovery.quit(); recovery.wait()
-        for attr in ("_tool_thread", "_scan_thread", "_fp_thread"):
-            extra = getattr(self, attr, None)
-            if extra is not None and extra.isRunning():
-                extra.quit(); extra.wait()
+        # Every job this window started, whether or not its attribute
+        # was already cleared by its result: wait for the threads, so
+        # nothing of this window is still being computed once it goes.
+        # The work is bounded (probes and scans have deadlines, and a
+        # write refuses the close above). The late results stay queued
+        # and drop on _closing when the dispatcher runs them.
+        for job in _jobs_of(self):
+            job.thread.join()
         self._close_zip()
         super().closeEvent(e)
 
@@ -2330,11 +2427,6 @@ class StudioWindow(QMainWindow):
                       "cancel_desc": cancel_desc,
                       "stalled_text": stalled_text}
         self.page = "working"; self.render()
-        self._thread = QThread(self)
-        self._worker = _Worker(fn)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.progress.connect(self._on_progress)
 
         def done(result):
             if self._closing or not _still_alive(self):
@@ -2357,13 +2449,8 @@ class StudioWindow(QMainWindow):
             self.page = error_page
             self.error = message; self.render()
 
-        self._worker.finished.connect(done)
-        self._worker.failed.connect(failed)
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.failed.connect(self._thread.quit)
-        self._thread.finished.connect(self._worker.deleteLater)
-        self._thread.finished.connect(self._thread.deleteLater)
-        self._thread.start()
+        self._thread = self._run_job(fn, done, failed,
+                                     on_progress=self._on_progress)
 
     def _on_progress(self, payload):
         """GUI thread only (queued signal). Paint what the core reported,
@@ -2522,24 +2609,17 @@ class StudioWindow(QMainWindow):
     def _start_update_check(self):
         """The header click, and the only way a check ever starts:
         no startup call, no timer, no retry. The request runs in a
-        worker; the result settles on the GUI thread (_Invoker via
-        _wire_gui), so a slow or hung network never freezes the
+        worker; the result settles on the GUI thread (the dispatcher, via
+        _run_job), so a slow or hung network never freezes the
         window. The answer lives only in these fields."""
         if self._update_state == "checking" or self._closing:
             return
         self._update_state = "checking"
         self.render()
-        thread = QThread(self)
-        worker = _Worker(lambda _emit: studio_updates.check_for_update(
-            opener=self._update_opener))
-        self._update_thread = thread
-        self._update_worker = worker
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
+        opener = self._update_opener
 
         def settle(found):
             self._update_thread = None
-            self._update_worker = None
             if self._closing or not _still_alive(self):
                 return  # window torn down; drop the late result
             if found:
@@ -2552,14 +2632,14 @@ class StudioWindow(QMainWindow):
 
         def fail(_msg):
             self._update_thread = None
-            self._update_worker = None
             if self._closing or not _still_alive(self):
                 return
             self._update_state = "failed"
             self.render()
 
-        self._wire_gui(worker, thread, settle, fail)
-        thread.start()
+        self._update_thread = self._run_job(
+            lambda _emit: studio_updates.check_for_update(opener=opener),
+            settle, fail)
 
     # The opener the check uses; a seam for tests, which stub it so
     # no test ever touches the network. None means the real guarded
@@ -2641,16 +2721,9 @@ class StudioWindow(QMainWindow):
         if cache is not None and cache[0] is self.layout:
             return  # already checked for this layout, pass or fail
         layout = self.layout
-        thread = QThread(self)
-        worker = _Worker(lambda _emit: assess_recovery(layout))
-        self._recovery_thread = thread
-        self._recovery_worker = worker
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
 
         def settle(known, items):
             self._recovery_thread = None
-            self._recovery_worker = None
             if self._closing or not _still_alive(self):
                 return  # window torn down; drop the late result
             self._recovery_cache = (layout, known, items)
@@ -2661,33 +2734,21 @@ class StudioWindow(QMainWindow):
             if not isinstance(QApplication.focusWidget(), QLineEdit):
                 self.render()
 
-        worker.finished.connect(lambda items: settle(True, list(items)))
-        worker.failed.connect(lambda _msg: settle(False, None))
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.start()
+        self._recovery_thread = self._run_job(
+            lambda _emit: assess_recovery(layout),
+            lambda items: settle(True, list(items)),
+            lambda _msg: settle(False, None))
 
-    def _wire_gui(self, worker, thread, on_obj, on_str=None):
-        """Connect a snapshot worker's signals so the callbacks land
-        on the GUI thread (see _Invoker), and the thread quits when
-        the worker reports. The invoker is kept alive on the window
-        until the thread finishes."""
-        invoker = _Invoker(on_obj, on_str)
-        if not hasattr(self, "_invokers"):
-            self._invokers = []
-        self._invokers.append(invoker)
-        worker.finished.connect(invoker.call_obj)
-        if on_str is not None:
-            worker.failed.connect(invoker.call_str)
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        thread.finished.connect(
-            lambda inv=invoker: (self._invokers.remove(inv)
-                                if inv in self._invokers else None))
+    def _run_job(self, fn, on_ok, on_fail, on_progress=None):
+        """Run fn(emit) in a background thread; on_ok(result),
+        on_fail(message) and on_progress(payload) run later on the GUI
+        thread, through the dispatcher (see _Job). Returns the running
+        job; closeEvent waits for every job of this window."""
+        job = _Job(self, fn, on_ok, on_fail, on_progress)
+        with _LIVE_JOBS_LOCK:
+            _LIVE_JOBS.add(job)
+        job.thread.start()
+        return job
 
     # ------------------------------------------- Phase 1 snapshots
     def _tool_state(self):
@@ -2706,15 +2767,9 @@ class StudioWindow(QMainWindow):
                 or self._tool_cache is not None):
             return
         gen = self._snapshot_gen
-        thread = QThread(self)
-        worker = _Worker(lambda _emit: {
-            name: studio_tools.find_tool(name)
-            for name in ("ffmpeg", "vgmstream")})
-        self._tool_thread = thread; self._tool_worker = worker
-        worker.moveToThread(thread); thread.started.connect(worker.run)
 
         def settle(statuses):
-            self._tool_thread = None; self._tool_worker = None
+            self._tool_thread = None
             if self._closing or not _still_alive(self):
                 return
             if gen != self._snapshot_gen:
@@ -2726,8 +2781,10 @@ class StudioWindow(QMainWindow):
             if not isinstance(QApplication.focusWidget(), QLineEdit):
                 self.render()
 
-        self._wire_gui(worker, thread, settle, lambda _m: settle(None))
-        thread.start()
+        self._tool_thread = self._run_job(
+            lambda _emit: {name: studio_tools.find_tool(name)
+                           for name in ("ffmpeg", "vgmstream")},
+            settle, lambda _m: settle(None))
 
     def _ffmpeg_status(self):
         """The cached FFmpeg status for renders and page builders.
@@ -2802,13 +2859,9 @@ class StudioWindow(QMainWindow):
                     data[key] = ("error", str(exc) or type(exc).__name__)
             return (fingerprint, data)
 
-        thread = QThread(self)
-        worker = _Worker(compute)
-        self._scan_thread = thread; self._scan_worker = worker
-        worker.moveToThread(thread); thread.started.connect(worker.run)
 
         def settle(result):
-            self._scan_thread = None; self._scan_worker = None
+            self._scan_thread = None
             if self._closing or not _still_alive(self):
                 return
             if gen != self._snapshot_gen:
@@ -2823,8 +2876,8 @@ class StudioWindow(QMainWindow):
             if not isinstance(QApplication.focusWidget(), QLineEdit):
                 self.render()
 
-        self._wire_gui(worker, thread, settle, lambda _m: settle(None))
-        thread.start()
+        self._scan_thread = self._run_job(compute, settle,
+                                          lambda _m: settle(None))
 
     def _kick_fingerprint_check(self):
         """On focus regain (row 518): recompute the fingerprint in a
@@ -2835,13 +2888,9 @@ class StudioWindow(QMainWindow):
             return
         layout = self.layout
         gen = self._snapshot_gen
-        thread = QThread(self)
-        worker = _Worker(lambda _emit: card_fingerprint(layout))
-        self._fp_thread = thread; self._fp_worker = worker
-        worker.moveToThread(thread); thread.started.connect(worker.run)
 
         def settle(fingerprint):
-            self._fp_thread = None; self._fp_worker = None
+            self._fp_thread = None
             if self._closing or not _still_alive(self):
                 return
             if gen != self._snapshot_gen:
@@ -2852,8 +2901,9 @@ class StudioWindow(QMainWindow):
                 self._recovery_cache = None
                 self.render()
 
-        self._wire_gui(worker, thread, settle, lambda _m: settle(None))
-        thread.start()
+        self._fp_thread = self._run_job(
+            lambda _emit: card_fingerprint(layout),
+            settle, lambda _m: settle(None))
 
     def _tabs(self):
         w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
