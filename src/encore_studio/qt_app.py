@@ -1928,7 +1928,7 @@ class StudioWindow(QMainWindow):
         self.convert_probe_note = ""
         self.convert_loop = False; self.convert_loop_start = "0.0"
         self.join_picks = []; self.join_name = "My Joined Track"
-        self.join_fade = "4.0"; self.join_loop = True
+        self.join_fade = "4.0"; self.join_loop = False  # play once by default, as Convert (row 91 gate)
         self.done_title = "WRITTEN"; self.done_undo = True
         self._needs_attention = False
         self._recovery_cache = None  # (layout, known, items) or None

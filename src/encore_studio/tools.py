@@ -139,9 +139,6 @@ PROBE_PER_CANDIDATE_SECONDS = 10.0
 PROBE_TOTAL_SECONDS = 30.0
 
 
-_ACTIVE_DEADLINE: float | None = None
-
-
 def _probe(name: str, path: str | Path,
            timeout: float = PROBE_PER_CANDIDATE_SECONDS,
            deadline: float | None = None) -> str | None:
@@ -158,9 +155,8 @@ def _probe(name: str, path: str | Path,
 
     def budget() -> float | None:
         left = timeout
-        end = deadline if deadline is not None else _ACTIVE_DEADLINE
-        if end is not None:
-            left = min(left, end - time.monotonic())
+        if deadline is not None:
+            left = min(left, deadline - time.monotonic())
         return left if left > 0 else None
 
     if name == "ffmpeg":
@@ -195,6 +191,7 @@ def _probe(name: str, path: str | Path,
 def _run_probe(args: list[str], timeout: float = PROBE_PER_CANDIDATE_SECONDS) -> str | None:
     try:
         result = subprocess.run(args, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
                                 timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -250,22 +247,20 @@ def find_tool(name: str, settings_file: Path | None = None,
     candidate inside a 30 s total deadline (row 518), so a folder of
     stale candidates that all hang cannot stall the caller for the
     sum of their timeouts."""
+    # The deadline is passed explicitly, never through module state:
+    # two lookups can run at once (a tool check worker beside a
+    # conversion), and a shared global restored out of order would
+    # leave a past deadline that silently fails every later probe.
     deadline = time.monotonic() + deadline_seconds
-    global _ACTIVE_DEADLINE
-    previous = _ACTIVE_DEADLINE
-    _ACTIVE_DEADLINE = deadline
-    try:
-        for candidate, source in _candidates(name, settings_file, root):
-            if not candidate.is_file():
-                continue
-            if time.monotonic() >= deadline:
-                break
-            version = _probe(name, candidate)
-            if version is not None:
-                return ToolStatus(name, True, str(candidate), source, version,
-                                  f"{_LABELS[name]} {version}, from {source}.")
-    finally:
-        _ACTIVE_DEADLINE = previous
+    for candidate, source in _candidates(name, settings_file, root):
+        if not candidate.is_file():
+            continue
+        if time.monotonic() >= deadline:
+            break
+        version = _probe(name, candidate, deadline=deadline)
+        if version is not None:
+            return ToolStatus(name, True, str(candidate), source, version,
+                              f"{_LABELS[name]} {version}, from {source}.")
     return ToolStatus(name, False, None, None, None,
                       f"{_LABELS[name]} was not found, or none of the "
                       "copies Studio found would start.")
@@ -304,7 +299,10 @@ def user_tool_path(name: str, settings_file: Path | None = None) -> Path | None:
         return None
     p = Path(picked)
     if not p.is_file():
-        _settings.set_tool_path(name, None, settings_file)
+        try:
+            _settings.set_tool_path(name, None, settings_file)
+        except OSError:
+            pass  # a status read must not fail over a settings write
         return None
     return p
 
@@ -339,6 +337,7 @@ def check_loop(path: str | Path, written_start: int, written_end: int,
     try:
         result = subprocess.run([status.path, "-m", str(path)],
                                 capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
                                 timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return LoopCheck("not_checked",
@@ -554,9 +553,15 @@ def install(name: str, progress=None, cancel=None, opener=None,
         if aside is not None:
             shutil.rmtree(aside, ignore_errors=True)
         final_exe = target / pin["exe"]
-        _settings.set_installed_record(
-            name, {"version": pin["version"], "path": str(final_exe),
-                   "sha256": pin["sha256"]}, settings_file)
+        try:
+            _settings.set_installed_record(
+                name, {"version": pin["version"], "path": str(final_exe),
+                       "sha256": pin["sha256"]}, settings_file)
+        except OSError:
+            # The tool is in place and verified; lookup finds it in
+            # Studio's tools folder without the record, so a settings
+            # file Studio could not write is not an install failure.
+            pass
         return InstallResult(name, pin["version"], final_exe,
                              pin["sha256"])
     finally:

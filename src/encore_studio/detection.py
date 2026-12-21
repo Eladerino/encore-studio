@@ -113,16 +113,32 @@ def detect_layout(path: str | Path,
         return _layout("game", "This is the JSRF Encore folder itself.", p.parent, p,
                        library_base)
 
-    # A switch folder: jsrf-encore directly inside it.
+    # A switch folder has jsrf-encore directly inside it; an SD root
+    # has switch/jsrf-encore. A folder holding both (the inner folder
+    # copied to the card's root by mistake) is not guessed at: picking
+    # the stray copy would send every change to a folder Encore never
+    # reads.
     game = find_child(p, GAME_FOLDER)
-    if game is not None and game.is_dir():
-        return _layout("switch", "This looks like the switch folder on your SD card.", p, game,
+    direct = game if game is not None and game.is_dir() else None
+    switch = find_child(p, "switch")
+    nested = None
+    if switch is not None and switch.is_dir():
+        inner = find_child(switch, GAME_FOLDER)
+        if inner is not None and inner.is_dir():
+            nested = inner
+    if direct is not None and nested is not None:
+        raise Refusal(f"This folder holds two JSRF Encore folders: {direct.name} "
+                      f"and {switch.name}/{nested.name}. Encore runs from "
+                      f"{switch.name}/{nested.name}. Move or remove the other "
+                      "one, or choose the switch folder itself, so Studio "
+                      "changes the right one.", code="two_encore_folders")
+    if direct is not None:
+        return _layout("switch", "This looks like the switch folder on your SD card.", p, direct,
                        library_base)
     # An SD root: switch/jsrf-encore inside it.
-    switch = find_child(p, "switch")
     if switch is not None and switch.is_dir():
-        game = find_child(switch, GAME_FOLDER)
-        if game is not None and game.is_dir():
+        game = nested
+        if game is not None:
             return _layout("sd_root", "This looks like the root of your SD card.", switch, game,
                            library_base)
         old = find_child(switch, OLD_FOLDER)
@@ -171,6 +187,7 @@ def classify_own_game(game_data_dir: str | Path) -> GameClassification:
     xbe = find_child(d, "default.xbe")
     images = sorted(
         (e for e in entries if e.is_file() and len(e.name) > 4
+         and not e.name.startswith("._")  # macOS AppleDouble, not a disc
          and e.name.lower().endswith(".iso")),
         key=lambda e: ascii_fold(e.name))
     names = tuple(e.name for e in images)

@@ -21,6 +21,7 @@ is unchanged.
 from __future__ import annotations
 
 import json
+import urllib.parse
 import urllib.request
 
 from . import __version__
@@ -49,7 +50,7 @@ def parse_version(text) -> tuple[int, ...] | None:
         return None
     core = text.strip().lstrip("vV").split("-", 1)[0].split("+", 1)[0]
     parts = core.split(".")
-    if not parts or any(not p.isdigit() for p in parts):
+    if not parts or any(not (p.isascii() and p.isdigit()) for p in parts):
         return None
     return tuple(int(p) for p in parts)
 
@@ -125,6 +126,21 @@ def fetch_releases(opener=None) -> list:
     return data
 
 
+RELEASE_PAGE_PREFIX = "/Eladerino/encore-studio/releases/"
+
+
+def _is_release_page(url) -> bool:
+    """Only a release page of Studio's own repository, over https on
+    github.com itself, is ever handed to the browser (Claude ruling,
+    Sheet row 566): never api.github.com, never another repository."""
+    if not isinstance(url, str):
+        return False
+    parts = urllib.parse.urlsplit(url)
+    return (parts.scheme == "https" and parts.hostname == "github.com"
+            and parts.port is None and not parts.username
+            and parts.path.startswith(RELEASE_PAGE_PREFIX))
+
+
 def find_update(releases: list, current: str | None = None) -> dict | None:
     """The newest release that counts for this build, or None.
 
@@ -155,9 +171,7 @@ def find_update(releases: list, current: str | None = None) -> dict | None:
         if parsed is None or not _newer(parsed, cur):
             continue
         url = rel.get("html_url")
-        if not isinstance(url, str) or not url.startswith("https://") \
-                or (urllib.request.urlparse(url).hostname or "") \
-                not in UPDATE_HOSTS:
+        if not _is_release_page(url):
             continue
         if best is None or _newer(parsed, best[0]):
             best = (parsed, rel)

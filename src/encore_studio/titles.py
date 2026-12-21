@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+import os
+import tempfile
 from pathlib import Path
 
 from .adx import track_name_problem
@@ -81,13 +83,26 @@ class TitlesTable:
         return len(self.entries)
 
 
+# Characters that end a line for some readers but not others
+# (str.splitlines() breaks on them, a C line reader does not), plus
+# the remaining C0/C1 controls. None of them belong in a one-line
+# title, and letting one in would make the table unreadable.
+_LINE_BREAKERS = frozenset("\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _one_line_problem(text: str) -> bool:
+    return any(c in _LINE_BREAKERS or ord(c) < 32 or ord(c) == 127
+               or 0x80 <= ord(c) <= 0x9F for c in text)
+
+
 def title_problem(title: str) -> str | None:
     """Plain reason an entered title cannot be stored, or None."""
     text = (title or "").strip()
     if not text:
         return "the title is empty"
-    if "\n" in text or "\r" in text:
-        return "the title is one line"
+    if _one_line_problem(text):
+        return ("the title is one line, with no line breaks or "
+                "control characters")
     nbytes = len(text.encode("utf-8"))
     if nbytes > MAX_TITLE_BYTES:
         return (f"the title is {nbytes} bytes; the game banner holds "
@@ -98,8 +113,9 @@ def title_problem(title: str) -> str | None:
 def artist_problem(artist: str) -> str | None:
     """Plain reason an entered artist cannot be stored, or None."""
     text = (artist or "").strip()
-    if "\n" in text or "\r" in text:
-        return "the artist is one line"
+    if _one_line_problem(text):
+        return ("the artist is one line, with no line breaks or "
+                "control characters")
     nbytes = len(text.encode("utf-8"))
     if nbytes > MAX_ARTIST_BYTES:
         return (f"the artist is {nbytes} bytes; at most "
@@ -169,7 +185,13 @@ def parse_titles_bytes(raw: bytes, name: str = STAGED_NAME) -> TitlesTable:
     if len(raw) > MAX_TABLE_BYTES:
         raise Refusal(f"{name} is far too large to be a titles table.")
     try:
-        lines = raw.decode("utf-8").splitlines()
+        # Split on LF only, dropping one CR per line, exactly as a C
+        # line reader would; splitlines() also breaks on FF, NEL,
+        # U+2028 and others. A BOM (an editor's doing) is tolerated.
+        lines = raw.decode("utf-8-sig").split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        lines = [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
     except UnicodeDecodeError:
         raise Refusal(f"{name} is not plain UTF-8 text.")
     if not lines or not lines[0].startswith("jsrf-titles"):
@@ -271,7 +293,23 @@ def parse_titles_file(path: str | Path) -> TitlesTable:
 def write_titles_file(table: TitlesTable, path: str | Path) -> Path:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_bytes(render_titles(table))
+    data = render_titles(table)
+    # Atomic: a crash or full disk mid-write must never leave a torn
+    # master, which would refuse every later track change.
+    fd, tmp = tempfile.mkstemp(prefix=".titles-", suffix=".tmp",
+                               dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return p
 
 

@@ -52,18 +52,30 @@ class SaveCopy:
     complete: bool
 
 
-def _child(folder: Path, name: str) -> Path | None:
-    """The child named name, matched without case, as FAT does."""
+def _unreadable(what: str, exc: OSError) -> Refusal:
+    return Refusal(f"Studio could not read {what} on the card ({exc}), "
+                   "so no save copy was made and nothing was changed. "
+                   "Check the card and try again.", code="save_unreadable")
+
+
+def _child(folder: Path, name: str, strict: bool = False) -> Path | None:
+    """The child named name, matched without case, as FAT does.
+
+    With strict, a folder that cannot be listed refuses instead of
+    reading as "not there": a save copy must never call itself
+    complete over a folder it could not see."""
     try:
         for entry in folder.iterdir():
             if entry.name.lower() == name.lower():
                 return entry
-    except OSError:
+    except OSError as exc:
+        if strict:
+            raise _unreadable(folder.name or str(folder), exc)
         return None
     return None
 
 
-def save_sources(layout: Layout) -> list[tuple[str, Path]]:
+def save_sources(layout: Layout, strict: bool = False) -> list[tuple[str, Path]]:
     """The save-bearing items present on the card, as (card-relative
     name, path) pairs in a fixed order. Folders: game/UDATA,
     save/TitleData, save/UserData. Files: settings, options.txt. An
@@ -73,16 +85,16 @@ def save_sources(layout: Layout) -> list[tuple[str, Path]]:
     def folder(parent: Path | None, name: str, rel: str) -> None:
         if parent is None or not parent.is_dir() or parent.is_symlink():
             return
-        p = _child(parent, name)
+        p = _child(parent, name, strict)
         if p is not None and not p.is_symlink() and p.is_dir():
             found.append((rel, p))
 
     folder(layout.game_data_dir, UDATA, f"game/{UDATA}")
-    save = _child(layout.game_dir, SAVE_DIR)
+    save = _child(layout.game_dir, SAVE_DIR, strict)
     for drive in SAVE_DRIVES:
         folder(save, drive, f"{SAVE_DIR}/{drive}")
     for name in (SETTINGS, OPTIONS):
-        p = _child(layout.game_dir, name)
+        p = _child(layout.game_dir, name, strict)
         if p is not None and not p.is_symlink() and p.is_file():
             found.append((name, p))
     return found
@@ -90,7 +102,14 @@ def save_sources(layout: Layout) -> list[tuple[str, Path]]:
 
 def _walk(udata: Path) -> list[Path]:
     files: list[Path] = []
-    for root, dirs, names in os.walk(udata, followlinks=False):
+    def onerror(exc: OSError) -> None:
+        # os.walk skips a folder it cannot list unless told otherwise;
+        # a skipped folder would leave saves out of a copy that then
+        # reads back as complete.
+        raise _unreadable(Path(exc.filename or udata).name, exc)
+
+    for root, dirs, names in os.walk(udata, onerror=onerror,
+                                     followlinks=False):
         base = Path(root)
         for d in list(dirs):
             if (base / d).is_symlink():
@@ -118,7 +137,7 @@ def copy_saves(layout: Layout, reason: str = "Copied on request") -> SaveCopy | 
     before the first start. Refuses, having removed its own partial
     copy, when anything cannot be copied or read back, so a change that
     needs a copy first does not go ahead."""
-    sources = save_sources(layout)
+    sources = save_sources(layout, strict=True)
     if not sources:
         return None
     pairs: list[tuple[Path, Path]] = []
@@ -135,7 +154,10 @@ def copy_saves(layout: Layout, reason: str = "Copied on request") -> SaveCopy | 
             raise Refusal("There are far more files in your saves than "
                           "saves need, so Studio stopped before copying. "
                           "Nothing was changed.", code="save_too_many")
-    total = sum(p.stat().st_size for p, _ in pairs)
+    try:
+        total = sum(p.stat().st_size for p, _ in pairs)
+    except OSError as exc:
+        raise _unreadable(Path(exc.filename or "a save file").name, exc)
     if total > MAX_SAVE_BYTES:
         raise Refusal("Your saves come to more than 512 MB, far more than "
                       "Encore's saves should be, so Studio stopped before "

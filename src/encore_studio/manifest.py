@@ -130,6 +130,11 @@ class ManifestResult:
         return text
 
 
+# A manifest lists file paths and hashes; even a very large package
+# stays far below this.
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+
+
 def _path_problem(path) -> str | None:
     if not isinstance(path, str) or not path:
         return "path is not a non-empty string"
@@ -156,6 +161,10 @@ def parse_package_manifest(text: str) -> PackageManifest:
     every structural problem; reads no package file."""
     try:
         data = json.loads(text)
+    except RecursionError:
+        raise Refusal("The package manifest is nested far too deeply to be "
+                      "a manifest. Nothing was checked against it.",
+                      code="manifest_invalid")
     except ValueError as exc:
         raise Refusal(f"The package manifest is not readable JSON ({exc}). "
                       "Nothing was checked against it.", code="manifest_invalid")
@@ -262,7 +271,22 @@ def parse_package_manifest(text: str) -> PackageManifest:
 def load_package_manifest(path: str | Path) -> PackageManifest:
     p = Path(path)
     try:
-        return parse_package_manifest(p.read_text(encoding="utf-8"))
+        with p.open("rb") as fh:
+            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+    except OSError as exc:
+        raise Refusal(f"Studio cannot read {p.name} ({exc.strerror or exc}).",
+                      code="manifest_unreadable")
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise Refusal(f"{p.name} is far too large to be a package manifest. "
+                      "Nothing was checked against it.",
+                      code="manifest_invalid")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refusal(f"{p.name} is not plain UTF-8 text. Nothing was "
+                      "checked against it.", code="manifest_invalid")
+    try:
+        return parse_package_manifest(text)
     except OSError as exc:
         raise Refusal(f"Studio cannot read {p.name} ({exc.strerror or exc}).",
                       code="manifest_unreadable")
