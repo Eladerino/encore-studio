@@ -47,6 +47,7 @@ About says in words.
 """
 from __future__ import annotations
 
+import gc
 import html
 import math
 import os
@@ -1394,6 +1395,54 @@ def _jobs_of(owner):
         return [j for j in _LIVE_JOBS if j.owner() is owner]
 
 
+# Garbage collection on the GUI thread only (suite crash class, Dec 21,
+# 2026). Python's cyclic collector runs in whichever thread happens to
+# trip its allocation threshold, at whatever point that thread is at.
+# When a collection frees Qt objects (an old window or dialog caught in
+# a reference cycle) while the GUI thread is in the middle of building
+# a page, or from a worker thread, PySide6 can crash: the CI crashes
+# were the GUI thread collecting old windows from inside render(),
+# while the snapshot workers were allocating. With automatic
+# collection off and the same collection run from a GUI-thread timer,
+# it only ever happens between events. CI proof: the whole suite
+# crashed on its first pass on Linux as it was, and passed 8 of 8
+# both with automatic collection off and with a full collection forced
+# on the GUI thread after every test.
+
+_GC_TIMER = None
+
+
+def _collect_garbage():
+    """Collect the generations whose thresholds are exceeded, as the
+    automatic collector would have, but here, on the GUI thread."""
+    t0, t1, t2 = gc.get_threshold()
+    c0, c1, c2 = gc.get_count()
+    if c0 > t0:
+        generation = 0
+        if c1 > t1:
+            generation = 1
+            if c2 > t2:
+                generation = 2
+        gc.collect(generation)
+
+
+def _take_over_gc():
+    """Turn automatic collection off and run it from a timer on the GUI
+    thread instead. Call on the GUI thread; once per QApplication."""
+    global _GC_TIMER
+    app = QApplication.instance()
+    if app is None:
+        return
+    if _GC_TIMER is not None and _still_alive(_GC_TIMER):
+        return
+    gc.disable()
+    timer = QTimer(app)
+    timer.setInterval(1000)
+    timer.timeout.connect(_collect_garbage)
+    timer.start()
+    _GC_TIMER = timer
+
+
 class _ToolsDialog(QDialog):
     """The first-launch tools offer (plan Dec 19, 2026, section 5).
 
@@ -1837,6 +1886,7 @@ class TitleBar(QWidget):
 class StudioWindow(QMainWindow):
     def __init__(self, card_path=None, library_dir=None):
         super().__init__()
+        _take_over_gc()  # collection on the GUI thread only (see there)
         init_fonts()
         self.setWindowTitle("Encore Studio")
         # Frameless unless high contrast asked for the native frame

@@ -178,6 +178,40 @@ class BackgroundJobTests(unittest.TestCase):
             del win
         _wait_for(self, lambda: not qa._LIVE_JOBS, "every late result")
 
+    def test_garbage_is_collected_on_the_gui_thread_only(self):
+        # Python's automatic collector would run in whichever thread
+        # trips its threshold, mid-render or in a worker; freeing Qt
+        # objects there crashed the suite. The window turns it off and
+        # collects from a GUI-thread timer instead.
+        import gc
+        from encore_studio import qt_app as qa
+        self._window()
+        self.assertFalse(gc.isenabled())
+        self.assertTrue(qa._GC_TIMER.isActive())
+        main = threading.get_ident()
+        freed = []
+
+        class Node:
+            def __del__(self):
+                freed.append(threading.get_ident())
+
+        a, b = Node(), Node()
+        a.other, b.other = b, a
+        del a, b
+        # Push the youngest generation over its threshold from a worker
+        # thread, the way the snapshot workers do. With automatic
+        # collection on, the collection could run right there.
+        keep = []
+
+        def churn():
+            keep.extend([i] for i in range(gc.get_threshold()[0] * 3))
+
+        worker = threading.Thread(target=churn)
+        worker.start(); worker.join()
+        self.assertEqual(freed, [])
+        _wait_for(self, lambda: len(freed) == 2, "the timer's collection")
+        self.assertEqual(freed, [main, main])
+
 
 if __name__ == "__main__":
     unittest.main()
