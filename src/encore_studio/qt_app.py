@@ -27,6 +27,13 @@ Shell: startup clamped to the logical work area, keyboard order and
 focus restoration, accessible names on the painted widgets, and real
 worker-thread progress (real counts or an honest indeterminate bar;
 cancel exists only for conversion, where the core has a safe stop).
+The main window is frameless (Brandon's call, Dec 21, 2026): the
+app's own painted frame is the window border, with a hand-built title
+bar (system move/resize, so Windows snap survives) and painted
+minimise, maximise and close buttons. High contrast keeps the native
+Windows frame instead: no custom paint means no custom chrome.
+Dialogs keep their own OS frames in both modes.
+
 Windows high contrast (board F3) is a real no-custom-paint mode, not a
 recolour: when Windows high contrast is on at startup (or the
 ``ENCORE_STUDIO_HIGH_CONTRAST=1`` environment variable or the
@@ -50,8 +57,8 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import (QByteArray, QObject, QRectF, QSize, Qt, QThread,
-                            QTimer, QUrl, Signal)
+from PySide6.QtCore import (QByteArray, QEvent, QObject, QRectF, QSize, Qt,
+                            QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase,
                            QFontMetrics, QIcon, QLinearGradient, QPainter,
                            QPalette, QPainterPath, QPen, QPixmap, QPolygonF,
@@ -1336,11 +1343,183 @@ class _ToolsDialog(QDialog):
         self.reject()
 
 
+# ------------------------------------------------------- window frame
+# Frameless main window (Brandon's call, Dec 21, 2026; feasibility in
+# checkpoints/icon-and-download-2026-12-20.md, item 4). The geometry
+# helpers are pure so the hit logic is testable headless; the widget
+# side only maps their answers onto Qt.
+RESIZE_MARGIN = 8  # window-edge band that starts a system resize
+
+
+def frame_mode(high_contrast=False):
+    """'native' in high contrast (board F3: no custom paint, so no
+    custom chrome either), 'frameless' otherwise."""
+    return "native" if high_contrast else "frameless"
+
+
+def resize_edges(x, y, width, height, margin=RESIZE_MARGIN):
+    """Edge names for a point in window coordinates, vertical first;
+    empty when the point is interior. The band is narrower than the
+    shell's own outer margins (14/16 px), so a resize press can only
+    land on the painted ground, never on a working control."""
+    vertical = "top" if y < margin else \
+        "bottom" if y >= height - margin else ""
+    horizontal = "left" if x < margin else \
+        "right" if x >= width - margin else ""
+    return tuple(e for e in (vertical, horizontal) if e)
+
+
+_EDGE_FLAGS = {"top": Qt.Edge.TopEdge, "bottom": Qt.Edge.BottomEdge,
+               "left": Qt.Edge.LeftEdge, "right": Qt.Edge.RightEdge}
+_EDGE_CURSORS = {("top",): Qt.CursorShape.SizeVerCursor,
+                 ("bottom",): Qt.CursorShape.SizeVerCursor,
+                 ("left",): Qt.CursorShape.SizeHorCursor,
+                 ("right",): Qt.CursorShape.SizeHorCursor,
+                 ("top", "left"): Qt.CursorShape.SizeFDiagCursor,
+                 ("bottom", "right"): Qt.CursorShape.SizeFDiagCursor,
+                 ("top", "right"): Qt.CursorShape.SizeBDiagCursor,
+                 ("bottom", "left"): Qt.CursorShape.SizeBDiagCursor}
+
+
+def _qt_edges(names):
+    edges = Qt.Edge(0)
+    for name in names:
+        edges |= _EDGE_FLAGS[name]
+    return edges
+
+
+class TitleButton(_Button):
+    """One window-control button in the frameless title bar. Painted
+    with the board tokens (the glyphs are drawn, not font characters,
+    so they render the same in every font); the close button hovers
+    in the board's danger red. Minimise and maximise stay enabled
+    while a worker runs; close follows the shell rule and is disabled
+    with the other buttons, and closeEvent refuses a close mid-write
+    in words."""
+
+    def __init__(self, kind, on_click, restore=False):
+        super().__init__()
+        self.kind = kind  # "min" / "max" / "close"
+        name = {"min": "Minimise window",
+                "max": "Restore window" if restore else "Maximise window",
+                "close": "Close window"}[kind]
+        self.setAccessibleName(name)
+        self.setProperty("focus_id", f"title:{kind}")
+        if kind in ("min", "max"):
+            self.setProperty("keep_enabled", True)
+        self.setFixedSize(46, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if on_click:
+            self.clicked.connect(on_click)
+
+    def enterEvent(self, e):
+        super().enterEvent(e); self.update()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e); self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        on = self.isEnabled()
+        if on and (self.underMouse() or self.isDown()):
+            p.fillRect(self.rect(), RED if self.kind == "close"
+                       else QColor("#262631"))
+        color = W if on else DISTX
+        p.setPen(QPen(color, 1.6))
+        cx, cy = w / 2, h / 2
+        if self.kind == "min":
+            p.drawLine(QPointF(cx - 5, cy), QPointF(cx + 5, cy))
+        elif self.kind == "close":
+            p.drawLine(QPointF(cx - 5, cy - 5), QPointF(cx + 5, cy + 5))
+            p.drawLine(QPointF(cx - 5, cy + 5), QPointF(cx + 5, cy - 5))
+        elif self.window() is not None and self.window().isMaximized():
+            p.drawRect(QRectF(cx - 3, cy - 1, 8, 8))
+            p.drawPolyline([QPointF(cx - 5, cy + 3), QPointF(cx - 5, cy - 5),
+                            QPointF(cx + 3, cy - 5)])
+        else:
+            p.drawRect(QRectF(cx - 5, cy - 5, 10, 10))
+        if self.show_focus():
+            focus_ring(p, QRectF(0, 0, w, h))
+
+
+class TitleBar(QWidget):
+    """The frameless window's title strip: app icon and name on the
+    left, window controls on the right, in the shell's own styling.
+    A press on the strip itself starts a drag only once the pointer
+    has really moved (past the system drag distance), so a double
+    click still lands; the drag and the edge resizes are handed to
+    Windows (startSystemMove / startSystemResize), which is what
+    keeps snap-to-edge and snap layouts working."""
+
+    def __init__(self, window):
+        super().__init__()
+        self._win = window
+        self._press_pos = None
+        self.setFixedHeight(34)
+        self.setAccessibleName("Window title bar")
+        b = hbox(self, (12, 0, 28, 0), 2)
+        ic = QLabel(); ic.setPixmap(svg_pm(ASSETS / "encore-icon.svg", 18, 18))
+        ic.setStyleSheet("background:transparent;")
+        b.addWidget(ic)
+        b.addWidget(L("Encore Studio", 12.5, DIM, 600))
+        b.addStretch(1)
+        b.addWidget(TitleButton("min", window.showMinimized))
+        b.addWidget(TitleButton("max", window._toggle_maximized,
+                                restore=window.isMaximized()))
+        b.addWidget(TitleButton("close", window.close))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#141419"))
+        p.setPen(QPen(LINE, 1))
+        p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = e.globalPosition().toPoint()
+            e.accept(); return
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._press_pos is not None:
+            moved = (e.globalPosition().toPoint()
+                     - self._press_pos).manhattanLength()
+            if moved >= QApplication.startDragDistance():
+                self._press_pos = None
+                handle = self._win.windowHandle()
+                if handle is not None:
+                    handle.startSystemMove()
+                e.accept(); return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._press_pos = None
+        super().mouseReleaseEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = None
+            self._win._toggle_maximized()
+            e.accept(); return
+        super().mouseDoubleClickEvent(e)
+
+
+
 class StudioWindow(QMainWindow):
     def __init__(self, card_path=None, library_dir=None):
         super().__init__()
         init_fonts()
         self.setWindowTitle("Encore Studio")
+        # Frameless unless high contrast asked for the native frame
+        # (board F3). Decided here, before the first render, from the
+        # module flag main() sets via apply_high_contrast.
+        self._frameless = frame_mode(HC) == "frameless"
+        if self._frameless:
+            self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
         self._fit_startup()
         self.library_base = Path(library_dir) if library_dir else None
         self.layout = None
@@ -1389,6 +1568,11 @@ class StudioWindow(QMainWindow):
         for keys, fn in (("F1", lambda: self.go("about")),
                          ("Escape", self._escape)):
             QShortcut(QKeySequence(keys), self, activated=fn)
+        if self._frameless:
+            # A frameless window has no system menu, so bind the close
+            # shortcut Windows users reach for explicitly. closeEvent
+            # still refuses mid-write, in words.
+            QShortcut(QKeySequence("Alt+F4"), self, activated=self.close)
         for i, page in enumerate(("card", "tracks", "graffiti", "backups"), 1):
             QShortcut(QKeySequence(f"Ctrl+{i}"), self,
                       activated=lambda pg=page: self.go(pg))
@@ -1437,6 +1621,59 @@ class StudioWindow(QMainWindow):
         if self.page == "rename" and hasattr(self, "_f_rename"):
             self.rename_name = self._f_rename.text()
         self.render()
+
+    # -------------------------------------------------- window frame
+    def _toggle_maximized(self):
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if (getattr(self, "_frameless", False)
+                and e.type() == QEvent.Type.WindowStateChange):
+            # The maximise button's name and glyph, and the shell's
+            # outer margins, follow the window state; rebuild once the
+            # state has settled rather than inside the change itself.
+            QTimer.singleShot(0, self.render)
+
+    def eventFilter(self, obj, e):
+        """Edge presses and edge cursors for the frameless frame.
+
+        Only the painted ground answers: the resize band (8 px) is
+        narrower than the shell margins, so no working control can
+        sit inside it, and nothing here ever consumes a press that
+        lands on a control. Maximised windows have no resize edges."""
+        if getattr(self, "_frameless", False) and not self._closing:
+            if (e.type() == QEvent.Type.MouseButtonPress
+                    and e.button() == Qt.MouseButton.LeftButton
+                    and not self.isMaximized()
+                    and isinstance(obj, QWidget)
+                    and obj.property("frame_surface")
+                    and obj.window() is self):
+                pos = self.mapFromGlobal(QCursor.pos())
+                names = resize_edges(pos.x(), pos.y(),
+                                     self.width(), self.height())
+                if names:
+                    handle = self.windowHandle()
+                    if handle is not None:
+                        handle.startSystemResize(_qt_edges(names))
+                        return True
+            elif (e.type() == QEvent.Type.MouseMove
+                    and not e.buttons()
+                    and isinstance(obj, QWidget)
+                    and obj.property("frame_surface")
+                    and obj.window() is self):
+                pos = self.mapFromGlobal(QCursor.pos())
+                names = () if self.isMaximized() else resize_edges(
+                    pos.x(), pos.y(), self.width(), self.height())
+                cursor = _EDGE_CURSORS.get(names)
+                if cursor is None:
+                    obj.unsetCursor()
+                else:
+                    obj.setCursor(cursor)
+        return super().eventFilter(obj, e)
 
     def closeEvent(self, e):
         if self.busy:  # never kill a write halfway by closing the window
@@ -1776,9 +2013,17 @@ class StudioWindow(QMainWindow):
         focus_id = focused.property("focus_id") if focused else None
         was_kb = bool(getattr(focused, "_kb_focus", False)
                       or isinstance(focused, QLineEdit))
-        ground = Ground(); gb = vbox(ground, (16, 14, 16, 14), 0)
+        ground = Ground()
+        ground.setProperty("frame_surface", True)
+        # A maximised frameless window fills its screen: the shell's
+        # outer margins go away with the frame they were spacing.
+        gb = vbox(ground, (0, 0, 0, 0) if (self._frameless
+                                           and self.isMaximized())
+                  else (16, 14, 16, 14), 0)
         frame = Frame(); gb.addWidget(frame)
         b = vbox(frame, (0, 0, 0, 0), 0)
+        if self._frameless:
+            b.addWidget(TitleBar(self))
         b.addWidget(self._header())
         rule = QWidget(); rb = vbox(rule, (22, 2, 22, 0), 0); rb.addWidget(DripRule())
         b.addWidget(rule)
