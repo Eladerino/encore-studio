@@ -28,7 +28,7 @@ except Exception:
 class HighContrastTokenTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.app = QApplication([])
+        cls.app = QApplication.instance() or QApplication([])
 
     def _palette(self):
         # A palette whose roles are all distinct, with the classic
