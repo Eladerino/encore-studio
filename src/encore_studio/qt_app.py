@@ -79,7 +79,7 @@ from . import tools as studio_tools
 from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
                   verify_adx)
 from .common import (JOINED_TRACKS_ENABLED, JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
-                     human_bytes)
+                     human_bytes, sha256_file)
 from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
                         ConvertOptions, LoopRequest, convert_track,
                         ffmpeg_override, ffmpeg_status, probe_audio, FfmpegStatus,
@@ -93,6 +93,11 @@ from .mods import (NO_GAME_NAMES, UNTESTED_NOTE, list_packs, make_graffiti,
                    clean_song_name, default_song_title, tape_unshown,
                    graffiti_target)
 from .library import default_library_dir, nearest_existing
+from .titles import (ARTIST_NOTE, FALLBACK_FONT_NOTE, HONESTY_ENTRY,
+                     TRACKS_PAGE_LINE, artist_problem, banner_preview,
+                     load_master, save_master, set_entry as set_title_entry,
+                     title_problem)
+
 from .saves import PUT_BACK_STEPS, copy_saves
 from .manifest import manifest_summary
 from .transactions import (apply_missing_folder_repair, apply_plan,
@@ -101,7 +106,7 @@ from .transactions import (apply_missing_folder_repair, apply_plan,
                            plan_adopt_unmanaged, plan_install_tracks,
                            plan_missing_folder_repair,
                            plan_remove_library_tracks, plan_rename_track,
-                           plan_track_changes, plan_undo_last,
+                           plan_track_changes, plan_undo_last, titles_scan,
                            prepare_zip_track_import, recovery_options,
                            save_backup_status, source_problem,
                            transaction_history)
@@ -1506,6 +1511,58 @@ class _ReplaceSongDialog(QDialog):
         self.accept()
 
 
+
+class _ImportTitlesDialog(QDialog):
+    """Titles for imported ADX files (spec 3.1): one Title and Artist
+    per file, each prefilled from the file's leaf stem. The preview
+    under each title shows the exact string the banner will show.
+    Cancelling imports nothing."""
+
+    def __init__(self, window, names):
+        super().__init__(window)
+        self.setWindowTitle("Titles for the imported tracks")
+        self.setModal(True)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+        lay.addWidget(L("Titles for the imported tracks", 18, W, 900, True))
+        lay.addWidget(L(HONESTY_ENTRY, 13.5, W, wrap=True))
+        self._rows = []
+        for name in names:
+            lay.addWidget(L(name, 13.5, W, 700))
+            title = QLineEdit(Path(name).stem, self)
+            artist = QLineEdit("", self)
+            preview = L("", 12.5, DIM2, wrap=True)
+
+            def _refresh(_text="", t=title, leaf=name, pv=preview):
+                text, fallback = banner_preview(leaf, t.text())
+                pv.setText("In game it will show: " + text
+                           + (". It " + FALLBACK_FONT_NOTE + "."
+                              if fallback else "."))
+            title.textChanged.connect(_refresh)
+            _refresh()
+            lay.addWidget(title)
+            lay.addWidget(preview)
+            lay.addWidget(L("Artist", 12.5, DIM2))
+            lay.addWidget(artist)
+            lay.addWidget(L(ARTIST_NOTE, 12.5, DIM2, wrap=True))
+            self._rows.append((name, title, artist))
+        buttons = QWidget(); bb = hbox(buttons, spacing=10)
+        bb.addWidget(Btn("Import", "primary", on_click=self.accept,
+                         desc="Import the files with these titles."))
+        bb.addWidget(Btn("Cancel", "ghost", on_click=self.reject,
+                         desc="Import nothing."))
+        bb.addStretch(1)
+        lay.addWidget(buttons)
+
+    def titles(self):
+        out = {}
+        for name, title, artist in self._rows:
+            if title.text().strip():
+                out[name] = (title.text(), artist.text())
+        return out
+
+
 # ------------------------------------------------------- window frame
 # Frameless main window (Brandon's call, Dec 21, 2026; feasibility in
 # checkpoints/icon-and-download-2026-12-20.md, item 4). The geometry
@@ -1705,6 +1762,8 @@ class StudioWindow(QMainWindow):
         self.zip_import = None      # kept until apply or abandon, then closed
         self.zip_name = ""
         self.rename_for = None; self.rename_name = ""
+        self.rename_title = ""; self.rename_artist = ""
+        self.convert_title = ""; self.convert_artist = ""
         self.b_jump = "Changes"; self.sel_change = None
         self.recovery_id = ""; self.recovery_action = ""
         self.convert_ack = False; self.convert_probe = None
@@ -2640,6 +2699,7 @@ class StudioWindow(QMainWindow):
                     ("checklist", lambda: checklist(layout)),
                     ("manifest", lambda: manifest_summary(layout.game_dir)),
                     ("tracks", lambda: list_tracks(layout)),
+                    ("titles", lambda: titles_scan(layout)),
                     ("packs", lambda: list_packs(layout)),
                     ("overlaps", lambda: pack_overlaps(layout))):
                 try:
@@ -3202,7 +3262,8 @@ class StudioWindow(QMainWindow):
                                             on_click=self._choose_folder)))
             return sub, main, help_rail("Tracks", [
                 "Your tracks are kept on this PC. Turning one on copies it "
-                "to the card. Turning it off removes only the card copy."])
+                "to the card. Turning it off removes only the card copy.",
+                TRACKS_PAGE_LINE])
         self._tracks_error = None
         entries = self._entries()
         _tstate, _tvalue = self._scan_get("tracks") if self.layout else ("ready", None)
@@ -3216,7 +3277,7 @@ class StudioWindow(QMainWindow):
                                          "changed.")])
             return sub, main, help_rail("Tracks", [
                 "Your tracks are kept on this PC. Turning one on copies "
-                "it to the card."])
+                "it to the card.", TRACKS_PAGE_LINE])
         if _tstate == "error":
             main = self._main([section("Tracks"),
                                empty_box("Studio could not check the tracks",
@@ -3273,7 +3334,30 @@ class StudioWindow(QMainWindow):
                 L("Your tracks are kept on this PC. Turning one on copies it "
                   "to the card. Turning it off removes only the card copy. "
                   "Joined tracks are not available in this version.",
-                  12.5, DIM2, wrap=True)]
+                  12.5, DIM2, wrap=True),
+                note(TRACKS_PAGE_LINE)]
+        _tstate2, _tscan = self._scan_get("titles")
+        if _tstate2 == "ready" and _tscan is not None:
+            if _tscan.get("problem"):
+                rows.append(note("The track titles table could not be "
+                                 "read: " + str(_tscan["problem"])))
+            if _tscan.get("drift"):
+                rows.append(note(
+                    "The titles.txt on the card does not match the "
+                    "titles in your library on this PC. It may have "
+                    "been edited by hand. Studio's library copy is "
+                    "the source, and the next change that touches "
+                    "your tracks writes that copy over it."))
+            for _orphan in _tscan.get("orphans", []):
+                rows.append(note(
+                    f"The title for {_orphan.file} ({_orphan.title}) "
+                    "names a track that is not in the library or on "
+                    "the card. It is listed here, and it goes away "
+                    "at the next change you apply, shown in that "
+                    "change's review. Nothing is pruned while you "
+                    "are only looking."))
+            for _warn in _tscan.get("warnings", []):
+                rows.append(note(_warn))
         # Listable, not Studio-strict: a mono track takes a place and
         # must not be told it takes none. Strict health is on the row.
         invalid = [e for e in entries if e.active_path is not None
@@ -3495,6 +3579,15 @@ class StudioWindow(QMainWindow):
 
     def _open_rename(self, entry):
         self.rename_for = entry.name; self.rename_name = entry.name
+        self.rename_title = ""; self.rename_artist = ""
+        if self.layout is not None:
+            try:
+                existing = load_master(self.library_dir).get(entry.name)
+            except Exception:
+                existing = None
+            if existing is not None:
+                self.rename_title = existing.title
+                self.rename_artist = existing.artist
         self.go("rename")
 
     def _rename(self):
@@ -3514,12 +3607,25 @@ class StudioWindow(QMainWindow):
         self._f_rename.setAccessibleDescription(
             "The whole file name, including .adx. At most 95 bytes. A name "
             "Windows or the card would treat as another track is refused.")
+        self._f_title = field(self.rename_title, name="Track title")
+        self._f_artist = field(self.rename_artist, name="Artist")
+        self._rename_preview = note("")
+        def _refresh_preview(_text=""):
+            leaf = self._f_rename.text().strip() or entry.name
+            text, fallback = banner_preview(leaf, self._f_title.text())
+            self._rename_preview.setText(
+                "In game it will show: " + text
+                + (". It " + FALLBACK_FONT_NOTE + "."
+                   if fallback else "."))
+        self._f_title.textChanged.connect(_refresh_preview)
         count = note("")
         def recount(text):
             count.setText(f"{len(text.encode())} of 95 bytes, including .adx. "
                           "Checked by the core name rules at Review.")
         recount(self.rename_name)
         self._f_rename.textChanged.connect(recount)
+        self._f_rename.textChanged.connect(_refresh_preview)
+        _refresh_preview()
         where = {"active": "On the card and in your library: both copies move "
                            "together.",
                  "disabled": "Only on this PC: nothing is written to the card.",
@@ -3534,14 +3640,25 @@ class StudioWindow(QMainWindow):
                   "change is refused, because a card may see it as the same "
                   "name.", 13.5, DIM, wrap=True),
                 lbl("New file name"), self._f_rename, count,
+                lbl("Title"), self._f_title, self._rename_preview,
+                lbl("Artist"), self._f_artist, note(ARTIST_NOTE),
+                note(HONESTY_ENTRY),
+                note("Editing the title does not rename the file, and "
+                     "renaming the file does not clear the title. "
+                     "Clear the title to take the entered title away; "
+                     "the track then shows its file name."),
                 note("If you picked this track for an area's soundtrack in "
                      "Encore, Encore remembers it by name, so a renamed "
                      "track has to be picked again there. No suggested name "
                      "is invented for you.")]
         def review():
             self.rename_name = self._f_rename.text().strip()
-            self._plan(lambda: plan_rename_track(self.layout, entry.name,
-                                                 self.rename_name), "tracks")
+            self.rename_title = self._f_title.text()
+            self.rename_artist = self._f_artist.text()
+            self._plan(lambda: plan_rename_track(
+                self.layout, entry.name, self.rename_name,
+                title=self.rename_title, artist=self.rename_artist),
+                "tracks")
         bar = actionbar(Btn("Back", icon="undo",
                             on_click=lambda: self.go("tracks")), None,
                         Btn("Review rename", "primary", "arrow",
@@ -3557,10 +3674,15 @@ class StudioWindow(QMainWindow):
     def _import_adx(self):
         picked, _ = QFileDialog.getOpenFileNames(
             self, "Choose finished ADX tracks", "", "ADX tracks (*.adx)")
-        if picked:
-            self._plan(lambda: plan_install_tracks(self.layout, picked,
-                                                   destination="library"),
-                       "tracks")
+        if not picked:
+            return
+        dialog = _ImportTitlesDialog(self, [Path(p).name for p in picked])
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        entered = dialog.titles()
+        self._plan(lambda: plan_install_tracks(
+            self.layout, picked, destination="library", titles=entered),
+            "tracks")
 
     # ------------------------------------------------------------ review
     def _table(self, groups):
@@ -3987,6 +4109,11 @@ class StudioWindow(QMainWindow):
         if picked:
             self.convert_source = Path(picked)
             self.convert_name = self.convert_source.stem
+            # Title prefill: the source file's name. (The probe proves
+            # name, size and duration only, so no tag value is
+            # invented for the prefill.)
+            self.convert_title = self.convert_source.stem
+            self.convert_artist = ""
             self.convert_ack = False  # the silence choice is per song
             self.convert_loop = False; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
@@ -4070,6 +4197,27 @@ class StudioWindow(QMainWindow):
         lb.addWidget(note(f".adx · {n} of 95 bytes. Letters Windows treats "
                           "as the same name as another track are refused by "
                           "the core name rules."))
+        lb.addWidget(lbl("Title"))
+        self._f_convert_title = field(self.convert_title, name="Track title")
+        lb.addWidget(self._f_convert_title)
+        self._convert_preview = note("")
+        def _refresh_convert_preview(_text=""):
+            leaf = (self._f_name.text().strip() or "your-song") + ".adx"
+            text, fallback = banner_preview(
+                leaf, self._f_convert_title.text())
+            self._convert_preview.setText(
+                "In game it will show: " + text
+                + (". It " + FALLBACK_FONT_NOTE + "."
+                   if fallback else "."))
+        self._f_convert_title.textChanged.connect(_refresh_convert_preview)
+        self._f_name.textChanged.connect(_refresh_convert_preview)
+        _refresh_convert_preview()
+        lb.addWidget(self._convert_preview)
+        lb.addWidget(lbl("Artist"))
+        self._f_convert_artist = field(self.convert_artist, name="Artist")
+        lb.addWidget(self._f_convert_artist)
+        lb.addWidget(note(ARTIST_NOTE))
+        lb.addWidget(note(HONESTY_ENTRY))
         lb.addStretch(1)
         right = QWidget(); rb = vbox(right, spacing=8)
         rb.addWidget(lbl("When the song ends"))
@@ -4170,6 +4318,12 @@ class StudioWindow(QMainWindow):
     def _save_convert_fields(self):
         if hasattr(self, "_f_name"):
             self.convert_name = self._f_name.text().strip()
+            if getattr(self, "_f_convert_title", None) is not None:
+                try:
+                    self.convert_title = self._f_convert_title.text()
+                    self.convert_artist = self._f_convert_artist.text()
+                except RuntimeError:
+                    pass
             self.convert_start = self._f_start.text()
             self.convert_end = self._f_end.text()
             self.convert_fade = self._f_fade.text()
@@ -4244,6 +4398,13 @@ class StudioWindow(QMainWindow):
         # The name is a leaf or nothing: ../ in the field must not walk
         # the destination out of the library tracks folder.
         name_bad = track_name_problem(self.convert_name + ".adx")
+        title_bad = (title_problem(self.convert_title)
+                     if self.convert_title.strip() else None) or \
+            (artist_problem(self.convert_artist)
+             if self.convert_artist.strip() else None)
+        if title_bad:
+            rows.append(banner("red", "That title cannot be stored",
+                               title_bad + ". Nothing was written."))
         _options, numbers_bad = self._convert_options()
         numbers_bad = numbers_bad or self._loop_request()[1]
         source_bad = (source_problem(self.layout, self.convert_source)
@@ -4262,7 +4423,7 @@ class StudioWindow(QMainWindow):
         primary = Btn("Convert", "primary", "arrow",
                       focus_id="btn:do-convert", on_click=self._do_convert)
         primary.setEnabled((self.convert_loop or self.convert_ack)
-                           and not exists and not name_bad
+                           and not exists and not name_bad and not title_bad
                            and not numbers_bad and not source_bad
                            and self._ffmpeg_status().available)
         bar = actionbar(Btn("Back", icon="undo", on_click=lambda: self.go("convert")),
@@ -4275,6 +4436,10 @@ class StudioWindow(QMainWindow):
         options, bad = self._convert_options()
         loop, loop_bad = self._loop_request()
         bad = bad or loop_bad or track_name_problem(self.convert_name + ".adx") or (
+            title_problem(self.convert_title)
+            if self.convert_title.strip() else None) or (
+            artist_problem(self.convert_artist)
+            if self.convert_artist.strip() else None) or (
             source_problem(self.layout, self.convert_source)
             if self.layout and self.convert_source else None)
         if bad:
@@ -4283,9 +4448,23 @@ class StudioWindow(QMainWindow):
         source = self.convert_source
 
         def on_ok(result):
+            title_note = ""
+            if self.convert_title.strip():
+                try:
+                    table = load_master(self.library_dir)
+                    set_title_entry(
+                        table, result.path.name, self.convert_title,
+                        self.convert_artist,
+                        sha256_file(result.path))
+                    save_master(self.library_dir, table)
+                    title_note = (" Its title is saved in your library "
+                                  "for Encore to show.")
+                except Exception as exc:
+                    title_note = f" Its title was not saved: {exc}"
             self.done_text = (f"Converted {result.path.name}. "
                               f"{result.verify_reason}. "
                               + " ".join(result.warnings)
+                              + title_note
                               + " It is in your library only; turn it on "
                                 "behind Review to copy it to the card. "
                                 "Conversion is not journalled, so there is "

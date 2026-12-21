@@ -69,6 +69,9 @@ from .common import (JOINED_TRACKS_GATED, DriftRefusal, Refusal, ascii_fold,
 from .archive import (ArchiveRefusal, ArchiveReport, extract_zip_safely,
                       inspect_zip)
 from .detection import NRO_NAME, Layout, active_track_files
+from .titles import (MASTER_NAME, STAGED_NAME, TitlesTable, TitleEntry,
+                     artist_problem, find_orphans, load_master,
+                     render_titles, title_problem)
 from .library import nearest_existing
 
 JOURNAL_ALLOWANCE = 64 * 1024
@@ -81,7 +84,8 @@ def library_tracks(layout: Layout) -> Path:
 def _allowed_roots(layout: Layout) -> tuple[Path, ...]:
     return (layout.custom_tracks, layout.mods_dir,
             layout.library_dir / "tracks", layout.library_dir / "graffiti",
-            layout.library_dir / "mods")
+            layout.library_dir / "mods",
+            layout.library_dir / MASTER_NAME)
 
 
 def _in_tracks(layout: Layout, path: Path) -> bool:
@@ -239,6 +243,13 @@ class Operation:
     existing_sha256: str | None = None
     existing_size: int = 0
     volume: str = "library"  # where the target lands: "card" or "library"
+    # Generated contents (the titles tables) ride on the operation
+    # itself instead of a source file: a plan is a dry run and writes
+    # nothing, so there is no honest source file to point at. The
+    # source_sha256/source_size fields carry the content's hash and
+    # length, and undo never needs the source (it works from the PC
+    # backups), exactly as for an outside source.
+    content: bytes | None = None
 
     def describe(self, layout: Layout) -> str:
         rel = _display(layout, self.target)
@@ -478,9 +489,223 @@ def _cap_check(layout: Layout, plan: Plan, card_adds: int = 0) -> None:
             f"custom_tracks will be full at {MAX_ACTIVE_TRACKS} valid tracks.")
 
 
+# ------------------------------------------------------------- titles
+# The titles table (titles.py, spec sections 2-3): the library master
+# jsrf-titles.txt is the single source of entered titles, and the
+# staged copy custom_tracks/titles.txt is regenerated whole from it
+# inside the same journalled transaction as the track changes it
+# describes. Undo therefore restores the prior table with the prior
+# names, and the table never touches saves, options or the NRO.
+
+def _titles_sync(layout: Layout, plan: Plan, entered=None,
+                 rename_map=None, cleared=None) -> Plan:
+    """Fold the titles tables into a track plan, in place.
+
+    entered maps a conflict key to (leaf, title, artist) for titles
+    entered with this change. rename_map maps an old conflict key to
+    the new leaf, so a rename moves its entry in the same transaction.
+    Entries naming no resulting library or card track are orphans:
+    they are pruned from the master here, at apply time, with the
+    prune named in the plan warnings where Review shows it, never
+    silently mid-scan.
+    """
+    try:
+        master = load_master(layout.library_dir)
+    except Refusal as exc:
+        plan.refusals.append(exc.message)
+        return plan
+    # The resulting track sets, worked out from the plan operations.
+    library = {conflict_key(p.name): p.name
+               for p in _tracks_by_fold(library_tracks(layout)).values()}
+    card = {conflict_key(p.name): p.name for p in active_track_files(layout)}
+    touches_card = plan.touches_card
+    for op in plan.operations:
+        if op.volume == "card":
+            touches_card = True
+        if not is_adx_leaf(op.target.name):
+            continue
+        if _in_tracks(layout, op.target):
+            result = card
+        elif is_within(op.target, library_tracks(layout)):
+            result = library
+        else:
+            continue
+        if op.kind == "remove":
+            result.pop(conflict_key(op.target.name), None)
+        else:
+            result[conflict_key(op.target.name)] = op.target.name
+    known = dict(library)
+    known.update(card)
+    # Hash of each resulting card track, for the advisory sha256=
+    # refresh at restage: a plan source hash where the change writes
+    # the card copy, the file's own hash where it is already there.
+    card_hashes: dict[str, str] = {}
+    for op in plan.operations:
+        if (op.volume == "card" and _in_tracks(layout, op.target)
+                and is_adx_leaf(op.target.name)
+                and op.kind in ("add", "replace")
+                and op.source_sha256 is not None):
+            card_hashes[conflict_key(op.target.name)] = op.source_sha256
+    for key, leaf in card.items():
+        if key not in card_hashes:
+            path = layout.custom_tracks / leaf
+            if path.is_file():
+                card_hashes[key] = sha256_file(path)
+    entries: list[TitleEntry] = []
+    renamed = rename_map or {}
+    entered = entered or {}
+    for entry in master.entries:
+        key = conflict_key(entry.file)
+        if key in renamed:
+            entry = TitleEntry(renamed[key], entry.title, entry.artist,
+                               entry.sha256, dict(entry.extra))
+            key = conflict_key(entry.file)
+        if key in entered:
+            leaf, title, artist = entered[key]
+            entry = TitleEntry(leaf, title, artist, entry.sha256,
+                               dict(entry.extra))
+            key = conflict_key(entry.file)
+        if key in (cleared or set()):
+            continue  # the entered title was cleared with this change
+        if key not in known:
+            continue  # orphan: pruned below, with the prune in Review
+        if key in card_hashes:
+            entry.sha256 = card_hashes[key]
+        entry.file = known[key]
+        entries.append(entry)
+    for key, (leaf, title, artist) in entered.items():
+        if not any(conflict_key(e.file) == key for e in entries):
+            if key in known:
+                entries.append(TitleEntry(
+                    known[key], title, artist, card_hashes.get(key, "")))
+    # The prune list is simply the master entries that did not survive.
+    surviving = {conflict_key(e.file) for e in entries}
+    pruned = [e for e in master.entries
+              if conflict_key(e.file) not in surviving
+              and conflict_key(e.file) not in renamed]
+    if pruned:
+        plan.warnings.append(
+            "Title entries for tracks that are not in the library or "
+            "on the card go away in this change: "
+            + ", ".join(e.file for e in pruned) + ".")
+    new_master = TitlesTable(entries)
+    new_bytes = render_titles(new_master) if entries else None
+    master_file = layout.library_dir / MASTER_NAME
+    current = master_file.read_bytes() if master_file.is_file() else None
+    if new_bytes is None:
+        if current is not None:
+            plan.operations.append(_content_op(
+                layout, "remove", master_file, None, existing=master_file))
+    elif current != new_bytes:
+        kind = "replace" if current is not None else "add"
+        plan.operations.append(_content_op(
+            layout, kind, master_file, new_bytes,
+            existing=master_file if current is not None else None))
+    if touches_card:
+        staged_entries = [e for e in entries
+                          if conflict_key(e.file) in card]
+        staged_file = layout.custom_tracks / STAGED_NAME
+        staged_current = (staged_file.read_bytes()
+                          if staged_file.is_file() else None)
+        if not staged_entries:
+            if staged_current is not None:
+                plan.operations.append(_content_op(
+                    layout, "remove", staged_file, None,
+                    existing=staged_file))
+        else:
+            staged_bytes = render_titles(TitlesTable(staged_entries))
+            if staged_current != staged_bytes:
+                if staged_current is not None:
+                    # A staged copy the master would not have written
+                    # is a hand edit: drift, flagged here; this apply
+                    # overwrites it, as the spec settles.
+                    before = TitlesTable(
+                        [e for e in master.entries
+                         if conflict_key(e.file) in
+                         {conflict_key(p.name)
+                          for p in active_track_files(layout)}])
+                    for e in before.entries:
+                        live = layout.custom_tracks / e.file
+                        if live.is_file():
+                            e.sha256 = sha256_file(live)
+                    if staged_current != render_titles(before):
+                        plan.warnings.append(
+                            "The titles.txt on the card was edited by "
+                            "hand or by another tool. Studio's library "
+                            "copy is the source, and this change writes "
+                            "that copy over it.")
+                kind = "replace" if staged_current is not None else "add"
+                plan.operations.append(_content_op(
+                    layout, kind, staged_file, staged_bytes,
+                    existing=staged_file if staged_current is not None
+                    else None))
+    return plan
+
+
+def _content_op(layout: Layout, kind: str, target: Path,
+                content: bytes | None,
+                existing: Path | None = None) -> Operation:
+    import hashlib as _hashlib
+    return Operation(
+        kind, target, None,
+        _hashlib.sha256(content).hexdigest() if content is not None else None,
+        len(content) if content is not None else 0,
+        sha256_file(existing) if existing is not None else None,
+        existing.stat().st_size if existing is not None else 0,
+        _volume_of(layout, target), content)
+
+
+def titles_scan(layout: Layout) -> dict:
+    """Read-only titles state for the Tracks page: the master entries,
+    the orphans (listed on scan, pruned only at the next apply), the
+    stale-sha advisory warnings, and whether the staged card copy has
+    drifted from what the master would write. Writes nothing."""
+    out = {"entries": [], "orphans": [], "warnings": [], "drift": False,
+           "problem": None}
+    try:
+        master = load_master(layout.library_dir)
+    except Refusal as exc:
+        out["problem"] = exc.message
+        return out
+    out["entries"] = list(master.entries)
+    library = _tracks_by_fold(library_tracks(layout))
+    card = {conflict_key(p.name): p for p in active_track_files(layout)}
+    known = set(library) | set(card)
+    out["orphans"] = find_orphans(master, known)
+    hashes = {}
+    for key, path in card.items():
+        if path.is_file():
+            hashes[key] = sha256_file(path)
+    for key, path in library.items():
+        if key not in hashes and path.is_file():
+            hashes[key] = sha256_file(path)
+    from .titles import stale_sha_warnings
+    out["warnings"] = stale_sha_warnings(master, hashes)
+    staged_file = layout.custom_tracks / STAGED_NAME
+    if staged_file.is_file():
+        staged_entries = []
+        for entry in master.entries:
+            if conflict_key(entry.file) in card:
+                refreshed = TitleEntry(entry.file, entry.title,
+                                       entry.artist, entry.sha256,
+                                       dict(entry.extra))
+                live = card[conflict_key(entry.file)]
+                if live.is_file():
+                    refreshed.sha256 = sha256_file(live)
+                staged_entries.append(refreshed)
+        expected = (render_titles(TitlesTable(staged_entries))
+                    if staged_entries else None)
+        out["drift"] = staged_file.read_bytes() != expected
+    elif any(conflict_key(e.file) in card for e in master.entries):
+        out["drift"] = True
+    return out
+
+
+
 def plan_install_tracks(layout: Layout, sources: list[str | Path],
                         destination: str = "active", on_conflict: str = "refuse",
                         target_names: dict[str, str] | None = None,
+                        titles: dict[str, tuple[str, str]] | None = None,
                         card_free_bytes: int | None = None,
                         library_free_bytes: int | None = None) -> Plan:
     """Dry run for installing finished ADX tracks. Writes nothing.
@@ -501,6 +726,7 @@ def plan_install_tracks(layout: Layout, sources: list[str | Path],
     masters = _tracks_by_fold(library_tracks(layout))
     card = {conflict_key(p.name): p for p in active_track_files(layout)}
     seen: dict[str, str] = {}
+    entered: dict[str, tuple[str, str, str]] = {}
     card_adds = 0
     for raw in sources:
         src = Path(raw)
@@ -568,8 +794,22 @@ def plan_install_tracks(layout: Layout, sources: list[str | Path],
                 "nothing to install under that name.")
             continue
         plan.operations.extend(ops)
+        wanted_title = (titles or {}).get(spelling)
+        if wanted_title is None and titles:
+            wanted_title = next(
+                (v for k, v in titles.items()
+                 if conflict_key(k) == key), None)
+        if wanted_title is not None:
+            title_text, artist_text = wanted_title
+            problem = title_problem(title_text) or artist_problem(artist_text)
+            if problem:
+                plan.refusals.append(f"{spelling}: {problem}.")
+            else:
+                entered[key] = (spelling, title_text.strip(),
+                                artist_text.strip())
     if destination == "active":
         _cap_check(layout, plan, card_adds)
+    _titles_sync(layout, plan, entered=entered)
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
 
 
@@ -587,7 +827,7 @@ def _named(plan: Plan, names: list[str]):
 def plan_enable_tracks(layout: Layout, names: list[str],
                        card_free_bytes: int | None = None,
                        library_free_bytes: int | None = None,
-                       _check_cap: bool = True) -> Plan:
+                       _check_cap: bool = True, _sync: bool = True) -> Plan:
     """Copy masters to the card. The PC library master always stays."""
     plan = Plan("Enable tracks from the PC library")
     masters = _tracks_by_fold(library_tracks(layout))
@@ -619,12 +859,15 @@ def plan_enable_tracks(layout: Layout, names: list[str],
         adds += 1
     if _check_cap:
         _cap_check(layout, plan, adds)
+    if _sync:
+        _titles_sync(layout, plan)
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
 
 
 def plan_disable_tracks(layout: Layout, names: list[str],
                         card_free_bytes: int | None = None,
-                        library_free_bytes: int | None = None) -> Plan:
+                        library_free_bytes: int | None = None,
+                        _sync: bool = True) -> Plan:
     """Remove card copies, keeping the master on the PC.
 
     A matching master must already exist, or the named card track is
@@ -655,6 +898,8 @@ def plan_disable_tracks(layout: Layout, names: list[str],
                 f"{active.name} was on the card only, so it is copied into "
                 "this PC library and read back by hash before the card copy goes.")
         plan.operations.append(_op(layout, "remove", active, existing=active))
+    if _sync:
+        _titles_sync(layout, plan)
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
 
 
@@ -724,10 +969,12 @@ def plan_remove_library_tracks(layout: Layout, names: list[str],
         "A disabled track stays in the PC library and takes no card space. "
         "Removing keeps a per-change PC backup, so it may free little "
         "PC space until backups are dealt with separately.")
+    _titles_sync(layout, plan)
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
 
 
 def plan_rename_track(layout: Layout, name: str, new_name: str,
+                      title: str | None = None, artist: str | None = None,
                       card_free_bytes: int | None = None,
                       library_free_bytes: int | None = None) -> Plan:
     """Dry run for renaming one track everywhere it exists.
@@ -797,6 +1044,37 @@ def plan_rename_track(layout: Layout, name: str, new_name: str,
                                    existing=entry.library_path))
     if entry.active_path is not None:
         _cap_check(layout, plan)
+    # The title entry moves with the file in this same transaction:
+    # the entry's file= becomes the new leaf, and an entered title or
+    # artist replaces the stored one. title=None keeps the entered
+    # title; a blank title clears it.
+    entered = {}
+    cleared = set()
+    if title is not None:
+        if title.strip():
+            problem = title_problem(title) or artist_problem(artist or "")
+            if problem:
+                plan.refusals.append(f"{wanted}: {problem}.")
+            else:
+                entered[conflict_key(wanted)] = (
+                    wanted, title.strip(), (artist or "").strip())
+        else:
+            cleared.add(conflict_key(wanted))
+    elif artist is not None:
+        try:
+            existing = load_master(layout.library_dir).get(entry.name)
+        except Refusal:
+            existing = None
+        if existing is not None:
+            problem = artist_problem(artist)
+            if problem:
+                plan.refusals.append(f"{wanted}: {problem}.")
+            else:
+                entered[conflict_key(wanted)] = (
+                    wanted, existing.title, artist.strip())
+    _titles_sync(layout, plan, entered=entered,
+                 rename_map={conflict_key(entry.name): wanted},
+                 cleared=cleared)
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
 
 
@@ -1448,6 +1726,11 @@ def _check_plan_drift(layout: Layout, plan: Plan) -> None:
                 and op.source is not None and _has_joined_sidecar(op.source)):
             raise Refusal(JOINED_TRACKS_GATED + " Nothing was written.",
                           code="gated")
+        if op.content is not None and op.kind in ("add", "replace"):
+            import hashlib as _hashlib
+            if (_hashlib.sha256(op.content).hexdigest() != op.source_sha256
+                    or len(op.content) != op.source_size):
+                problems.append(f"{op.target.name} changed since the preview")
         if op.source is not None and op.kind in ("add", "replace"):
             if (not op.source.is_file() or sha256_file(op.source) != op.source_sha256
                     or op.source.stat().st_size != op.source_size):
@@ -1570,7 +1853,17 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
         # changes. A card copy is removed only in the second pass, when
         # its PC backup and any new master already read back correctly.
         for op, data in zip(plan.operations, ops):
-            if data["staged"]:
+            if data["staged"] and op.content is not None:
+                staged_path = _from_ref(layout, data["staged"])
+                staged_path.parent.mkdir(parents=True, exist_ok=True)
+                staged_path.write_bytes(op.content)
+                if sha256_file(staged_path) != op.source_sha256:
+                    raise Refusal(
+                        f"The staged copy of {op.target.name} did not "
+                        "read back with the expected hash, so the "
+                        "change stopped. The journal on this PC says "
+                        "how far it got.")
+            elif data["staged"]:
                 _copy_verified(op.source, _from_ref(layout, data["staged"]),
                                op.source_sha256,
                                f"The staged copy of {op.target.name}")
@@ -2742,9 +3035,10 @@ def plan_track_changes(layout: Layout, enable: list[str] | None = None,
         return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
     parts = []
     if disable:
-        parts.append(plan_disable_tracks(layout, disable))
+        parts.append(plan_disable_tracks(layout, disable, _sync=False))
     if enable:
-        parts.append(plan_enable_tracks(layout, enable, _check_cap=False))
+        parts.append(plan_enable_tracks(layout, enable, _check_cap=False,
+                                        _sync=False))
     for part in parts:
         plan.operations.extend(part.operations)
         plan.conflicts.extend(part.conflicts)
@@ -2759,4 +3053,5 @@ def plan_track_changes(layout: Layout, enable: list[str] | None = None,
         # at a time if that is what the user queued; the cap gates only
         # a queue that turns something on.
         _cap_check(layout, plan)
+    _titles_sync(layout, plan)
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)

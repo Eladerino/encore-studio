@@ -60,6 +60,13 @@ from .manifest import (
 )
 # mix.py is internal prototype history, deliberately not exported:
 # joined tracks are made by converter.render_joined_track instead.
+from .titles import (
+    MASTER_NAME as TITLES_MASTER_NAME,
+    STAGED_NAME as TITLES_STAGED_NAME,
+    TitleEntry, TitlesTable, banner_preview, find_orphans, load_master,
+    parse_titles_bytes, parse_titles_file, render_titles, save_master,
+    set_entry as set_title_entry, stale_sha_warnings,
+)
 from .transactions import (
     BackupInfo, FolderRepairPlan, HistoryEntry, HistoryReport, Plan,
     TrackEntry, TransactionResult, ZipTrackImport, apply_missing_folder_repair,
@@ -70,6 +77,7 @@ from .transactions import (
     plan_missing_folder_repair, plan_remove_library_tracks,
     plan_rename_track, plan_track_changes, plan_undo_last, prepare_zip_track_import,
     recovery_options, save_backup_status, source_problem, startup_status,
+    titles_scan,
     transaction_history, undo_last,
 )
 
