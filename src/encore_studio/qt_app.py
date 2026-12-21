@@ -1196,6 +1196,19 @@ class Frame(QWidget):
         p.drawPolygon(poly)
 
 
+def _still_alive(obj):
+    """True while the C++ side of a Qt object still exists. A worker
+    callback can be delivered after its window has been torn down;
+    touching the widgets then raises "Internal C++ object already
+    deleted" and, on the pinned PySide6, killed the test process in
+    teardown (0.1.1 release gate, Dec 21, 2026)."""
+    try:
+        from shiboken6 import isValid
+        return isValid(obj)
+    except Exception:
+        return True
+
+
 class _Worker(QObject):
     """One real core call off the GUI thread. Progress crosses back as a
     Qt signal, so the core callback never touches a widget: the worker
@@ -1360,6 +1373,7 @@ class StudioWindow(QMainWindow):
         self._p_bar = None; self._p_text = None; self._p_cancel = None
         self.busy = False; self._work = {}; self._thread = None
         self._worker = None; self._close_refused = False
+        self._closing = False  # window going away; drop late callbacks
         self._about_return = "card"; self._bucket = None
         self._tools_remove_armed = None  # tool name armed for removal
         if card_path:
@@ -1426,6 +1440,19 @@ class StudioWindow(QMainWindow):
     def closeEvent(self, e):
         if self.busy:  # never kill a write halfway by closing the window
             self._close_refused = True; self.render(); e.ignore(); return
+        # The window is going away. A worker that already reported
+        # done can still be winding its thread down, and its queued
+        # callbacks must not render into widgets that are about to be
+        # deleted: flag the close so they drop, and wait for the
+        # thread to finish before teardown (0.1.1 release-gate crash,
+        # Dec 21, 2026).
+        self._closing = True
+        thread = self._thread
+        if thread is not None and thread.isRunning():
+            # quit() directly, not only via the finished signal: that
+            # delivery is queued to this thread, which is about to
+            # block in wait() and would never deliver it.
+            thread.quit(); thread.wait()
         self._close_zip()
         super().closeEvent(e)
 
@@ -1670,9 +1697,13 @@ class StudioWindow(QMainWindow):
         self._worker.progress.connect(self._on_progress)
 
         def done(result):
+            if self._closing or not _still_alive(self):
+                return  # window torn down; drop the late completion
             self.busy = False; on_ok(result)
 
         def failed(message):
+            if self._closing or not _still_alive(self):
+                return  # window torn down; drop the late failure
             self.busy = False; self.page = error_page
             self.error = message; self.render()
 
@@ -1687,6 +1718,8 @@ class StudioWindow(QMainWindow):
     def _on_progress(self, payload):
         """GUI thread only (queued signal). Paint what the core reported,
         nothing interpolated and no time remaining."""
+        if self._closing or not _still_alive(self):
+            return  # window torn down; a late paint has nowhere to land
         self._work["progress"] = payload
         bar, text = self._p_bar, self._p_text
         if bar is None or text is None:
