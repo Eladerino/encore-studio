@@ -1,10 +1,10 @@
 """Encore Studio core: a UI-free mod stager library.
 
 Never a loader: it does not launch the game, inject anything, patch the
-NRO, or run mod code. No account, no telemetry. The only network use
-is downloading the two free tools (FFmpeg and vgmstream-cli) when the
-player asks, each hash-checked against the pins shipped in the package
-(see tools.py).
+NRO, or run mod code. No account, no telemetry. Network use happens only when the player asks: downloading the two
+free tools (FFmpeg and vgmstream-cli), each hash-checked against the
+pins shipped in the package (see tools.py), and the click-only check
+for a newer Studio release, which downloads nothing (see updates.py).
 
 The library is on the PC under Documents by default and keeps the master;
 the card holds an active copy.
@@ -31,6 +31,8 @@ from .tools import (InstallResult, LoopCheck, ToolStatus, check_loop,
                     should_prompt_setup, user_tool_path)
 from .tools import install as install_tool
 from .tools import remove_installed as remove_installed_tool
+from .updates import (UPDATE_HOSTS, UpdateCheckError, check_for_update,
+                      find_update, parse_version)
 from .archive import ArchiveReport, extract_zip_safely, inspect_zip
 from .common import (JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT,
                      DriftRefusal, GatedRefusal, Refusal)

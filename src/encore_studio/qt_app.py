@@ -76,6 +76,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox,
 
 from . import settings as studio_settings
 from . import tools as studio_tools
+from . import updates as studio_updates
 from .adx import (MAX_ACTIVE_TRACKS, is_listable_adx, track_name_problem,
                   verify_adx)
 from .common import (JOINED_TRACKS_ENABLED, JOINED_TRACKS_GATED, MANUAL_UPDATE_ABOUT_TEXT, Refusal,
@@ -1791,6 +1792,14 @@ class StudioWindow(QMainWindow):
         self._pins_error = None
         self._tools_prompt_deferred = False
         self._own_copy_deferred = False
+        # Update check (Phase 5): session-only, in memory, started
+        # only by the header click. "idle" / "checking" / "update" /
+        # "current" / "failed"; version and url are set for "update".
+        self._update_state = "idle"
+        self._update_version = ""
+        self._update_url = ""
+        self._update_thread = None
+        self._update_worker = None
         # Snapshot generation: bumped on every invalidation, so a
         # result computed before a write but delivered after it can
         # never repopulate a cache the write just cleared.
@@ -2481,9 +2490,94 @@ class StudioWindow(QMainWindow):
         else:
             self.setFocus()
 
+    def _update_control(self):
+        """The one spot beside the version in the header: the check
+        control at rest, a brief Checking while the worker runs, the
+        update offer when a newer release exists, and one plain line
+        for up to date or could not check. Present in both frame
+        modes because _header is shared; only the frameless strip is
+        mode-specific, and the version does not live there."""
+        state = self._update_state
+        if state == "checking":
+            return L("Checking...", 12.5, DIM, 600)
+        if state == "update":
+            return Btn(f"Update available: v{self._update_version}",
+                       "ghost", small=True,
+                       on_click=self._open_update_page,
+                       desc="Open the release page in your browser. "
+                            "Studio downloads nothing itself.")
+        if state == "current":
+            holder = QWidget(); hb = hbox(holder, spacing=10)
+            hb.addWidget(L("You're up to date", 12.5, DIM, 600))
+            hb.addWidget(Btn("Check for updates", "ghost", small=True,
+                             on_click=self._start_update_check))
+            return holder
+        holder = QWidget(); hb = hbox(holder, spacing=10)
+        if state == "failed":
+            hb.addWidget(L("Couldn't check for updates", 12.5, DIM, 600))
+        hb.addWidget(Btn("Check for updates", "ghost", small=True,
+                         on_click=self._start_update_check))
+        return holder
+
+    def _start_update_check(self):
+        """The header click, and the only way a check ever starts:
+        no startup call, no timer, no retry. The request runs in a
+        worker; the result settles on the GUI thread (_Invoker via
+        _wire_gui), so a slow or hung network never freezes the
+        window. The answer lives only in these fields."""
+        if self._update_state == "checking" or self._closing:
+            return
+        self._update_state = "checking"
+        self.render()
+        thread = QThread(self)
+        worker = _Worker(lambda _emit: studio_updates.check_for_update(
+            opener=self._update_opener))
+        self._update_thread = thread
+        self._update_worker = worker
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+
+        def settle(found):
+            self._update_thread = None
+            self._update_worker = None
+            if self._closing or not _still_alive(self):
+                return  # window torn down; drop the late result
+            if found:
+                self._update_state = "update"
+                self._update_version = found["version"]
+                self._update_url = found["url"]
+            else:
+                self._update_state = "current"
+            self.render()
+
+        def fail(_msg):
+            self._update_thread = None
+            self._update_worker = None
+            if self._closing or not _still_alive(self):
+                return
+            self._update_state = "failed"
+            self.render()
+
+        self._wire_gui(worker, thread, settle, fail)
+        thread.start()
+
+    # The opener the check uses; a seam for tests, which stub it so
+    # no test ever touches the network. None means the real guarded
+    # opener in updates.py.
+    _update_opener = None
+
+    def _open_update_page(self):
+        if self._update_url:
+            QDesktopServices.openUrl(QUrl(self._update_url))
+
     def _header(self):
         w = QWidget(); b = hbox(w, (22, 12, 22, 0), 18)
-        b.addWidget(Mark(), 0, Qt.AlignmentFlag.AlignBottom); b.addStretch(1)
+        b.addWidget(Mark(), 0, Qt.AlignmentFlag.AlignBottom)
+        version = QWidget(); vb = vbox(version, spacing=2)
+        vb.addWidget(L(f"Encore Studio v{__version__}", 12.5, DIM, 600))
+        vb.addWidget(self._update_control())
+        b.addWidget(version, 0, Qt.AlignmentFlag.AlignBottom)
+        b.addStretch(1)
         if self.layout:
             free, _ = free_of(self.layout.switch_dir)
             name = self.layout.sd_root.name or str(self.layout.sd_root)
