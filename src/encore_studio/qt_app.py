@@ -1515,6 +1515,7 @@ class StudioWindow(QMainWindow):
         # (board F3). Decided here, before the first render, from the
         # module flag main() sets via apply_high_contrast.
         self._frameless = frame_mode(HC) == "frameless"
+        self._closing = False  # set again below; the event filter can fire during _fit_startup
         if self._frameless:
             self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
             app = QApplication.instance()
@@ -1645,7 +1646,7 @@ class StudioWindow(QMainWindow):
         narrower than the shell margins, so no working control can
         sit inside it, and nothing here ever consumes a press that
         lands on a control. Maximised windows have no resize edges."""
-        if getattr(self, "_frameless", False) and not self._closing:
+        if getattr(self, "_frameless", False) and not getattr(self, "_closing", False):
             if (e.type() == QEvent.Type.MouseButtonPress
                     and e.button() == Qt.MouseButton.LeftButton
                     and not self.isMaximized()
