@@ -24,8 +24,6 @@
 name: Release
 
 on:
-  push:
-    branches: [ci-and-release]  # TEMPORARY dry run, removed before merge
   workflow_dispatch:
     inputs:
       version:
@@ -59,7 +57,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check
         env:
-          VERSION: ${{ (inputs.version || '0.1.0') }}
+          VERSION: ${{ inputs.version }}
           PUBLISH: ${{ inputs.publish }}
           REF: ${{ github.ref }}
         run: |
@@ -90,7 +88,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      VERSION: ${{ (inputs.version || '0.1.0') }}
+      VERSION: ${{ inputs.version }}
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,7 +160,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: EncoreStudio-${{ (inputs.version || '0.1.0') }}-windows
+          name: EncoreStudio-${{ inputs.version }}-windows
           retention-days: 14
           if-no-files-found: error
           path: |
@@ -181,14 +179,14 @@ jobs:
     permissions:
       contents: write
     env:
-      VERSION: ${{ (inputs.version || '0.1.0') }}
+      VERSION: ${{ inputs.version }}
       PRERELEASE: ${{ inputs.prerelease }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: EncoreStudio-${{ (inputs.version || '0.1.0') }}-windows
+          name: EncoreStudio-${{ inputs.version }}-windows
           path: out
 
       - name: Create the tag and release
