@@ -1298,7 +1298,10 @@ class _ToolsDialog(QDialog):
     def _own_copy(self):
         self._answer()
         self.accept()
-        self.window._pick_tools_missing()
+        # Deferred: the pickers (and a possible return to this dialog)
+        # run after this dialog's exec has unwound, not inside its
+        # click handler.
+        QTimer.singleShot(0, self.window._own_copy_tools)
 
     def _not_now(self):
         self._answer()
@@ -1504,6 +1507,24 @@ class StudioWindow(QMainWindow):
         for name in ("ffmpeg", "vgmstream"):
             if not studio_tools.find_tool(name).ok:
                 self._pick_tool_file(name)
+
+    def _own_copy_tools(self):
+        """The own-copy path from the first-launch tools dialog
+        (Brandon's note, Dec 20, 2026): run the pickers, and if a
+        tool is still missing afterwards - the picker was cancelled,
+        or the picked file failed its probe - come back to the tools
+        dialog with fresh statuses, so the download offer is still
+        right there instead of the player being left at a dead end.
+        The dialog's own buttons drive every return, so nothing
+        loops on its own; "Not now" still closes it for good."""
+        self._pick_tools_missing()
+        try:
+            statuses = {name: studio_tools.find_tool(name)
+                        for name in ("ffmpeg", "vgmstream")}
+        except Exception:
+            return  # a tools problem never stops Studio
+        if any(not status.ok for status in statuses.values()):
+            _ToolsDialog(self, statuses).exec()
 
     def _forget_tool(self, name):
         studio_tools.forget_user_tool(name)
