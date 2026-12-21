@@ -3,9 +3,8 @@
 #
 # Linux and macOS run all of it: FFmpeg from apt or Homebrew and PySide6
 # (with the Qt system libraries on Linux), under Qt's offscreen platform.
-# Windows runs it with
-# Studio's own pinned FFmpeg build (src/encore_studio/tool_pins.json,
-# hash-checked); a few tests that use POSIX shell-script stand-ins for
+# Windows runs it with Studio's own pinned FFmpeg build
+# (src/encore_studio/tool_pins.json, hash-checked); a few tests that use POSIX shell-script stand-ins for
 # FFmpeg and vgmstream skip there by design, and the run lists them.
 name: Tests
 
