@@ -18,6 +18,11 @@
   <code>Windows first</code> · <code>Python 3.12 + PySide6</code> · <code>no account, no telemetry</code> · <code>GPL-3.0-only code</code>
 </p>
 
+<p align="center">
+  <a href="https://github.com/Eladerino/encore-studio/actions/workflows/tests.yml"><img src="https://github.com/Eladerino/encore-studio/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/Eladerino/encore-studio/actions/workflows/release.yml"><img src="https://github.com/Eladerino/encore-studio/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+</p>
+
 ---
 
 > **Status: pre-release desk prototype.** Every feature Studio promises is built and wired into the
@@ -175,9 +180,31 @@ no game data.
 PYTHONPATH=src:tests python3 -m unittest discover -s tests -v
 ```
 
-- 200 tests. Two Qt-only tests skip without PySide6.
+- 231 tests. Two Qt-only tests skip without PySide6.
 - Tests that need FFmpeg skip when it is missing.
 - Some fixtures are POSIX-only and skip on Windows.
+
+GitHub Actions runs the whole suite on every push and pull request
+([`tests.yml`](.github/workflows/tests.yml)), on Linux, macOS and Windows. Linux and macOS run
+all 231 with FFmpeg and PySide6 installed; Windows uses Studio's own pinned FFmpeg, and the
+POSIX-only fixtures skip there. Each run's summary lists what skipped and why.
+
+### Making a release
+
+Releases are built by [`release.yml`](.github/workflows/release.yml) from `main`. In the
+Actions tab, pick **Release**, then **Run workflow** on `main`, type the version (for example
+`0.1.0`), and choose:
+
+- **publish** off (the default): a dry run. The tests run, the Windows zip is built, smoke-run
+  and hashed, and kept as a workflow artifact for 14 days. Nothing is published.
+- **publish** on: the same, then a GitHub release tagged `v0.1.0` on that commit, with the zip,
+  its `.sha256` file, and release notes holding the hash and the player text from
+  [`docs/PACKAGING.md`](docs/PACKAGING.md). The published zip is downloaded back and checked.
+  **prerelease** (on by default) marks it as a pre-release.
+
+A failing test stops the release before anything is built. The zip never holds FFmpeg,
+vgmstream or game data. [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md) still decides
+when a public release is ready; the workflow does the build, not that call.
 
 <a name="project-layout"></a>
 <img src="docs/readme/h-layout.svg" alt="Project layout" height="44">
@@ -203,7 +230,8 @@ encore-studio/
 │   ├── archive.py              safe handling of zip archives
 │   └── assets/                 icon, banner and bundled fonts
 ├── tests/                      synthetic test suite
-├── packaging/                  PyInstaller spec, build script, version info
+├── packaging/                  PyInstaller spec, build script, icon, licence and pin scripts
+├── .github/workflows/          tests on every push and pull request; the release build
 └── docs/
     ├── USER-GUIDE.md           player guide and troubleshooting
     ├── V1-SCOPE.md             v1 scope and decision record

@@ -1,0 +1,8 @@
+# Test dependencies for CI (.github/workflows/tests.yml). Exact pins so a
+# test run is repeatable; change them on purpose, with a reason, never
+# by letting pip pick. PySide6 6.8.1 is the version the window ran under
+# at the desk (docs/PACKAGING.md).
+PySide6==6.8.1
+PySide6-Essentials==6.8.1
+PySide6-Addons==6.8.1
+shiboken6==6.8.1

@@ -100,15 +100,10 @@ $Licences = Join-Path $Dist "licences"
 New-Item -ItemType Directory -Force $Licences | Out-Null
 Copy-Item "src\encore_studio\assets\fonts\Inter-OFL.txt" $Licences
 Copy-Item "src\encore_studio\assets\fonts\SedgwickAveDisplay-OFL.txt" $Licences
-# TODO at first real build, from the pinned environment, never by hand
-# from memory: Python licence text, PySide6 and Qt licence texts for
-# every component actually in the folder, and anything else the
-# inventory below turns up. docs/NOTICES.md lists the obligations.
-if ($Mode -eq "Release") {
-    Write-Host "RELEASE STOP CHECK: licences\ must also hold the Python,"
-    Write-Host "PySide6 and Qt texts for this exact folder. If the TODO"
-    Write-Host "above is still a TODO, this zip is not a release."
-}
+# Python, PySide6, Qt and PyInstaller bootloader texts, read from the
+# interpreter that just built the folder (packaging/collect_licences.py).
+# It stops the build if any text is missing.
+Invoke-Py @("packaging/collect_licences.py", $Licences)
 
 # 7. Inventory of what actually got zipped, kept beside the zip.
 $Inventory = Join-Path $Root "dist\EncoreStudio-$Version-inventory.txt"

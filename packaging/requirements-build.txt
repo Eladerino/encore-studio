@@ -1,0 +1,8 @@
+# Build dependencies for the Windows release zip (.github/workflows/release.yml).
+# These are the pins a release is built with; the workflow writes the
+# versions it actually ran into packaging/build-pins.txt, which ships as
+# a build artifact beside the zip. PyInstaller 6.11.1 is the version of
+# the Dec 17, 2026 desk proof build.
+-r requirements-ci.txt
+pyinstaller==6.11.1
+pyinstaller-hooks-contrib==2026.11

@@ -19,6 +19,33 @@ This file fixes the shape a v1 release must take and the checks that gate
 it. It does not promise a date. The gate list itself lives in
 `docs/RELEASE-CHECKLIST.md`.
 
+## Built by GitHub Actions (Dec 21, 2026)
+
+Release zips are built by `.github/workflows/release.yml`, started by
+hand from `main` (see the README, "Making a release"). It runs the whole
+test suite on Linux, macOS and Windows first (`tests.yml`, the same workflow
+that runs on every push and pull request), then on a Windows runner:
+
+- installs the pinned build tools from `packaging/requirements-build.txt`
+  (Python 3.12, PySide6 6.8.1, PyInstaller 6.11.1)
+- renders `packaging/encore-studio.ico` from the icon SVG
+  (`packaging/make_icon.py`) and records what was installed in
+  `packaging/build-pins.txt` (`packaging/write_build_pins.py`)
+- runs `packaging/build-windows.ps1 -Mode Release`, which now copies
+  the Python, PySide6/Qt (LGPL-3.0) and PyInstaller bootloader licence
+  texts into `licences/` with `packaging/collect_licences.py`
+- checks the folder holds no FFmpeg, vgmstream or game files and does
+  hold every licence text, starts the built `EncoreStudio.exe` under
+  Qt's offscreen platform for 15 seconds, and hashes the zip
+- with publish on, creates the `v<version>` tag and release, attaches
+  the zip and its `.sha256`, writes the release notes from the player
+  text below, and downloads the zip back to check the hash
+
+A dry run (publish off) keeps the zip, hash, inventory and pins as a
+workflow artifact. The human gates in `docs/RELEASE-CHECKLIST.md`
+(hardware flights, the owner's go, the fresh-machine run) are not
+automated and still decide when a public release is ready.
+
 ## The shape
 
 - Windows first, Python plus PySide6, UI-free tested core.
