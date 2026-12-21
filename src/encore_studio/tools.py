@@ -29,6 +29,7 @@ import re
 import shutil
 import ssl
 import subprocess
+import time
 import sys
 import urllib.error
 import urllib.request
@@ -134,17 +135,39 @@ def load_pins(pins_path: Path | None = None) -> dict:
 
 # ----------------------------------------------------------------- probes
 
-def _probe(name: str, path: str | Path) -> str | None:
+PROBE_PER_CANDIDATE_SECONDS = 10.0
+PROBE_TOTAL_SECONDS = 30.0
+
+
+_ACTIVE_DEADLINE: float | None = None
+
+
+def _probe(name: str, path: str | Path,
+           timeout: float = PROBE_PER_CANDIDATE_SECONDS,
+           deadline: float | None = None) -> str | None:
     """Run the tool's probe; return its version string, or None.
 
-    15 s timeout, no shell, stdin closed (plan section 1). The file
-    name must also start with the tool's stem: a renamed anything is
-    not run as a tool."""
+    Bounded twice (Claude ruling, row 518): at most `timeout` seconds
+    for this candidate, and nothing starts once the caller's total
+    probing deadline has passed. No shell, stdin closed (plan
+    section 1). The file name must also start with the tool's stem:
+    a renamed anything is not run as a tool."""
     p = Path(path)
     if not p.name.casefold().startswith(_STEMS[name]):
         return None
+
+    def budget() -> float | None:
+        left = timeout
+        end = deadline if deadline is not None else _ACTIVE_DEADLINE
+        if end is not None:
+            left = min(left, end - time.monotonic())
+        return left if left > 0 else None
+
     if name == "ffmpeg":
-        out = _run_probe([str(p), "-hide_banner", "-version"])
+        left = budget()
+        if left is None:
+            return None
+        out = _run_probe([str(p), "-hide_banner", "-version"], left)
         if out is None:
             return None
         lines = out.splitlines()
@@ -152,9 +175,15 @@ def _probe(name: str, path: str | Path) -> str | None:
             return None
         parts = lines[0].split()
         return parts[2] if len(parts) > 2 else "unknown"
-    out = _run_probe([str(p)])
+    left = budget()
+    if left is None:
+        return None
+    out = _run_probe([str(p)], left)
     if out is None or "vgmstream" not in out.casefold():
-        out = _run_probe([str(p), "-h"])
+        left = budget()
+        if left is None:
+            return None
+        out = _run_probe([str(p), "-h"], left)
     if out is None or "vgmstream" not in out.casefold():
         return None
     m = re.search(r"\br(\d{3,})\b", out)
@@ -163,10 +192,10 @@ def _probe(name: str, path: str | Path) -> str | None:
     return f"r{m.group(1)}"
 
 
-def _run_probe(args: list[str]) -> str | None:
+def _run_probe(args: list[str], timeout: float = PROBE_PER_CANDIDATE_SECONDS) -> str | None:
     try:
         result = subprocess.run(args, capture_output=True, text=True,
-                                timeout=15, stdin=subprocess.DEVNULL)
+                                timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return (result.stdout or "") + (result.stderr or "")
@@ -213,17 +242,30 @@ def _candidates(name: str, settings_file: Path | None,
 
 
 def find_tool(name: str, settings_file: Path | None = None,
-              root: Path | None = None) -> ToolStatus:
+              root: Path | None = None,
+              deadline_seconds: float = PROBE_TOTAL_SECONDS) -> ToolStatus:
     """The first copy of the tool that passes its probe, in the plan's
     order. A copy that is missing or fails its probe is skipped, never
-    reported as working."""
-    for candidate, source in _candidates(name, settings_file, root):
-        if not candidate.is_file():
-            continue
-        version = _probe(name, candidate)
-        if version is not None:
-            return ToolStatus(name, True, str(candidate), source, version,
-                              f"{_LABELS[name]} {version}, from {source}.")
+    reported as working. Probing as a whole is bounded: 10 s per
+    candidate inside a 30 s total deadline (row 518), so a folder of
+    stale candidates that all hang cannot stall the caller for the
+    sum of their timeouts."""
+    deadline = time.monotonic() + deadline_seconds
+    global _ACTIVE_DEADLINE
+    previous = _ACTIVE_DEADLINE
+    _ACTIVE_DEADLINE = deadline
+    try:
+        for candidate, source in _candidates(name, settings_file, root):
+            if not candidate.is_file():
+                continue
+            if time.monotonic() >= deadline:
+                break
+            version = _probe(name, candidate)
+            if version is not None:
+                return ToolStatus(name, True, str(candidate), source, version,
+                                  f"{_LABELS[name]} {version}, from {source}.")
+    finally:
+        _ACTIVE_DEADLINE = previous
     return ToolStatus(name, False, None, None, None,
                       f"{_LABELS[name]} was not found, or none of the "
                       "copies Studio found would start.")

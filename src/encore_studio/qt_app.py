@@ -80,7 +80,7 @@ from .common import (JOINED_TRACKS_ENABLED, JOINED_TRACKS_GATED, MANUAL_UPDATE_A
                      human_bytes)
 from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
                         ConvertOptions, LoopRequest, convert_track,
-                        ffmpeg_override, ffmpeg_status, probe_audio,
+                        ffmpeg_override, ffmpeg_status, probe_audio, FfmpegStatus,
                         render_joined_track, set_ffmpeg_path)
 from .detection import checklist, detect_layout, unpack_note
 from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
@@ -95,7 +95,7 @@ from .saves import PUT_BACK_STEPS, copy_saves
 from .manifest import manifest_summary
 from .transactions import (apply_missing_folder_repair, apply_plan,
                            apply_recovery, apply_undo_plan, assess_recovery,
-                           copy_recovery_evidence, display_path, list_tracks,
+                           card_fingerprint, copy_recovery_evidence, display_path, list_tracks,
                            plan_adopt_unmanaged, plan_install_tracks,
                            plan_missing_folder_repair,
                            plan_remove_library_tracks, plan_rename_track,
@@ -1279,10 +1279,12 @@ class _ToolsDialog(QDialog):
         self.statuses = statuses
         self.setWindowTitle("Two free tools Studio uses")
         self.setModal(True)
+        self.pins_error = None
         try:
             pins = studio_tools.load_pins()
-        except Exception:
+        except Exception as exc:
             pins = None
+            self.pins_error = str(exc) or type(exc).__name__
         lay = QVBoxLayout(self)
         lay.setContentsMargins(22, 18, 22, 18)
         lay.setSpacing(10)
@@ -1295,6 +1297,12 @@ class _ToolsDialog(QDialog):
             "and nothing else is downloaded. Or choose a copy you "
             "already have, or do nothing and set this up later in "
             "Settings > Tools.", 13.5, W, wrap=True))
+        if self.pins_error:
+            lay.addWidget(L(
+                "Studio's download list could not be loaded, so the "
+                "download offer is not shown: " + self.pins_error
+                + " Choosing your own copy and Not now still work.",
+                13, Y1, wrap=True))
         for name in ("ffmpeg", "vgmstream"):
             status = statuses[name]
             pin = pins.get(name) if pins else None
@@ -1570,6 +1578,21 @@ class StudioWindow(QMainWindow):
         self._recovery_cache = None  # (layout, known, items) or None
         self._recovery_thread = None  # background recovery check
         self._recovery_worker = None
+        # Phase 1 snapshots (audit H1/H2, row 518): tool statuses and
+        # the per-layout scan results are computed in workers, cached,
+        # and read by renders. The scan snapshot is keyed on
+        # (layout, card fingerprint); Studio's own writes invalidate
+        # both caches (see _start_work), tool changes invalidate the
+        # tool cache, and Check again / a new Layout miss by identity.
+        self._tool_cache = None  # {name: ToolStatus} or None
+        self._tool_thread = None; self._tool_worker = None
+        self._scan_cache = None  # {"key": (layout, fingerprint), "data": {...}}
+        self._scan_thread = None; self._scan_worker = None
+        self._fp_thread = None; self._fp_worker = None
+        self._fp_known = None  # last fingerprint seen for this layout
+        self._pins_error = None
+        self._tools_prompt_deferred = False
+        self._own_copy_deferred = False
         self._p_bar = None; self._p_text = None; self._p_cancel = None
         self.busy = False; self._work = {}; self._thread = None
         self._worker = None; self._close_refused = False
@@ -1651,6 +1674,12 @@ class StudioWindow(QMainWindow):
 
     def changeEvent(self, e):
         super().changeEvent(e)
+        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            # Row 518: a card can be swapped or edited outside Studio
+            # while the same Layout is open. When the window regains
+            # focus, recompute the fingerprint in a worker; a change
+            # drops the scan and recovery snapshots.
+            self._kick_fingerprint_check()
         if (getattr(self, "_frameless", False)
                 and e.type() == QEvent.Type.WindowStateChange):
             # The maximise button's name and glyph, and the shell's
@@ -1717,6 +1746,10 @@ class StudioWindow(QMainWindow):
             # its late result drops via _closing, and its QThread
             # must not be destroyed while still running.
             recovery.quit(); recovery.wait()
+        for attr in ("_tool_thread", "_scan_thread", "_fp_thread"):
+            extra = getattr(self, attr, None)
+            if extra is not None and extra.isRunning():
+                extra.quit(); extra.wait()
         self._close_zip()
         super().closeEvent(e)
 
@@ -1750,8 +1783,15 @@ class StudioWindow(QMainWindow):
         try:
             if studio_settings.setup_prompt_seen():
                 return
-            statuses = {name: studio_tools.find_tool(name)
-                        for name in ("ffmpeg", "vgmstream")}
+            known, statuses = self._tool_state()
+            if not known:
+                # Probing runs in the tool worker (H1); come back
+                # when the snapshot lands instead of probing here.
+                self._kick_tool_check()
+                if not self._tools_prompt_deferred:
+                    self._tools_prompt_deferred = True
+                    QTimer.singleShot(300, self._prompt_tools_deferred)
+                return
             if not studio_tools.should_prompt_setup(statuses, False):
                 studio_settings.mark_setup_prompt_seen()
                 return
@@ -1760,16 +1800,31 @@ class StudioWindow(QMainWindow):
             _log_line("tools setup prompt did not run: "
                       + (str(exc) or type(exc).__name__))
 
+    def _prompt_tools_deferred(self):
+        self._tools_prompt_deferred = False
+        if self._closing or not _still_alive(self):
+            return
+        if self._tool_cache is None and self._tool_thread is not None:
+            self._tools_prompt_deferred = True
+            QTimer.singleShot(300, self._prompt_tools_deferred)
+            return
+        if self._tool_cache is not None:
+            self.maybe_prompt_tools()
+
     def _install_tools(self, names):
-        names = [n for n in names if not studio_tools.find_tool(n).ok]
-        if not names:
-            return self.render()
         cancel = threading.Event()
 
         def work(_emit):
-            return [studio_tools.install(n, cancel=cancel) for n in names]
+            # Which tools are missing is decided here, in the worker,
+            # not by probing on the GUI thread (H1).
+            missing = [n for n in names
+                       if not studio_tools.find_tool(n).ok]
+            return [studio_tools.install(n, cancel=cancel)
+                    for n in missing]
 
         def on_ok(results):
+            if not results:
+                return self.render()
             self.done_title = "TOOLS READY"; self.done_undo = False
             self.done_text = " ".join(
                 f"{r.name} {r.version} is installed in Studio's tools "
@@ -1807,11 +1862,16 @@ class StudioWindow(QMainWindow):
             if kept is not None:
                 self.error += (f" Your earlier pick, {kept.name}, is "
                                "still the one Studio will use.")
+        self._invalidate_tools()
         self.render()
 
     def _pick_tools_missing(self):
+        # The pick list comes from the cached snapshot when there is
+        # one; the per-pick probe inside set_user_tool is a single
+        # bounded probe of the file the player just chose.
+        known, statuses = self._tool_state()
         for name in ("ffmpeg", "vgmstream"):
-            if not studio_tools.find_tool(name).ok:
+            if not known or not statuses[name].ok:
                 self._pick_tool_file(name)
 
     def _own_copy_tools(self):
@@ -1824,16 +1884,38 @@ class StudioWindow(QMainWindow):
         The dialog's own buttons drive every return, so nothing
         loops on its own; "Not now" still closes it for good."""
         self._pick_tools_missing()
-        try:
-            statuses = {name: studio_tools.find_tool(name)
-                        for name in ("ffmpeg", "vgmstream")}
-        except Exception:
-            return  # a tools problem never stops Studio
+        # Fresh statuses come from the tool worker (H1), and a
+        # failure to recompute them is surfaced, not swallowed (H5):
+        # the player gets a banner saying the check failed and what
+        # still works, instead of a silent dead end.
+        self._invalidate_tools()
+        self._kick_tool_check()
+        if not self._own_copy_deferred:
+            self._own_copy_deferred = True
+            QTimer.singleShot(300, self._own_copy_deferred_check)
+
+    def _own_copy_deferred_check(self):
+        self._own_copy_deferred = False
+        if self._closing or not _still_alive(self):
+            return
+        if self._tool_thread is not None:
+            self._own_copy_deferred = True
+            QTimer.singleShot(300, self._own_copy_deferred_check)
+            return
+        known, statuses = self._tool_state()
+        if not known:
+            self.error = ("Studio could not check the tools after "
+                          "your picks, so it cannot say whether they "
+                          "are ready. Nothing was changed by the "
+                          "check. Open Settings > Tools and press "
+                          "Recheck, or choose your own copy again.")
+            return self.render()
         if any(not status.ok for status in statuses.values()):
             _ToolsDialog(self, statuses).exec()
 
     def _forget_tool(self, name):
         studio_tools.forget_user_tool(name)
+        self._invalidate_tools()
         self.render()
 
     def _remove_tool_copy(self, name):
@@ -1842,6 +1924,7 @@ class StudioWindow(QMainWindow):
             return self.render()
         self._tools_remove_armed = None
         studio_tools.remove_installed_tool(name)
+        self._invalidate_tools()
         self.render()
 
     def _about_tools(self):
@@ -1857,14 +1940,34 @@ class StudioWindow(QMainWindow):
             "registry changes, no admin. Each tool's licence file is "
             "kept beside it in that folder.", 13.5, W, wrap=True))
         pins = None
+        self._pins_error = None
         try:
             pins = studio_tools.load_pins()
-        except Exception:
+        except Exception as exc:
             pins = None
+            self._pins_error = str(exc) or type(exc).__name__
+        if self._pins_error:
+            rows.append(banner(
+                "y", "Studio's download list could not be loaded",
+                "The download offer is off until this is fixed: "
+                + self._pins_error
+                + " Choosing your own copy still works, and tools "
+                  "already found still work."))
+        _tools_known, _tools_statuses = self._tool_state()
+        if not _tools_known:
+            self._kick_tool_check()
         for name in ("ffmpeg", "vgmstream"):
             label = {"ffmpeg": "FFmpeg",
                      "vgmstream": "vgmstream-cli"}[name]
-            status = studio_tools.find_tool(name)
+            if _tools_known:
+                status = _tools_statuses[name]
+            else:
+                # Still probing in the worker: say so, do not probe here.
+                rows.append(section(label))
+                rows.append(note("Studio is still checking for this "
+                                 "tool. The result appears here by "
+                                 "itself when the check finishes."))
+                continue
             rows.append(section(label))
             if status.ok:
                 rows.append(L(f"Found: version {status.version}, from "
@@ -1883,7 +1986,9 @@ class StudioWindow(QMainWindow):
                     f"named in Studio's pins. Licence: {pin['licence']}."))
             pair = QWidget(); pb = hbox(pair, spacing=10)
             pb.addWidget(Btn("Recheck", "ghost",
-                             on_click=lambda: self.render(),
+                             on_click=lambda: (self._invalidate_tools(),
+                                               self._kick_tool_check(),
+                                               self.render()),
                              desc=f"Look for {label} again."))
             if sys.platform.startswith("win"):
                 pb.addWidget(Btn(
@@ -1966,6 +2071,8 @@ class StudioWindow(QMainWindow):
                 return  # window torn down; drop the late completion
             self.busy = False
             self._recovery_cache = None  # the write may have changed journals
+            self._scan_cache = None  # and the per-layout scans (H2)
+            self._tool_cache = None  # a write may have installed tools (H1)
             on_ok(result)
 
         def failed(message):
@@ -1973,6 +2080,8 @@ class StudioWindow(QMainWindow):
                 return  # window torn down; drop the late failure
             self.busy = False
             self._recovery_cache = None  # the write may have changed journals
+            self._scan_cache = None
+            self._tool_cache = None
             self.page = error_page
             self.error = message; self.render()
 
@@ -1989,6 +2098,21 @@ class StudioWindow(QMainWindow):
         nothing interpolated and no time remaining."""
         if self._closing or not _still_alive(self):
             return  # window torn down; a late paint has nowhere to land
+        if isinstance(payload, tuple) and payload and payload[0] == "stalled":
+            # The no-progress watchdog (row 518): FFmpeg has reported
+            # nothing for a while. Say so and leave Cancel live; the
+            # conversion is never killed on its own.
+            self._work["stalled"] = True
+            if self._p_text is not None:
+                try:
+                    self._p_text.setText(
+                        "FFmpeg has stopped reporting progress. It may "
+                        "be stuck. You can keep waiting, or cancel: "
+                        "cancel stops FFmpeg and no partial track is "
+                        "left at the target.")
+                except RuntimeError:
+                    pass
+            return
         self._work["progress"] = payload
         bar, text = self._p_bar, self._p_text
         if bar is None or text is None:
@@ -2030,9 +2154,9 @@ class StudioWindow(QMainWindow):
             self._p_cancel.setEnabled(False)
         if self._p_text is not None:
             self._p_text.setText(self._work.get("cancel_text") or
-                                 "Cancel asked for. FFmpeg stops at its "
-                                 "next progress report, and no partial "
-                                 "track is left at the target.")
+                                 "Cancel asked for. FFmpeg is stopped, "
+                                 "and no partial track is left at the "
+                                 "target.")
 
     def fail(self, exc):
         self.error = str(exc); self.render()
@@ -2184,6 +2308,169 @@ class StudioWindow(QMainWindow):
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
+    # ------------------------------------------- Phase 1 snapshots
+    def _tool_state(self):
+        """(known, statuses): the cached tool snapshot. known is
+        False while the first probe is still running; callers fail
+        closed (tools read as not ready yet, with that said)."""
+        if self._tool_cache is not None:
+            return True, self._tool_cache
+        return False, None
+
+    def _kick_tool_check(self):
+        """Probe both tools in a worker, once, and cache the result
+        (audit H1). Invalidated after install, pick, forget and
+        remove, and on an explicit Recheck."""
+        if (self.busy or self._closing or self._tool_thread is not None
+                or self._tool_cache is not None):
+            return
+        thread = QThread(self)
+        worker = _Worker(lambda _emit: {
+            name: studio_tools.find_tool(name)
+            for name in ("ffmpeg", "vgmstream")})
+        self._tool_thread = thread; self._tool_worker = worker
+        worker.moveToThread(thread); thread.started.connect(worker.run)
+
+        def settle(statuses):
+            self._tool_thread = None; self._tool_worker = None
+            if self._closing or not _still_alive(self):
+                return
+            if statuses is not None:
+                self._tool_cache = statuses
+            if not isinstance(QApplication.focusWidget(), QLineEdit):
+                self.render()
+
+        worker.finished.connect(lambda st: settle(st))
+        worker.failed.connect(lambda _m: settle(None))
+        worker.finished.connect(thread.quit); worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _ffmpeg_status(self):
+        """The cached FFmpeg status for renders and page builders.
+        While the probe is still running this is honestly not-ready:
+        conversion actions stay disabled and the detail says Studio
+        is still checking, rather than a probe running on this
+        thread or a made-up answer."""
+        known, statuses = self._tool_state()
+        if not known:
+            self._kick_tool_check()
+            return FfmpegStatus(
+                False, None,
+                "Studio is still checking for FFmpeg. This takes a "
+                "moment the first time; the Convert and Mods actions "
+                "switch on by themselves when the check finishes.")
+        return ffmpeg_status(tool_status=statuses["ffmpeg"])
+
+    def _invalidate_tools(self):
+        self._tool_cache = None
+
+    def _scan_state(self):
+        """(known, data) for the per-layout scan snapshot (H2)."""
+        if self.layout is None:
+            return True, {}
+        cache = self._scan_cache
+        if cache is not None and cache["key"][0] is self.layout:
+            return True, cache["data"]
+        return False, None
+
+    def _scan_get(self, key):
+        """(state, value): state is ready, pending or error. An error
+        value is the message; pages surface it as a could-not-check
+        line, never as silent zeros (row 501 honesty)."""
+        known, data = self._scan_state()
+        if not known:
+            self._kick_scan_check()
+            return "pending", None
+        return data.get(key, ("error", "that check did not run"))
+
+    def _kick_scan_check(self):
+        """Compute the per-layout scans once, in a worker (H2):
+        card fingerprint, checklist, manifest summary, track list,
+        pack list and pack overlaps. Keyed on (layout, fingerprint)
+        (row 518). Each scan keeps its own error, so one failure
+        does not blank the rest and none reads as empty."""
+        if (self.layout is None or self.busy or self._closing
+                or self._scan_thread is not None):
+            return
+        cache = self._scan_cache
+        if cache is not None and cache["key"][0] is self.layout:
+            return
+        layout = self.layout
+
+        def compute(_emit):
+            try:
+                fingerprint = card_fingerprint(layout)
+            except Exception:
+                fingerprint = None
+            data = {}
+            for key, fn in (
+                    ("checklist", lambda: checklist(layout)),
+                    ("manifest", lambda: manifest_summary(layout.game_dir)),
+                    ("tracks", lambda: list_tracks(layout)),
+                    ("packs", lambda: list_packs(layout)),
+                    ("overlaps", lambda: pack_overlaps(layout))):
+                try:
+                    data[key] = ("ready", fn())
+                except Exception as exc:
+                    data[key] = ("error", str(exc) or type(exc).__name__)
+            return (fingerprint, data)
+
+        thread = QThread(self)
+        worker = _Worker(compute)
+        self._scan_thread = thread; self._scan_worker = worker
+        worker.moveToThread(thread); thread.started.connect(worker.run)
+
+        def settle(result):
+            self._scan_thread = None; self._scan_worker = None
+            if self._closing or not _still_alive(self):
+                return
+            if result is not None:
+                fingerprint, data = result
+                self._scan_cache = {"key": (layout, fingerprint),
+                                    "data": data}
+                self._fp_known = fingerprint
+            if not isinstance(QApplication.focusWidget(), QLineEdit):
+                self.render()
+
+        worker.finished.connect(lambda r: settle(r))
+        worker.failed.connect(lambda _m: settle(None))
+        worker.finished.connect(thread.quit); worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _kick_fingerprint_check(self):
+        """On focus regain (row 518): recompute the fingerprint in a
+        worker; if the card changed under the same Layout, drop the
+        scan and recovery snapshots so the next render rechecks."""
+        if (self.layout is None or self.busy or self._closing
+                or self._fp_thread is not None or self._fp_known is None):
+            return
+        layout = self.layout
+        thread = QThread(self)
+        worker = _Worker(lambda _emit: card_fingerprint(layout))
+        self._fp_thread = thread; self._fp_worker = worker
+        worker.moveToThread(thread); thread.started.connect(worker.run)
+
+        def settle(fingerprint):
+            self._fp_thread = None; self._fp_worker = None
+            if self._closing or not _still_alive(self):
+                return
+            if fingerprint is not None and fingerprint != self._fp_known:
+                self._fp_known = fingerprint
+                self._scan_cache = None
+                self._recovery_cache = None
+                self.render()
+
+        worker.finished.connect(lambda fp: settle(fp))
+        worker.failed.connect(lambda _m: settle(None))
+        worker.finished.connect(thread.quit); worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
     def _tabs(self):
         w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
         active = {"card": "card", "tracks": "tracks", "convert": "tracks",
@@ -2207,6 +2494,8 @@ class StudioWindow(QMainWindow):
             else:
                 needs = True
                 self._kick_recovery_check()
+            self._kick_scan_check()
+            self._kick_tool_check()
         self._needs_attention = needs
         for key, text, mini in (("card", "Card", None), ("tracks", "Tracks", None),
                                 ("graffiti", "Mods", "UNTESTED"),
@@ -2325,6 +2614,8 @@ class StudioWindow(QMainWindow):
             return self.render()
         game = self.layout.game_dir
         self._close_zip(); self.plan = None; self.repair = None; self.queue = {}
+        self._scan_cache = None; self._recovery_cache = None
+        self._fp_known = None
         try:
             self.layout = detect_layout(game, self.library_base)
             self.refusal = ""
@@ -2387,16 +2678,32 @@ class StudioWindow(QMainWindow):
 
     def _card_checklist(self):
         layout = self.layout
-        try:
-            lines = checklist(layout)
-        except Exception as exc:
-            lines = []; self.error = str(exc)
+        _cstate, _cvalue = self._scan_get("checklist")
+        if _cstate == "pending":
+            return ([], self._main([
+                section("Card checklist"),
+                empty_box("Studio is checking this card",
+                          "The checklist is being read in the "
+                          "background, so the window stays responsive. "
+                          "It appears here by itself when the check "
+                          "finishes. Nothing has been changed.")]),
+                help_rail("Checking", ["Reading changes nothing."]))
+        if _cstate == "error":
+            lines = []
+            _checklist_error = _cvalue
+        else:
+            lines = _cvalue; _checklist_error = None
         titles = {"folder": "Switch SD card", "old_folder": "Old jsrf-unleashed folder",
                   "nro": "Encore app", "second_nro": "Extra NRO",
                   "own_game": "Your game files", "media": "Media folder",
                   "free_space": "Free space", "tracks": "Custom tracks folder",
                   "track_health": "Track health"}
         rows = [section("Card checklist", "Read just now · nothing was changed")]
+        if _checklist_error:
+            rows.append(banner(
+                "red", "Studio could not check this card",
+                "The checklist could not be read: " + _checklist_error
+                + ". Nothing was changed. Press Check again to retry."))
         if layout.old_folder is not None:
             # Board A4, core wording: Studio waits, Encore does the move.
             rows.append(banner(
@@ -2407,10 +2714,13 @@ class StudioWindow(QMainWindow):
                 "merge either folder. Safely remove the card, start Encore "
                 "once on the Switch, then put the card back and press Check "
                 "again; Studio does not look again on its own."))
-        try:
-            summary = manifest_summary(layout.game_dir)
-        except Exception as exc:
-            summary = None; self.error = str(exc)
+        _mstate, _mvalue = self._scan_get("manifest")
+        if _mstate == "ready":
+            summary = _mvalue
+        else:
+            summary = None
+            if _mstate == "error":
+                self.error = _mvalue
         try:
             unpack = unpack_note(layout)
         except Exception:
@@ -2560,10 +2870,12 @@ class StudioWindow(QMainWindow):
     def _entries(self):
         if not self.layout:
             return []
-        try:
-            return list_tracks(self.layout)
-        except Exception as exc:
-            self.error = str(exc); return []
+        state, value = self._scan_get("tracks")
+        if state == "ready":
+            return value
+        if state == "error":
+            self._tracks_error = value
+        return []
 
     def _toggle(self, entry):
         want = "off" if entry.active_path is not None else "on"
@@ -2637,7 +2949,32 @@ class StudioWindow(QMainWindow):
             return sub, main, help_rail("Tracks", [
                 "Your tracks are kept on this PC. Turning one on copies it "
                 "to the card. Turning it off removes only the card copy."])
+        self._tracks_error = None
         entries = self._entries()
+        _tstate, _tvalue = self._scan_get("tracks") if self.layout else ("ready", None)
+        if _tstate == "pending":
+            main = self._main([section("Tracks"),
+                               empty_box("Studio is checking this card",
+                                         "The track list is being read "
+                                         "in the background. It appears "
+                                         "here by itself when the check "
+                                         "finishes. Nothing has been "
+                                         "changed.")])
+            return sub, main, help_rail("Tracks", [
+                "Your tracks are kept on this PC. Turning one on copies "
+                "it to the card."])
+        if _tstate == "error":
+            main = self._main([section("Tracks"),
+                               empty_box("Studio could not check the tracks",
+                                         "The track list could not be "
+                                         "read: " + str(_tvalue) + ". "
+                                         "Nothing was changed, and no "
+                                         "tracks are hidden by this: "
+                                         "press Check again on the Card "
+                                         "tab to retry.")])
+            return sub, main, help_rail("Tracks", [
+                "Your tracks are kept on this PC. Turning one on copies "
+                "it to the card."])
         if self.sel_track is None and entries:
             self.sel_track = entries[0].name
         count = sum(1 for e in entries if e.active_path is not None
@@ -2873,16 +3210,34 @@ class StudioWindow(QMainWindow):
             self._prepare_zip(picked)
 
     def _prepare_zip(self, picked):
-        try:
-            self._close_zip()
-            self.zip_import = prepare_zip_track_import(
-                self.layout, picked, destination="library")
-        except Exception as exc:
-            return self.fail(exc)
-        self.zip_name = Path(picked).name
-        self.plan = self.zip_import.plan; self.repair = None
-        self.review_kind = "zip"; self.plan_back = "tracks"
-        self.go("review")
+        # Zip preparation opens the archive and plans every track in
+        # it; on a large zip that is seconds of work, so it runs in
+        # the worker with the Working page (audit H3), never inside
+        # this click. The plan it produces is treated as immutable
+        # once it lands: Review reads it, nothing edits it.
+        self._close_zip()
+        layout = self.layout
+
+        def work(_emit):
+            return prepare_zip_track_import(layout, picked,
+                                            destination="library")
+
+        def on_ok(prepared):
+            self.zip_import = prepared
+            self.zip_name = Path(picked).name
+            self.plan = prepared.plan; self.repair = None
+            self.review_kind = "zip"; self.plan_back = "tracks"
+            self.go("review")
+
+        self.plan_back = "tracks"
+        self._start_work(
+            "Reading the zip", work, on_ok, "tracks",
+            ["Tracks", "Working", "Review"],
+            warn_title="Nothing is written yet",
+            warn="Studio reads the zip and plans the import on this "
+                 "PC. The zip is never copied to the card, and no "
+                 "track is imported until you review the plan and "
+                 "press the yellow button.")
 
     def _open_rename(self, entry):
         self.rename_for = entry.name; self.rename_name = entry.name
@@ -3375,7 +3730,7 @@ class StudioWindow(QMainWindow):
             self.convert_ack = False  # the silence choice is per song
             self.convert_loop = False; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
-            if ffmpeg_status().available:
+            if self._ffmpeg_status().available:
                 try:
                     self.convert_probe = probe_audio(self.convert_source)
                 except Exception as exc:
@@ -3414,7 +3769,7 @@ class StudioWindow(QMainWindow):
         sub = [self._stepbar("Back to Tracks", "tracks",
                              ["Song", "Review", "Working", "Done"], 1)]
         src = self.convert_source
-        ff = ffmpeg_status()
+        ff = self._ffmpeg_status()
         left = QWidget(); lb = vbox(left, spacing=7)
         lb.addWidget(lbl("Song"))
         shown = (QFontMetrics(F(13, 900, True, .06)).elidedText(
@@ -3649,7 +4004,7 @@ class StudioWindow(QMainWindow):
         primary.setEnabled((self.convert_loop or self.convert_ack)
                            and not exists and not name_bad
                            and not numbers_bad and not source_bad
-                           and ffmpeg_status().available)
+                           and self._ffmpeg_status().available)
         bar = actionbar(Btn("Back", icon="undo", on_click=lambda: self.go("convert")),
                         None, primary)
         return sub, self._main(rows, bar), help_rail("Review", [
@@ -3685,7 +4040,8 @@ class StudioWindow(QMainWindow):
             "Converting your song",
             lambda emit: convert_track(
                 source, dest, options, loop=loop, acknowledge_no_loop=ack,
-                progress_callback=emit, cancel_event=cancel),
+                progress_callback=emit, cancel_event=cancel,
+                on_stalled=lambda: emit(("stalled",))),
             on_ok, "convert", ["Song", "Review", "Working", "Done"],
             warn_title="The card is not being touched",
             warn="Conversion writes a checked scratch file beside the "
@@ -3733,7 +4089,7 @@ class StudioWindow(QMainWindow):
     def _join(self):
         sub = [self._stepbar("Back to Tracks", "tracks",
                              ["Songs", "Working", "Done"], 1)]
-        ff = ffmpeg_status()
+        ff = self._ffmpeg_status()
         left = QWidget(); lb = vbox(left, spacing=7)
         lb.addWidget(lbl("Songs, in playing order"))
         if not self.join_picks:
@@ -3845,7 +4201,8 @@ class StudioWindow(QMainWindow):
             "Joining your songs",
             lambda emit: render_joined_track(
                 picks, dest, fade, loop=loop,
-                progress_callback=emit, cancel_event=cancel),
+                progress_callback=emit, cancel_event=cancel,
+                on_stalled=lambda: emit(("stalled",))),
             on_ok, "join", ["Songs", "Working", "Done"],
             warn_title="The card is not being touched",
             warn="Joining writes a checked scratch file beside the target in "
@@ -4038,7 +4395,7 @@ class StudioWindow(QMainWindow):
                  desc="Select a design on a shelf below first.")
         mk.setEnabled(bool(self.layout and self.sel_png and not self.busy))
         tb.addWidget(mk)
-        ff_ok = ffmpeg_status().available
+        ff_ok = self._ffmpeg_status().available
         song = Btn("Replace a song…", icon="plus", on_click=self._replace_song,
                    desc="Converts your song to stand in for a stock song."
                    if ff_ok else "Needs FFmpeg. Set up tools first.")
@@ -4054,19 +4411,26 @@ class StudioWindow(QMainWindow):
         rows.append(tools)
         if not ff_ok:
             rows.append(note("Replace a song needs FFmpeg: "
-                             + ffmpeg_status().detail, 13, DIM))
+                             + self._ffmpeg_status().detail, 13, DIM))
         if not self.layout:
             rows.append(note("Choose your card folder on Card to make and "
                              "manage mod packs.", 13, DIM))
             return rows
         if self.mods_note:
             rows.append(note(self.mods_note, 13, DIM))
-        try:
-            packs = list_packs(self.layout)
-            overlaps = pack_overlaps(self.layout)
-        except Exception as exc:
-            rows.append(note(f"Studio could not list mod packs: {exc}", 13, DIM))
+        _pstate, _pvalue = self._scan_get("packs")
+        _ostate, _ovalue = self._scan_get("overlaps")
+        if _pstate == "pending" or _ostate == "pending":
+            rows.append(note("Studio is checking the mod packs on "
+                             "this card. The list appears here by "
+                             "itself when the check finishes.", 13, DIM))
             return rows
+        if _pstate == "error" or _ostate == "error":
+            rows.append(note("Studio could not list mod packs: "
+                             + str(_pvalue if _pstate == "error" else _ovalue),
+                             13, DIM))
+            return rows
+        packs = _pvalue; overlaps = _ovalue
         if not self.layout.mods_dir.is_dir():
             rows.append(note("This card has no mods folder yet. Start an "
                              "Encore build with mod support once and it "
@@ -4165,7 +4529,7 @@ class StudioWindow(QMainWindow):
                  "pack in your library. Your PNG is never changed.")
 
     def _replace_song(self):
-        if not self.layout or self.busy or not ffmpeg_status().available:
+        if not self.layout or self.busy or not self._ffmpeg_status().available:
             return
         songs = stock_songs(self.layout)
         if not songs:

@@ -25,8 +25,11 @@ import math
 import os
 import re
 import shutil
+import queue
 import subprocess
 import sys
+import threading
+import time
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -112,23 +115,44 @@ class FfmpegStatus:
     looping_available: bool = False
 
 
-def ffmpeg_status() -> FfmpegStatus:
+def ffmpeg_status(tool_status=None) -> FfmpegStatus:
     """The Convert screen state, before any file is chosen. The tools
     registry decides which FFmpeg counts: the player's pick, Studio's
-    downloaded copy, or one on PATH. Studio bundles no FFmpeg."""
-    path = find_ffmpeg()
-    if path is None:
-        return FfmpegStatus(
-            False, None,
-            "FFmpeg was not found on this PC. Encore Studio needs FFmpeg "
-            "for conversion and does not bundle one. Studio can download "
-            "the pinned FFmpeg for you in Settings > Tools, or you can "
-            "put FFmpeg on PATH or choose its file here. "
-            "Staging finished ADX tracks still works without it.")
+    downloaded copy, or one on PATH. Studio bundles no FFmpeg.
+
+    One probe scan per status (audit H1): with no snapshot handed in,
+    find_ffmpeg() probes the registry exactly once and the source is
+    read from where that path lives, never by probing again. A
+    caller holding a ToolStatus snapshot (the UI's cached one) passes
+    it in and no probing happens at all."""
+    if tool_status is not None:
+        if not tool_status.ok:
+            return FfmpegStatus(
+                False, None,
+                "FFmpeg was not found on this PC. Encore Studio needs FFmpeg "
+                "for conversion and does not bundle one. Studio can download "
+                "the pinned FFmpeg for you in Settings > Tools, or you can "
+                "put FFmpeg on PATH or choose its file here. "
+                "Staging finished ADX tracks still works without it.")
+        path = tool_status.path
+        source = tool_status.source
+    else:
+        path = find_ffmpeg()
+        if path is None:
+            return FfmpegStatus(
+                False, None,
+                "FFmpeg was not found on this PC. Encore Studio needs FFmpeg "
+                "for conversion and does not bundle one. Studio can download "
+                "the pinned FFmpeg for you in Settings > Tools, or you can "
+                "put FFmpeg on PATH or choose its file here. "
+                "Staging finished ADX tracks still works without it.")
+        source = None
     picked = ffmpeg_override()
     if picked is not None and str(picked) == path:
         lead = "FFmpeg is the file you picked. "
-    elif _tools.find_tool("ffmpeg").source == "Studio's tools folder":
+    elif source == "Studio's tools folder" or (
+            source is None
+            and str(_tools._settings.tools_root()) in str(Path(path).parent)):
         lead = "FFmpeg is the copy Studio downloaded for you. "
     else:
         lead = "FFmpeg is on this PC. "
@@ -243,17 +267,39 @@ def _vgm_loop_gate(scratch: Path, loop) -> str:
     return check.note
 
 
-def _run(args: list[str]) -> subprocess.CompletedProcess:
-    result = subprocess.run(args, capture_output=True, text=True)
+RUN_TIMEOUT_SECONDS = 300.0
+PROBE_TIMEOUT_SECONDS = 30.0
+
+
+def _run(args: list[str], timeout: float = RUN_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+    """One bounded FFmpeg run (audit H4). A generous overall cap, so a
+    hung FFmpeg is a refusal in words, never an endless wait."""
+    try:
+        result = subprocess.run(args, capture_output=True, text=True,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Refusal("FFmpeg took too long and was stopped. Nothing "
+                      "was written.", code="ffmpeg_timeout")
+    except OSError as exc:
+        raise Refusal(f"FFmpeg could not be run: {exc}",
+                      code="ffmpeg_failed")
     if result.returncode != 0:
         tail = "\n".join(result.stderr.splitlines()[-8:])
         raise Refusal(f"FFmpeg failed:\n{tail}", code="ffmpeg_failed")
     return result
 
 
-def probe_duration(path: str | Path) -> float:
-    result = subprocess.run([_ffmpeg(), "-hide_banner", "-i", str(path)],
-                            capture_output=True, text=True)
+def probe_duration(path: str | Path, timeout: float = PROBE_TIMEOUT_SECONDS) -> float:
+    try:
+        result = subprocess.run([_ffmpeg(), "-hide_banner", "-i", str(path)],
+                                capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Refusal(f"Could not read the duration of {Path(path).name}: "
+                      "FFmpeg took too long to answer.",
+                      code="ffmpeg_timeout")
+    except OSError as exc:
+        raise Refusal(f"Could not read the duration of {Path(path).name}: "
+                      f"FFmpeg could not be run ({exc}).")
     m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", result.stderr)
     if not m:
         raise Refusal(f"Could not read the duration of {Path(path).name}. "
@@ -271,41 +317,82 @@ def probe_audio(path: str | Path) -> AudioProbe:
     return AudioProbe(p, p.name, p.stat().st_size, probe_duration(p))
 
 
-def _run_with_progress(args, duration, progress_callback, cancel_event):
+def _run_with_progress(args, duration, progress_callback, cancel_event,
+                       stall_seconds: float = 60.0, on_stalled=None):
     """Real FFmpeg progress and cancel, through -progress.
 
     progress_callback gets a fraction from the encoded timeline,
     never a time-remaining guess. cancel_event is any object with
-    is_set(); when set, FFmpeg is terminated and the caller removes
-    its own scratch file, so no partial track is left at the target.
+    is_set(); it is polled roughly every 250 ms whether or not
+    FFmpeg prints anything (audit H4), and a set cancel terminates
+    FFmpeg, then kills it after a 5 s grace (row 518), so a silent
+    or hung FFmpeg can always be stopped from the Working page.
+    There is no fixed overall timeout: long songs are legitimate.
+    Instead, if FFmpeg reports no progress for `stall_seconds`,
+    on_stalled (if given) is called once so the page can say it has
+    stopped reporting and offer Cancel; nothing is killed on its own.
     """
     if cancel_event is not None and cancel_event.is_set():
         raise Refusal("Conversion was cancelled before it started. "
                       "Nothing was written.", code="cancelled")
-    # stderr goes to a scratch file, never a pipe nobody drains while
-    # stdout is read: a chatty FFmpeg error stream would fill the pipe
-    # and deadlock the conversion (and its cancel) outright.
     err = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(args + ["-progress", "pipe:1", "-nostats"],
                             stdout=subprocess.PIPE, stderr=err,
                             text=True)
+    lines: queue.Queue = queue.Queue()
+
+    def _drain():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except Exception:
+            pass
+        lines.put(None)
+
+    drainer = threading.Thread(target=_drain, daemon=True)
+    drainer.start()
+
     def notify(value):
         if progress_callback is not None:
             try:
                 progress_callback(value)
             except Exception:
                 pass  # progress is a courtesy, never a conversion input
+
+    def stop_process():
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    last_progress = time.monotonic()
+    stalled = False
     try:
-        for line in proc.stdout:
+        while True:
             if cancel_event is not None and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+                stop_process()
                 raise Refusal("Conversion was cancelled. No track was "
                               "written.", code="cancelled")
+            try:
+                line = lines.get(timeout=0.25)
+            except queue.Empty:
+                if (not stalled and stall_seconds
+                        and time.monotonic() - last_progress >= stall_seconds):
+                    stalled = True
+                    if on_stalled is not None:
+                        try:
+                            on_stalled()
+                        except Exception:
+                            pass
+                if proc.poll() is not None and lines.empty():
+                    break
+                continue
+            if line is None:
+                break
+            last_progress = time.monotonic()
             key, sep, value = line.strip().partition("=")
             if progress_callback is not None and sep and duration > 0:
                 if key in ("out_time_us", "out_time_ms"):
@@ -319,16 +406,13 @@ def _run_with_progress(args, duration, progress_callback, cancel_event):
         proc.wait()
         err.seek(0); stderr = err.read()
     except BaseException:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+        stop_process()
         raise
     finally:
-        proc.stdout.close()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
         err.close()
     if proc.returncode != 0:
         tail = "\n".join(stderr.splitlines()[-8:])
@@ -440,7 +524,7 @@ def convert_track(source: str | Path, destination: str | Path,
                   loop: LoopRequest | None = None,
                   acknowledge_no_loop: bool = False,
                   progress_callback=None,
-                  cancel_event=None) -> ConvertResult:
+                  cancel_event=None, on_stalled=None) -> ConvertResult:
     """Convert into a scratch file beside the target, add a loop header
     when asked, verify, then commit without clobbering unless overwrite
     was chosen. A cancel or failure leaves no partial track at the
@@ -470,7 +554,7 @@ def convert_track(source: str | Path, destination: str | Path,
             [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
              "-vn", "-af", filt, "-ar", str(RATE), "-ac", "2",
              "-c:a", "adpcm_adx", "-f", "adx", str(scratch)],
-            duration, progress_callback, cancel_event)
+            duration, progress_callback, cancel_event, on_stalled=on_stalled)
         if cancel_event is not None and cancel_event.is_set():
             # Cancel asked after FFmpeg's last progress line still counts.
             raise Refusal("Conversion was cancelled. No track was written.",
@@ -519,7 +603,7 @@ def render_joined_track(sources: list[str | Path], destination: str | Path,
                         loop: bool = True,
                         overwrite: bool = False,
                         progress_callback=None,
-                        cancel_event=None) -> ConvertResult:
+                        cancel_event=None, on_stalled=None) -> ConvertResult:
     """Render two or more songs into one crossfaded ADX in the library.
 
     Every source is decoded by FFmpeg (ADX tracks included), joined with
@@ -577,7 +661,8 @@ def render_joined_track(sources: list[str | Path], destination: str | Path,
         _run_with_progress(args + ["-filter_complex", graph, "-map", f"[{last}]",
                                    "-ar", str(RATE), "-ac", "2", "-c:a", "adpcm_adx",
                                    "-f", "adx", str(scratch)],
-                           total, progress_callback, cancel_event)
+                           total, progress_callback, cancel_event,
+                           on_stalled=on_stalled)
         if cancel_event is not None and cancel_event.is_set():
             raise Refusal("Joining was cancelled. No track was written.",
                           code="cancelled")
