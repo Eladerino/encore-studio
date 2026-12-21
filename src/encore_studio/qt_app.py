@@ -2348,12 +2348,14 @@ class StudioWindow(QMainWindow):
             self.page = error_page
             self.error = message; self.render()
 
-        self._worker.finished.connect(done)
-        self._worker.failed.connect(failed)
-        self._worker.finished.connect(self._thread.quit)
-        self._worker.failed.connect(self._thread.quit)
-        self._thread.finished.connect(self._worker.deleteLater)
-        self._thread.finished.connect(self._thread.deleteLater)
+        # Deliver through the GUI-thread invoker, never a plain
+        # callable: a lambda slot connected to a worker signal runs
+        # in the worker thread in PySide6 (its proxy receiver is
+        # parented to the moved worker, which Qt refuses), so done
+        # and failed would render and create widgets off the GUI
+        # thread. That cross-thread rendering is what segfaulted
+        # the macOS CI job (exit 139, Dec 21, 2026).
+        self._wire_gui(self._worker, self._thread, done, failed)
         self._thread.start()
 
     def _on_progress(self, payload):
@@ -2567,12 +2569,12 @@ class StudioWindow(QMainWindow):
             if not isinstance(QApplication.focusWidget(), QLineEdit):
                 self.render()
 
-        worker.finished.connect(lambda items: settle(True, list(items)))
-        worker.failed.connect(lambda _msg: settle(False, None))
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
+        # Same invoker delivery as the snapshot workers (see
+        # _start_work): a plain lambda here ran settle, and its
+        # render, in the worker thread.
+        self._wire_gui(worker, thread,
+                       lambda items: settle(True, list(items)),
+                       lambda _msg: settle(False, None))
         thread.start()
 
     def _wire_gui(self, worker, thread, on_obj, on_str=None):
