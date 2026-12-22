@@ -1685,10 +1685,26 @@ class _ImportTitlesDialog(QDialog):
         lay.addWidget(L("Titles for the imported tracks", 18, W, 900, True))
         lay.addWidget(L(HONESTY_ENTRY, 13.5, W, wrap=True))
         self._rows = []
+        # The per-file rows scroll; the Import and Cancel buttons stay
+        # outside the scroll so they are always on screen, however many
+        # files were picked.
+        holder = QWidget()
+        outer, lay = lay, QVBoxLayout(holder)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea{background:transparent;border:0;}")
+        holder.setStyleSheet("background:transparent;")
+        scroll.setWidget(holder)
+        outer.addWidget(scroll, 1)
         for name in names:
             lay.addWidget(L(name, 13.5, W, 700))
-            title = QLineEdit(Path(name).stem, self)
-            artist = QLineEdit("", self)
+            title = QLineEdit(Path(name).stem, holder)
+            artist = QLineEdit("", holder)
             preview = L("", 12.5, DIM2, wrap=True)
 
             def _refresh(_text="", t=title, leaf=name, pv=preview):
@@ -1704,13 +1720,21 @@ class _ImportTitlesDialog(QDialog):
             lay.addWidget(artist)
             lay.addWidget(L(ARTIST_NOTE, 12.5, DIM2, wrap=True))
             self._rows.append((name, title, artist))
+        lay.addStretch(1)
         buttons = QWidget(); bb = hbox(buttons, spacing=10)
         bb.addWidget(Btn("Import", "primary", on_click=self.accept,
                          desc="Import the files with these titles."))
         bb.addWidget(Btn("Cancel", "ghost", on_click=self.reject,
                          desc="Import nothing."))
         bb.addStretch(1)
-        lay.addWidget(buttons)
+        outer.addWidget(buttons)
+        screen = (window.screen() if window is not None else None) \
+            or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.resize(min(640, avail.width() - 40),
+                        min(max(360, 200 + 190 * len(names)),
+                            avail.height() - 60))
 
     def titles(self):
         out = {}
@@ -1912,6 +1936,7 @@ class StudioWindow(QMainWindow):
         self.jump = "All"; self.g_jump = "All"; self.preview = "Checker"
         self.shelf = "m"; self.sel_png = None; self.png_note = ""
         self.mods_note = ""
+        self.notice = ""  # a plain info line, shown once, cleared on go()
         self.convert_source = None; self.convert_name = ""
         self.convert_start = "0.0"; self.convert_end = ""
         self.convert_fade = "2.0"
@@ -2038,15 +2063,9 @@ class StudioWindow(QMainWindow):
         if (getattr(self, "_bucket", None) is None or getattr(self, "busy", True)
                 or self._bucket_now() == self._bucket):
             return
-        if self.page == "convert" and hasattr(self, "_f_name"):
-            self.convert_name = self._f_name.text()
-            self.convert_start = self._f_start.text()
-            self.convert_end = self._f_end.text()
-            self.convert_fade = self._f_fade.text()
-        if self.page == "tracks" and hasattr(self, "_f_search"):
-            self.search = self._f_search.text()
-        if self.page == "rename" and hasattr(self, "_f_rename"):
-            self.rename_name = self._f_rename.text()
+        # Typed values are already in state (_bind_field); reading the
+        # widgets here could touch a box from an older page that Qt has
+        # already deleted.
         self.render()
 
     # -------------------------------------------------- window frame
@@ -2139,6 +2158,10 @@ class StudioWindow(QMainWindow):
         # The zip scratch extraction lives exactly as long as its Review.
         if self.zip_import is not None:
             self.zip_import.close(); self.zip_import = None
+            # The plan points into the scratch just deleted: drop it too,
+            # so no page can offer to apply a plan whose files are gone.
+            if self.review_kind == "zip":
+                self.plan = None; self.review_kind = ""
 
     def go(self, page):
         if self.busy:
@@ -2147,7 +2170,7 @@ class StudioWindow(QMainWindow):
             self._close_zip()
         if page.startswith("about") and not self.page.startswith("about"):
             self._about_return = self.page
-        self.page = page; self.error = ""; self.render()
+        self.page = page; self.error = ""; self.notice = ""; self.render()
 
     # ------------------------------------------------------------- tools
     def maybe_prompt_tools(self):
@@ -2214,6 +2237,12 @@ class StudioWindow(QMainWindow):
         def on_ok(outcome):
             installed = outcome["installed"]; failed = outcome["failed"]
             if not installed and not failed:
+                # Every asked-for tool was already found, so nothing was
+                # downloaded: go back with that said, never leave the
+                # player on an empty Working page.
+                self.page = self.plan_back
+                self.notice = ("Nothing was downloaded: the tool is "
+                               "already there and working.")
                 return self.render()
             if not installed:
                 self.page = self.plan_back
@@ -2403,7 +2432,8 @@ class StudioWindow(QMainWindow):
                                                self._kick_tool_check(),
                                                self.render()),
                              desc=f"Look for {label} again."))
-            if sys.platform.startswith("win"):
+            if sys.platform.startswith("win") and pin is not None \
+                    and not status.ok:
                 pb.addWidget(Btn(
                     "Download and install",
                     on_click=lambda n=name: self._install_tools([n]),
@@ -2598,6 +2628,10 @@ class StudioWindow(QMainWindow):
         if self.error:
             holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
             hb.addWidget(banner("red", "Studio stopped there", self.error))
+            b.addWidget(holder)
+        if self.notice:
+            holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
+            hb.addWidget(banner("c", "Nothing to do", self.notice))
             b.addWidget(holder)
         body = QWidget(); bb = hbox(body, (22, 12, 22, 12), 14)
         bb.addWidget(main, 2)
@@ -3083,6 +3117,7 @@ class StudioWindow(QMainWindow):
             return
         self._close_zip(); self.plan = None; self.repair = None
         self.queue = {}; self.sel_track = None; self.sel_change = None
+        self.sel_png = None
         try:
             self.layout = detect_layout(chosen, self.library_base)
             self.refusal = ""
@@ -3503,6 +3538,7 @@ class StudioWindow(QMainWindow):
                               "to the card.")]
         search = self._f_search = field(self.search, "Find a track", 240,
                                         name="Find a track")
+        self._bind_field(search, "search")
         search.setAccessibleDescription(
             "Type part of a name and press Enter. Clear it to see everything.")
         search.returnPressed.connect(
@@ -3803,6 +3839,9 @@ class StudioWindow(QMainWindow):
             "Windows or the card would treat as another track is refused.")
         self._f_title = field(self.rename_title, name="Track title")
         self._f_artist = field(self.rename_artist, name="Artist")
+        self._bind_field(self._f_rename, "rename_name")
+        self._bind_field(self._f_title, "rename_title")
+        self._bind_field(self._f_artist, "rename_artist")
         self._rename_preview = note("")
         def _refresh_preview(_text=""):
             leaf = self._f_rename.text().strip() or entry.name
@@ -4236,19 +4275,35 @@ class StudioWindow(QMainWindow):
                           "Studio before the zip was opened, and it "
                           "started once to prove it runs. The tools "
                           "live in Studio's own folder on this PC; "
-                          "nothing was installed system-wide."
+                          "nothing was installed system-wide.",
+                "GRAFFITI MADE": "A checked graffiti file in a pack on "
+                                 "this PC only. The card was not touched "
+                                 "until you put the pack on it.",
+                "SONG READY": "A checked song in a pack on this PC only. "
+                              "The card was not touched until you put "
+                              "the pack on it.",
+                "JOINED": "A checked file in your PC library only. The "
+                          "card was not touched.",
+                "SAVES COPIED": "A copy on this PC, read back file by file "
+                                "against the card. The card was not "
+                                "changed."
                 }.get(self.done_title,
                       "Studio wrote the files and read them back through "
                       "the operating system, which may be through a cache. "
                       "That is not proof of what is on the flash, and there "
                       "is no checked-on-the-card tier in this version.")
         tools_done = self.done_title == "TOOLS READY"
+        # Results that only touched this PC get no card caveats: the
+        # safe-removal note and the card-reader rail are for card writes.
+        pc_only = self.done_title in ("TOOLS READY", "CONVERTED", "COPIED",
+                                      "GRAFFITI MADE", "SONG READY",
+                                      "JOINED", "SAVES COPIED")
         rows = [head, L(self.done_text + ("" if tools_done else
                         " Studio did not write to your saves."),
                         14.5, W, wrap=True),
                 section("How sure is Studio?"),
                 card_box("Now · " + self.done_title.title(), sure)]
-        if not tools_done:
+        if not pc_only:
             rows.append(note("Use Safely Remove Hardware before taking "
                              "the card out."))
         items = ([Btn("Undo this change…", icon="undo",
@@ -4262,6 +4317,10 @@ class StudioWindow(QMainWindow):
                 "The tools live in Studio's own folder in your user "
                 "folder. Settings > Tools can forget your own picked "
                 "file or remove Studio's copy at any time."])
+        elif pc_only:
+            rail = help_rail("On this PC", [
+                "This result is on this PC only. Nothing reaches the "
+                "card until you put it there behind Review."])
         else:
             rail = help_rail("Written, not yet checked", [
                 "Card readers can hold on to data after Windows thinks "
@@ -4284,6 +4343,9 @@ class StudioWindow(QMainWindow):
                                + ffmpeg_override().name
                                + ", is still the one Studio will use.")
             return self.render()
+        # The pick changes which FFmpeg Studio uses: drop the cached tool
+        # snapshot so the page stops showing the old status.
+        self._invalidate_tools()
         if self.convert_source and self.convert_probe is None:
             try:
                 self.convert_probe = probe_audio(self.convert_source)
@@ -4378,6 +4440,8 @@ class StudioWindow(QMainWindow):
         pair = QWidget(); pb = hbox(pair, spacing=12)
         self._f_start = field(self.convert_start, name="Start at, seconds")
         self._f_end = field(self.convert_end, "end of song", name="End at, seconds")
+        self._bind_field(self._f_start, "convert_start")
+        self._bind_field(self._f_end, "convert_end")
         for title, w in (("Start at (seconds)", self._f_start),
                          ("End at (seconds)", self._f_end)):
             c = QWidget(); cb = vbox(c, spacing=4); cb.addWidget(lbl(title)); cb.addWidget(w)
@@ -4385,14 +4449,17 @@ class StudioWindow(QMainWindow):
         lb.addWidget(pair)
         lb.addWidget(lbl("Fade out at the end (seconds)"))
         self._f_fade = field(self.convert_fade, name="Fade out at the end, seconds"); lb.addWidget(self._f_fade)
+        self._bind_field(self._f_fade, "convert_fade")
         lb.addWidget(lbl("Name in the game"))
         self._f_name = field(self.convert_name, name="Name in the game"); lb.addWidget(self._f_name)
+        self._bind_field(self._f_name, "convert_name")
         n = len((self.convert_name + ".adx").encode())
         lb.addWidget(note(f".adx · {n} of 95 bytes. Letters Windows treats "
                           "as the same name as another track are refused by "
                           "the core name rules."))
         lb.addWidget(lbl("Title"))
         self._f_convert_title = field(self.convert_title, name="Track title")
+        self._bind_field(self._f_convert_title, "convert_title")
         lb.addWidget(self._f_convert_title)
         self._convert_preview = note("")
         def _refresh_convert_preview(_text=""):
@@ -4409,6 +4476,7 @@ class StudioWindow(QMainWindow):
         lb.addWidget(self._convert_preview)
         lb.addWidget(lbl("Artist"))
         self._f_convert_artist = field(self.convert_artist, name="Artist")
+        self._bind_field(self._f_convert_artist, "convert_artist")
         lb.addWidget(self._f_convert_artist)
         lb.addWidget(note(ARTIST_NOTE))
         lb.addWidget(note(HONESTY_ENTRY))
@@ -4429,6 +4497,7 @@ class StudioWindow(QMainWindow):
             rr.addWidget(lbl("Loop back to (seconds into the converted song)"))
             self._f_loop = field(self.convert_loop_start,
                                  name="Loop back to, seconds")
+            self._bind_field(self._f_loop, "convert_loop_start")
             rr.addWidget(self._f_loop)
             rr.addWidget(note("0 loops the whole song. Studio rounds the "
                               "point to the nearest earlier 32 samples, "
@@ -4508,6 +4577,16 @@ class StudioWindow(QMainWindow):
             "checks the result is a standard 44.1 kHz stereo track before "
             "it is added. Conversion is a PC file, not a journalled "
             "change, so there is no undo for it."])
+
+    def _bind_field(self, widget, attr):
+        """Keep a typed value in the window's state as it is typed.
+        Many redraws are not the player's doing (a window maximise, a
+        finished background check, the update check), and each rebuilds
+        the fields from state; without this, what was typed since the
+        last explicit save was thrown away. textEdited fires only for
+        the player's own edits, so a flow that sets the state itself
+        (a new song's name) still wins on the next render."""
+        widget.textEdited.connect(lambda text, a=attr: setattr(self, a, text))
 
     def _save_convert_fields(self):
         if hasattr(self, "_f_name"):
@@ -4750,9 +4829,11 @@ class StudioWindow(QMainWindow):
         right = QWidget(); rb = vbox(right, spacing=8)
         rb.addWidget(lbl("Name in the game"))
         self._f_jname = field(self.join_name, name="Joined track name in the game")
+        self._bind_field(self._f_jname, "join_name")
         rb.addWidget(self._f_jname)
         rb.addWidget(lbl("Crossfade between songs (seconds, 0 to 12)"))
         self._f_jfade = field(self.join_fade, name="Crossfade, seconds")
+        self._bind_field(self._f_jfade, "join_fade")
         rb.addWidget(self._f_jfade)
 
         def pick(loop):
@@ -4987,13 +5068,16 @@ class StudioWindow(QMainWindow):
                    desc="Turns the selected design into graffiti for a stock "
                         "slot, in a pack on this PC. " + UNTESTED_NOTE,
                    on_click=self._make_graffiti)
-        send.setEnabled(bool(self.layout and self.sel_png and not self.busy))
         bar = actionbar(Chip(f"{usable} designs · {human_bytes(size)}", "mute"),
                         "Select a design, then make it into graffiti. The card "
                         "only changes when you put a pack on it.",
                         send)
         chosen = next((x for _s, _l, e, _n in shelves for x in e
                        if str(x.path) == self.sel_png), None)
+        # Only a design that is on a shelf now and usable can be made:
+        # a selection left over from another card or library cannot.
+        send.setEnabled(bool(self.layout and chosen is not None
+                             and chosen.ok and not self.busy))
         if chosen is not None:
             paras = ["<b>Original:</b> kept exactly as you imported it. "
                      "Studio never edits it.", esc(chosen.reason) + "."]
@@ -5784,10 +5868,18 @@ class StudioWindow(QMainWindow):
                                  "card's change records")
         else:
             stopped_text = "Stopped changes: 0"
+        tracks_state = self._scan_get("tracks")[0] if self.layout else "ready"
+        if tracks_state == "ready":
+            tracks_line = (f"Tracks on card: {count} of {MAX_ACTIVE_TRACKS} "
+                           f"· library entries: {len(entries)}")
+        elif tracks_state == "pending":
+            tracks_line = "Tracks on card: not checked yet"
+        else:
+            tracks_line = "Tracks on card: could not check"
         help_text = "\n".join([
             f"Encore Studio {__version__} · {sys.platform}",
             "Card: " + ("chosen" if self.layout else "none chosen"),
-            f"Tracks on card: {count} of {MAX_ACTIVE_TRACKS} · library entries: {len(entries)}",
+            tracks_line,
             stopped_text,
             f"Fonts: {FONT_VERDICT}",
             f"High contrast: {HC_VERDICT}"])
@@ -6040,6 +6132,30 @@ class _Preview(_Focusable):
         super().__init__()
         self.path = Path(path) if path else None; self.mode = mode
         self.clicked = None
+        self._pm_key = None; self._pm = None
+
+    def _scaled_pixmap(self):
+        """The design, decoded and scaled once per file version and tile
+        size, not on every paint: a full-size PNG decoded per paint made
+        hover and scrolling on Mods slow."""
+        if self.path is None:
+            return None
+        try:
+            st = self.path.stat()
+            key = (st.st_mtime_ns, st.st_size, self.width(), self.height())
+        except OSError:
+            return None
+        if key != self._pm_key:
+            pm = QPixmap(str(self.path))
+            if pm.isNull():
+                self._pm = None
+            else:
+                self._pm = pm.scaled(max(1, self.width() - 16),
+                                     max(1, self.height() - 10),
+                                     Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation)
+            self._pm_key = key
+        return self._pm
 
     def _activate(self):
         if self.clicked:
@@ -6058,11 +6174,8 @@ class _Preview(_Focusable):
         else:
             p.fillRect(self.rect(), QColor("#1a1b22" if self.mode == "Dark"
                                            else "#f2efe6"))
-        pm = QPixmap(str(self.path)) if self.path else QPixmap()
-        if not pm.isNull():
-            pm = pm.scaled(self.width() - 16, self.height() - 10,
-                           Qt.AspectRatioMode.KeepAspectRatio,
-                           Qt.TransformationMode.SmoothTransformation)
+        pm = self._scaled_pixmap()
+        if pm is not None:
             p.drawPixmap((self.width() - pm.width()) // 2,
                          (self.height() - pm.height()) // 2, pm)
         if self.show_focus():
@@ -6083,6 +6196,35 @@ def main(argv=None) -> int:
         return 1
 
 
+def _install_excepthook(window):
+    """Errors raised in a click handler must not vanish. In the .pyw
+    build there is no console, so Qt's printed traceback goes nowhere
+    and the button just appears to do nothing. Log one line, keep the
+    previous hook's print where there is a console, and show the error
+    on the window in plain words. Installed only by the real app, never
+    by the tests."""
+    previous = sys.excepthook
+
+    def hook(etype, value, tb):
+        if issubclass(etype, (KeyboardInterrupt, SystemExit)):
+            return previous(etype, value, tb)
+        _log_line(f"unhandled {etype.__name__}: {value}")
+        if sys.stderr is not None:
+            try:
+                previous(etype, value, tb)
+            except Exception:
+                pass
+        try:
+            window.error = (f"Something went wrong: {value or etype.__name__}. "
+                            "Nothing more was done. If the card was "
+                            "removed or changed, choose it again.")
+            QTimer.singleShot(0, window.render)
+        except RuntimeError:
+            pass  # the window is already gone
+
+    sys.excepthook = hook
+
+
 def _main_inner(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
     app.setWindowIcon(app_icon())
@@ -6091,6 +6233,7 @@ def _main_inner(argv=None) -> int:
         apply_high_contrast(app.palette(), app.font().family())
     args = [a for a in app.arguments()[1:] if not a.startswith("-")]
     window = StudioWindow(card_path=args[0] if args else None)
+    _install_excepthook(window)
     window.show()
     # First-launch tools prompt, only after the window is up (plan
     # Dec 19, 2026, section 5). It decides from local state alone.
