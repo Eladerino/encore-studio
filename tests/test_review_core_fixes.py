@@ -88,7 +88,8 @@ class ProbeDeadlineTests(unittest.TestCase):
 class CommitFallbackTests(TmpCase):
     def test_failed_copy_leaves_no_partial_track(self):
         scratch = self.d / "scratch.adx"
-        scratch.write_bytes(tone_adx_bytes(440, 1.0))
+        # Any bytes do: _commit moves files, it does not read audio.
+        scratch.write_bytes(b"\x80\x00" + b"x" * 8190)
         dest = self.d / "lib" / "song.adx"
         dest.parent.mkdir()
 
@@ -237,8 +238,10 @@ class ZipTests(TmpCase):
         import zipfile
         z = self.d / "x.zip"
         with zipfile.ZipFile(z, "w") as zf:
-            zf.writestr("a.adx", tone_adx_bytes(440, 0.2))
-            zf.writestr("a.adx/b.adx", tone_adx_bytes(440, 0.2))
+            # inspect_zip judges names and sizes, not audio, so no
+            # FFmpeg is needed here.
+            zf.writestr("a.adx", b"x" * 64)
+            zf.writestr("a.adx/b.adx", b"x" * 64)
         report = inspect_zip(z)
         self.assertFalse(report.ok)
         self.assertTrue(any("also a folder" in r.reason
@@ -267,6 +270,7 @@ class UpdateRuleTests(unittest.TestCase):
             self.assertIsNone(updates.find_update([rel(bad)], "0.1.3"), bad)
 
 
+@unittest.skipUnless(has_ffmpeg(), "needs FFmpeg to make a real ADX track")
 class EarlySpellingCheckTests(TmpCase):
     def setUp(self):
         super().setUp()
