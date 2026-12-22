@@ -5225,11 +5225,6 @@ class StudioWindow(QMainWindow):
     def _make_graffiti(self):
         if not self.layout or not self.sel_png or self.busy:
             return
-        if not Path(self.sel_png).is_file():
-            self.sel_png = None
-            self.mods_note = ("That design is no longer in the library, so "
-                              "nothing was made. Select a design again.")
-            return self.render()
         slots = stock_graffiti(self.layout)
         if not slots:
             self.mods_note = NO_GAME_NAMES
