@@ -1343,7 +1343,8 @@ def _read_journal(path: Path) -> list[dict]:
                 and r.get("index") in indexes \
                 and r["index"] not in recovery_steps:
             recovery_steps.add(r["index"])
-        elif error and recovery is None:
+        elif error and recovery is None and not (
+                event == "closed" and r.get("outcome") == "aborted_clean"):
             raise _Damaged("records follow an error record")
         elif recovery is not None and event != "closed":
             raise _Damaged(f"event {event!r} inside a recovery")
@@ -1356,7 +1357,13 @@ def _read_journal(path: Path) -> list[dict]:
             error = True
         elif event == "closed" and i == len(records) - 1 and (
                 r.get("outcome") == "committed" and recovery in (None, "finish")
-                or r.get("outcome") == "rolled_back" and recovery == "rollback"):
+                or r.get("outcome") == "rolled_back" and recovery == "rollback"
+                # A two-phase undo that failed before any mutation
+                # closes itself aborted_clean after its error record:
+                # closed, but nothing was undone, so the original
+                # change stays undoable.
+                or r.get("outcome") == "aborted_clean" and recovery is None
+                and error):
             pass
         else:
             raise _Damaged(f"event {event!r} is out of order or unknown")
@@ -1724,9 +1731,42 @@ def apply_missing_folder_repair(layout: Layout,
     return plan.folders
 
 
+def _save_copy_bytes(layout: Layout) -> int:
+    """A cheap estimate of the save copy a card change writes into
+    the PC library after its space check: the summed file sizes
+    under save_sources, capped at MAX_SAVE_BYTES, the cap copy_saves
+    itself enforces. The walk is the saves module's own, so a walk
+    refusal (a link in the saves, an unreadable folder, too many
+    files) stays a refusal here, before any space number is
+    believed. Sizes only; nothing is hashed or copied."""
+    from .saves import MAX_SAVE_BYTES, _walk, save_sources
+    total = 0
+    for _rel, path in save_sources(layout):
+        try:
+            files = _walk(path) if path.is_dir() else [path]
+            for f in files:
+                total += f.stat().st_size
+                if total >= MAX_SAVE_BYTES:
+                    return MAX_SAVE_BYTES
+        except OSError as exc:
+            raise Refusal(
+                f"Studio could not read {path.name} on the card "
+                f"({exc.strerror or exc}), so it cannot tell what the "
+                "save copy before this change would need. Nothing was "
+                "written.", code="save_unreadable")
+    return total
+
+
 def _apply_space(layout, plan, card_free_bytes, library_free_bytes):
+    library_cost = plan.library_byte_cost
+    if any(o.volume == "card" for o in plan.operations):
+        # The save copy is written into the library after this check
+        # (_copy_saves_first), so what it needs counts here, or a
+        # change could pass the check and then fail on the copy, or
+        # squeeze the library it was measured against (row 578).
+        library_cost += _save_copy_bytes(layout)
     refusals = _space_refusals(
-        plan.card_byte_cost, plan.library_byte_cost,
+        plan.card_byte_cost, library_cost,
         _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
         _free(layout.library_dir) if library_free_bytes is None else library_free_bytes,
         _same_volume(layout.switch_dir, layout.library_dir))
@@ -2228,6 +2268,9 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                     + sum(op["existing_size"] for op in ops
                           if op["volume"] == "library"
                           and op["kind"] in ("replace", "remove")))
+    if any(op["volume"] == "card" for op in ops):
+        # The save copy an undo writes first counts too (row 578).
+        library_cost += _save_copy_bytes(layout)
     refusals = _space_refusals(
         card_cost, library_cost,
         _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
@@ -2249,7 +2292,11 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                               "undoes": begin["id"], "description": description,
                               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "operations": ops})
+    staged_paths: list[Path] = []
     try:
+        # Pass 1: every safety copy and every staged restore first,
+        # each read back by hash, before anything on the card or in
+        # the library changes. A failure here has changed nothing.
         for op in reversed(ops):
             target = _from_ref(layout, op["target"])
             if op["kind"] in ("add", "replace"):
@@ -2257,21 +2304,50 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                         / f"{op['index']:03d}-{target.name}")
                 _copy_verified(target, keep, op["source_sha256"],
                                f"The safety copy of {target.name}")
-            if op["kind"] == "add":
-                _just_before_mutation(target, op["source_sha256"])
-                target.unlink()
-            elif op["kind"] in ("replace", "remove"):
+            if op["kind"] in ("replace", "remove"):
                 staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
+                staged_paths.append(staged)
                 _copy_verified(_from_ref(layout, op["backup"]), staged,
                                op["existing_sha256"],
                                f"The restored copy of {target.name}")
-                if op["kind"] == "remove":
-                    _commit_add(staged, target)  # restoring is an add: no clobber
-                else:
-                    _just_before_mutation(target, op["source_sha256"])
-                    os.replace(staged, target)
-                if sha256_file(target) != op["existing_sha256"]:
-                    raise Refusal(f"{target.name} did not read back with the expected hash after the restore.")
+        _append_journal(journal, {"event": "staged_and_backed_up", "id": txid})
+    except BaseException as exc:
+        # Nothing was mutated, so this undo closes itself out: the
+        # staged copies this undo wrote go away, the error is
+        # recorded, and the journal closes aborted_clean, which
+        # find_unclosed_journals and _last_undoable treat as
+        # closed-not-committed, so the original change stays undoable.
+        for staged in staged_paths:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+        try:
+            _append_journal(journal, {"event": "error", "id": txid, "error": _error_text(exc)})
+            _append_journal(journal, {"event": "closed", "id": txid,
+                                      "outcome": "aborted_clean"})
+        except OSError:
+            pass  # the journal stays unclosed; do not mask the real error
+        raise
+    try:
+        # Pass 2: the mutations, in the same reversed order, from the
+        # copies pass 1 staged and verified. A failure here leaves an
+        # unclosed undo journal, which recovery can finish or roll
+        # back from the observed hashes (see _recovery_context).
+        for op in reversed(ops):
+            target = _from_ref(layout, op["target"])
+            staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
+            if op["kind"] == "add":
+                _just_before_mutation(target, op["source_sha256"])
+                target.unlink()
+            elif op["kind"] == "remove":
+                _commit_add(staged, target)  # restoring is an add: no clobber
+            else:  # replace
+                _just_before_mutation(target, op["source_sha256"])
+                os.replace(staged, target)
+            if op["kind"] in ("replace", "remove") \
+                    and sha256_file(target) != op["existing_sha256"]:
+                raise Refusal(f"{target.name} did not read back with the expected hash after the restore.")
             _append_journal(journal, {"event": "step_done", "id": txid,
                                       "index": op["index"]})
     except BaseException as exc:
@@ -2665,14 +2741,19 @@ def _copy_saves_first(layout: Layout, why: str) -> None:
 
 # ---------------------------------------------------------- recovery acts
 # User-chosen only, never automatic, and only where observed hashes
-# prove the exact state. Narrow on purpose: one valid unclosed change
+# prove the exact state. Narrow on purpose: one valid unclosed
 # journal, no damaged journal beside it, this card by fingerprint,
 # targets inside custom_tracks and the PC library, staged and backup
 # paths exactly the ones this code writes, every file exactly before,
 # exactly after, or an absent replace with both copies good. Anything
-# else refuses with the reason and writes nothing. Undo journals,
-# damaged journals and contradictory states get an evidence copy at
-# most. Synthetic proof only; Windows and card filesystems unproven.
+# else refuses with the reason and writes nothing. Damaged journals
+# and contradictory states get an evidence copy at most. Undo
+# journals are recoverable on the same terms, with the before/after
+# model assess_recovery computes for them: before is the state the
+# undo started from, after is the state it was restoring, finish is
+# offered only once the undo's copies were staged and backed up, and
+# rollback restores from the undo's own safety copies. Synthetic
+# proof only; Windows and card filesystems unproven.
 
 def _recovery_context(layout: Layout, txid: str, action: str):
     refusals: list[str] = []
@@ -2694,11 +2775,9 @@ def _recovery_context(layout: Layout, txid: str, action: str):
             "be trusted. Studio will not finish or roll back any of them."]
     path, records = mine[0]
     begin = records[0]
-    if begin["kind"] != "change":
-        return None, None, [], [
-            "This unfinished record is an undo. Finishing or rolling "
-            "back an undo is not proven, so Studio will not do it; the "
-            "assessment and an evidence copy are what it can offer."]
+    undo = begin["kind"] == "undo"
+    staged_event = any(r.get("event") == "staged_and_backed_up"
+                       for r in records)
     started = next((r["action"] for r in records
                     if r["event"] == "recovery_started"), None)
     if started is not None and started != action:
@@ -2729,11 +2808,17 @@ def _recovery_context(layout: Layout, txid: str, action: str):
             refusals.append(f"{target.name}: the journal target is not believable.")
             continue
         targets.add(key)
+        # The paths the journal itself must name: for a change, this
+        # journal's own staged copy and backup; for an undo, the
+        # staged copy and backup of the change it undoes, named by
+        # that change's id. Anything else is not a journal this code
+        # wrote, so recovery will not act on it.
+        owner = begin["undoes"] if undo else txid
         want_staged = (_ref(layout, target.parent /
-                            f".encore-studio-{txid}-{op['index']:03d}.tmp")
+                            f".encore-studio-{owner}-{op['index']:03d}.tmp")
                        if op["kind"] in ("add", "replace") else None)
         want_backup = ({"root": "library",
-                        "path": f"backups/{txid}/{op['index']:03d}-{target.name}"}
+                        "path": f"backups/{owner}/{op['index']:03d}-{target.name}"}
                        if op["kind"] in ("replace", "remove") else None)
         sizes_ok = all(isinstance(op.get(k), int) and op[k] >= 0
                        for k in ("source_size", "existing_size"))
@@ -2745,10 +2830,33 @@ def _recovery_context(layout: Layout, txid: str, action: str):
                 f"{target.name}: the staged copy, backup or hashes in the "
                 "journal are not the ones Studio writes, so it will not act.")
             continue
-        row["staged"] = _from_ref(layout, want_staged) if want_staged else None
-        row["backup"] = _from_ref(layout, want_backup) if want_backup else None
-        before = None if op["kind"] == "add" else op["existing_sha256"]
-        after = None if op["kind"] == "remove" else op["source_sha256"]
+        if undo:
+            # The undo's before/after, the same model assess_recovery
+            # computes: before is what the target held when the undo
+            # started (the change's source contents, or absence for a
+            # file the change removed); after is what the undo was
+            # restoring (absence for a file the change added, the
+            # backed-up contents for the rest). The copies recovery
+            # works from are the undo's own: its staged restore beside
+            # the target and its safety copy in this undo's backups.
+            before = (op["source_sha256"] if op["kind"] in ("add", "replace")
+                      else None)
+            after = (op["existing_sha256"] if op["kind"] in ("replace", "remove")
+                     else None)
+            row["staged"] = (target.parent /
+                             f".encore-studio-{txid}-{op['index']:03d}.tmp"
+                             if op["kind"] in ("replace", "remove") else None)
+            row["safety"] = (layout.library_dir / "backups" / txid /
+                             f"{op['index']:03d}-{target.name}"
+                             if op["kind"] in ("add", "replace") else None)
+            row["backup"] = _from_ref(layout, want_backup) if want_backup else None
+        else:
+            before = None if op["kind"] == "add" else op["existing_sha256"]
+            after = None if op["kind"] == "remove" else op["source_sha256"]
+            row["staged"] = _from_ref(layout, want_staged) if want_staged else None
+            row["backup"] = _from_ref(layout, want_backup) if want_backup else None
+            row["safety"] = (layout.library_dir / "backups" / txid /
+                             f"rollback-{op['index']:03d}-{target.name}")
         row["before"], row["after"] = before, after
         try:
             if target.is_symlink() or (target.exists() and not target.is_file()):
@@ -2768,8 +2876,9 @@ def _recovery_context(layout: Layout, txid: str, action: str):
         row["state"] = observed
         row["staged_good"] = _observe(row["staged"], after) == "good"
         row["backup_good"] = _observe(row["backup"], before) == "good"
-        row["safety"] = (layout.library_dir / "backups" / txid /
-                         f"rollback-{op['index']:03d}-{target.name}")
+        row["safety_good"] = _observe(row["safety"], before) == "good"
+        row["rollback_safety"] = (layout.library_dir / "backups" / txid /
+                                  f"rollback-{op['index']:03d}-{target.name}")
         row["rollback_temp"] = (target.parent /
                                 f".encore-studio-{txid}-rollback-{op['index']:03d}.tmp")
         final = "after" if action == "finish" else "before"
@@ -2782,7 +2891,31 @@ def _recovery_context(layout: Layout, txid: str, action: str):
                 f"{target.name} was recorded recovered but no longer "
                 "matches, so something changed it since. Studio stopped.")
         elif observed != final:
-            if action == "finish":
+            if undo and action == "finish":
+                # Finishing an undo works from the copies its pass 1
+                # staged and verified: the staged restore for a
+                # replace or remove, and the safety copy that makes
+                # removing an added file safe to complete.
+                if op["kind"] == "add" and not row["safety_good"]:
+                    refusals.append(f"{target.name}: the undo's safety copy is missing or changed, so finishing could lose the file the undo removes.")
+                if op["kind"] in ("replace", "remove") and not row["staged_good"]:
+                    refusals.append(f"{target.name}: the staged restore copy is missing or changed.")
+            elif undo:
+                # Rolling an undo back puts the before state back
+                # from the undo's own safety copy; a remove target
+                # the undo restored is itself the source, and gets
+                # its own safety copy at apply time.
+                if op["kind"] in ("add", "replace") and not row["safety_good"]:
+                    refusals.append(f"{target.name}: the undo's safety copy is missing or changed, so there is nothing proven to put back from.")
+                if (op["kind"] in ("add", "replace")
+                        and row["rollback_temp"].exists()
+                        and _observe(row["rollback_temp"], before) != "good"):
+                    refusals.append(f"{target.name}: a different rollback staged copy is already there.")
+                if (op["kind"] == "remove"
+                        and row["rollback_safety"].exists()
+                        and _observe(row["rollback_safety"], after) != "good"):
+                    refusals.append(f"{target.name}: a different rollback safety copy is already there.")
+            elif action == "finish":
                 if op["kind"] in ("add", "replace") and not row["staged_good"]:
                     refusals.append(f"{target.name}: the staged copy is missing or changed.")
                 if op["kind"] in ("replace", "remove") and not row["backup_good"]:
@@ -2797,6 +2930,18 @@ def _recovery_context(layout: Layout, txid: str, action: str):
                         and row["rollback_temp"].exists()
                         and _observe(row["rollback_temp"], before) != "good"):
                     refusals.append(f"{target.name}: a different rollback staged copy is already there.")
+    if undo and action == "finish" and not staged_event:
+        # Finish is only ever from the staged copies, and an undo
+        # whose journal has no staged_and_backed_up record has none
+        # proven, even if every target already reads as the after
+        # state: rollback, back to the state before the undo
+        # started, is the only choice. (A pass-1 failure closes
+        # aborted_clean instead, so this is a stop the journal
+        # cannot explain further than its records.)
+        refusals.append(
+            "The undo stopped before its copies were staged and backed "
+            "up, so there is nothing proven to finish it from. Putting "
+            "it back how it was is the choice Studio can offer.")
     if not refusals:
         card_keys = {conflict_key(r["target"].name) for r in rows
                      if r["op"]["volume"] == "card"
@@ -2807,7 +2952,18 @@ def _recovery_context(layout: Layout, txid: str, action: str):
             if (r["op"]["volume"] != "card"
                     or not _in_tracks(layout, r["target"])):
                 continue
-            if action == "finish":
+            if undo:
+                # The resulting file, in the undo's own model: the
+                # after side for a finish, the before side for a
+                # rollback, sourced from the target, the staged
+                # restore or the undo's safety copy as the state says.
+                if action == "finish":
+                    content = None if r["after"] is None else (
+                        r["target"] if r["state"] == "after" else r["staged"])
+                else:
+                    content = None if r["before"] is None else (
+                        r["target"] if r["state"] == "before" else r["safety"])
+            elif action == "finish":
                 content = None if r["op"]["kind"] == "remove" else (
                     r["target"] if r["state"] == "after" else r["staged"])
             else:
@@ -2866,7 +3022,33 @@ def apply_recovery(layout: Layout, txid: str, action: str,
         if refusals:
             raise Refusal(" ".join(refusals) + " Nothing was written.",
                           code="recovery_refused")
-        if action == "rollback":
+        undo = records[0]["kind"] == "undo"
+        if undo and action == "finish":
+            # The staged restores are already beside their targets,
+            # but a no-clobber commit can fall back to a copy where
+            # links are refused, so the restore sizes count again.
+            card_cost = sum(r["op"]["existing_size"] for r in rows
+                            if r["state"] != "after" and r["op"]["volume"] == "card"
+                            and r["op"]["kind"] in ("replace", "remove"))
+            library_cost = JOURNAL_ALLOWANCE + sum(
+                r["op"]["existing_size"] for r in rows
+                if r["state"] != "after" and r["op"]["volume"] == "library"
+                and r["op"]["kind"] in ("replace", "remove"))
+        elif undo:
+            # Rolling an undo back restores from its safety copies:
+            # the restored file or a staged copy of it lands on the
+            # target's volume, and a restored remove target keeps a
+            # safety copy in the PC library before it is removed.
+            card_cost = sum(r["op"]["source_size"] for r in rows
+                            if r["state"] != "before" and r["op"]["volume"] == "card"
+                            and r["op"]["kind"] in ("add", "replace"))
+            library_cost = JOURNAL_ALLOWANCE + sum(
+                (r["op"]["source_size"] if r["op"]["kind"] in ("add", "replace")
+                 else r["op"]["existing_size"]) for r in rows
+                if r["state"] != "before"
+                and (r["op"]["volume"] == "library"
+                     or r["op"]["kind"] == "remove"))
+        elif action == "rollback":
             card_cost = sum(r["op"]["existing_size"] for r in rows
                             if r["state"] != "before" and r["op"]["volume"] == "card"
                             and r["op"]["kind"] in ("replace", "remove"))
@@ -2885,6 +3067,10 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                 r["op"]["source_size"] for r in rows
                 if r["state"] != "after" and r["op"]["volume"] == "library"
                 and r["op"]["kind"] in ("add", "replace"))
+        if any(r["op"]["volume"] == "card" for r in rows):
+            # The save copy a recovery writes first counts too
+            # (row 578).
+            library_cost += _save_copy_bytes(layout)
         space = _space_refusals(
             card_cost, library_cost,
             _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
@@ -2899,13 +3085,47 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                                    "action": action})
         done = {r["index"] for r in records
                 if r["event"] == "recovery_step_done"}
-        ordered = rows if action == "finish" else list(reversed(rows))
+        if undo:
+            # An undo runs its operations in reverse; finishing one
+            # continues in that order, rolling one back unwinds it.
+            ordered = list(reversed(rows)) if action == "finish" else rows
+        else:
+            ordered = rows if action == "finish" else list(reversed(rows))
         for row in ordered:
             op, target, state = row["op"], row["target"], row["state"]
             final = "after" if action == "finish" else "before"
             if state != final:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if action == "finish":
+                if undo and action == "finish":
+                    if op["kind"] == "add":
+                        _just_before_mutation(target, op["source_sha256"])
+                        target.unlink()
+                    elif op["kind"] == "replace":
+                        _just_before_mutation(target, op["source_sha256"])
+                        os.replace(row["staged"], target)
+                    else:  # remove: the staged restore goes back, no clobber
+                        _commit_add(row["staged"], target)
+                elif undo:
+                    if op["kind"] == "remove":
+                        # The file the undo restored gets a safety
+                        # copy in this undo's backups, then goes.
+                        if not row["rollback_safety"].exists():
+                            _copy_verified(target, row["rollback_safety"],
+                                           op["existing_sha256"],
+                                           f"The safety copy of {target.name}")
+                        _just_before_mutation(target, op["existing_sha256"])
+                        target.unlink()
+                    else:
+                        if not row["rollback_temp"].exists():
+                            _copy_verified(row["safety"], row["rollback_temp"],
+                                           row["before"],
+                                           f"The restored copy of {target.name}")
+                        if state == "absent_replace" or op["kind"] == "add":
+                            _commit_add(row["rollback_temp"], target)
+                        else:
+                            _just_before_mutation(target, op["existing_sha256"])
+                            os.replace(row["rollback_temp"], target)
+                elif action == "finish":
                     if op["kind"] == "add" or state == "absent_replace":
                         _commit_add(row["staged"], target)
                     elif op["kind"] == "replace":
