@@ -1343,7 +1343,8 @@ def _read_journal(path: Path) -> list[dict]:
                 and r.get("index") in indexes \
                 and r["index"] not in recovery_steps:
             recovery_steps.add(r["index"])
-        elif error and recovery is None:
+        elif error and recovery is None and not (
+                event == "closed" and r.get("outcome") == "aborted_clean"):
             raise _Damaged("records follow an error record")
         elif recovery is not None and event != "closed":
             raise _Damaged(f"event {event!r} inside a recovery")
@@ -1356,7 +1357,13 @@ def _read_journal(path: Path) -> list[dict]:
             error = True
         elif event == "closed" and i == len(records) - 1 and (
                 r.get("outcome") == "committed" and recovery in (None, "finish")
-                or r.get("outcome") == "rolled_back" and recovery == "rollback"):
+                or r.get("outcome") == "rolled_back" and recovery == "rollback"
+                # A two-phase undo that failed before any mutation
+                # closes itself aborted_clean after its error record:
+                # closed, but nothing was undone, so the original
+                # change stays undoable.
+                or r.get("outcome") == "aborted_clean" and recovery is None
+                and error):
             pass
         else:
             raise _Damaged(f"event {event!r} is out of order or unknown")
@@ -2249,7 +2256,11 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                               "undoes": begin["id"], "description": description,
                               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "operations": ops})
+    staged_paths: list[Path] = []
     try:
+        # Pass 1: every safety copy and every staged restore first,
+        # each read back by hash, before anything on the card or in
+        # the library changes. A failure here has changed nothing.
         for op in reversed(ops):
             target = _from_ref(layout, op["target"])
             if op["kind"] in ("add", "replace"):
@@ -2257,21 +2268,50 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                         / f"{op['index']:03d}-{target.name}")
                 _copy_verified(target, keep, op["source_sha256"],
                                f"The safety copy of {target.name}")
-            if op["kind"] == "add":
-                _just_before_mutation(target, op["source_sha256"])
-                target.unlink()
-            elif op["kind"] in ("replace", "remove"):
+            if op["kind"] in ("replace", "remove"):
                 staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
+                staged_paths.append(staged)
                 _copy_verified(_from_ref(layout, op["backup"]), staged,
                                op["existing_sha256"],
                                f"The restored copy of {target.name}")
-                if op["kind"] == "remove":
-                    _commit_add(staged, target)  # restoring is an add: no clobber
-                else:
-                    _just_before_mutation(target, op["source_sha256"])
-                    os.replace(staged, target)
-                if sha256_file(target) != op["existing_sha256"]:
-                    raise Refusal(f"{target.name} did not read back with the expected hash after the restore.")
+        _append_journal(journal, {"event": "staged_and_backed_up", "id": txid})
+    except BaseException as exc:
+        # Nothing was mutated, so this undo closes itself out: the
+        # staged copies this undo wrote go away, the error is
+        # recorded, and the journal closes aborted_clean, which
+        # find_unclosed_journals and _last_undoable treat as
+        # closed-not-committed, so the original change stays undoable.
+        for staged in staged_paths:
+            try:
+                staged.unlink()
+            except OSError:
+                pass
+        try:
+            _append_journal(journal, {"event": "error", "id": txid, "error": _error_text(exc)})
+            _append_journal(journal, {"event": "closed", "id": txid,
+                                      "outcome": "aborted_clean"})
+        except OSError:
+            pass  # the journal stays unclosed; do not mask the real error
+        raise
+    try:
+        # Pass 2: the mutations, in the same reversed order, from the
+        # copies pass 1 staged and verified. A failure here leaves an
+        # unclosed undo journal, which recovery can finish or roll
+        # back from the observed hashes (see _recovery_context).
+        for op in reversed(ops):
+            target = _from_ref(layout, op["target"])
+            staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
+            if op["kind"] == "add":
+                _just_before_mutation(target, op["source_sha256"])
+                target.unlink()
+            elif op["kind"] == "remove":
+                _commit_add(staged, target)  # restoring is an add: no clobber
+            else:  # replace
+                _just_before_mutation(target, op["source_sha256"])
+                os.replace(staged, target)
+            if op["kind"] in ("replace", "remove") \
+                    and sha256_file(target) != op["existing_sha256"]:
+                raise Refusal(f"{target.name} did not read back with the expected hash after the restore.")
             _append_journal(journal, {"event": "step_done", "id": txid,
                                       "index": op["index"]})
     except BaseException as exc:
