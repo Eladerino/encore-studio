@@ -1954,6 +1954,12 @@ class StudioWindow(QMainWindow):
         self._needs_attention = False
         self._recovery_cache = None  # (layout, known, items) or None
         self._recovery_thread = None  # background recovery check (a _Job)
+        # One assessment per invalidation cycle, shared between the
+        # badge check and the scan snapshot's history scan (Phase 7,
+        # row 578): both jobs call _assess_once, and the memo is
+        # dropped wherever the recovery cache is dropped.
+        self._assess_lock = threading.Lock()
+        self._assess_memo = None  # (layout, "ok"/"error", value)
         # Phase 1 snapshots (audit H1/H2, row 518): tool statuses and
         # the per-layout scan results are computed in workers, cached,
         # and read by renders. The scan snapshot is keyed on
@@ -2510,6 +2516,7 @@ class StudioWindow(QMainWindow):
             self.busy = False
             self._snapshot_gen += 1
             self._recovery_cache = None  # the write may have changed journals
+            self._assess_memo = None
             self._scan_cache = None  # and the per-layout scans (H2)
             self._tool_cache = None  # a write may have installed tools (H1)
             on_ok(result)
@@ -2520,6 +2527,7 @@ class StudioWindow(QMainWindow):
             self.busy = False
             self._snapshot_gen += 1
             self._recovery_cache = None  # the write may have changed journals
+            self._assess_memo = None
             self._scan_cache = None
             self._tool_cache = None
             self.page = error_page
@@ -2769,6 +2777,30 @@ class StudioWindow(QMainWindow):
         b.addWidget(holder, 0, Qt.AlignmentFlag.AlignBottom)
         return w
 
+    def _assess_once(self, layout):
+        """assess_recovery for this layout, computed at most once
+        per invalidation cycle and shared between the badge check
+        and the scan snapshot's history scan: the assessment
+        rehashes every stopped target, so the two jobs never pay
+        for it twice, and a render never runs it at all. A failure
+        is memoized too, so it is not retried on every render and
+        both readers fail closed on it. The lock is held across the
+        call, so a second job waits for the first one's result
+        instead of starting its own assessment."""
+        with self._assess_lock:
+            memo = self._assess_memo
+            if memo is not None and memo[0] is layout:
+                if memo[1] == "ok":
+                    return memo[2]
+                raise memo[2]
+            try:
+                items = assess_recovery(layout)
+            except Exception as exc:
+                self._assess_memo = (layout, "error", exc)
+                raise
+            self._assess_memo = (layout, "ok", items)
+            return items
+
     def _recovery_state(self):
         """The cached recovery assessment for the current layout, as
         (known, items). known is False when this layout has not been
@@ -2815,7 +2847,7 @@ class StudioWindow(QMainWindow):
                 self.render()
 
         self._recovery_thread = self._run_job(
-            lambda _emit: assess_recovery(layout),
+            lambda _emit: self._assess_once(layout),
             lambda items: settle(True, list(items)),
             lambda _msg: settle(False, None))
 
@@ -2934,7 +2966,7 @@ class StudioWindow(QMainWindow):
                 # dispatcher job, never inside a render. The recovery
                 # options ride along per stopped item, so rendering
                 # the Backups page reads only this snapshot.
-                stopped = assess_recovery(layout)
+                stopped = self._assess_once(layout)
                 options = {}
                 for item in stopped:
                     txid = item.get("id")
@@ -3003,6 +3035,7 @@ class StudioWindow(QMainWindow):
                 self._fp_known = fingerprint
                 self._scan_cache = None
                 self._recovery_cache = None
+                self._assess_memo = None
                 self.render()
 
         self._fp_thread = self._run_job(
@@ -3161,6 +3194,7 @@ class StudioWindow(QMainWindow):
         self._close_zip(); self.plan = None; self.repair = None; self.queue = {}
         self._snapshot_gen += 1
         self._scan_cache = None; self._recovery_cache = None
+        self._assess_memo = None
         self._fp_known = None
         try:
             self.layout = detect_layout(game, self.library_base)

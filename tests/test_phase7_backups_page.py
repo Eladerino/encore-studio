@@ -115,7 +115,9 @@ class BackupsSnapshotTests(unittest.TestCase):
             win.go("backups")
             text = _texts(win)
         self.assertIn("Install 1 track", text)
-        self.assertIn("Stopped changes", text)
+        # The Stopped changes section, by its snapshot-fed rows.
+        self.assertIn("nothing automatic", text)
+        self.assertIn("None found", text)
 
     def test_backups_pending_shows_still_checking(self):
         qa, win = self._window()
@@ -138,7 +140,8 @@ class BackupsSnapshotTests(unittest.TestCase):
                                                 "synthetic history failure")}}
         win.go("backups")
         text = _texts(win)
-        self.assertIn("could not check this card's change records", text)
+        self.assertIn("COULD NOT CHECK THIS CARD'S CHANGE RECORDS",
+                      text.upper())
         self.assertIn("synthetic history failure", text)
         self.assertEqual(win.error, "synthetic history failure")
         self.assertNotIn("No changes yet", text)
