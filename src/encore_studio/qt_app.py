@@ -2908,7 +2908,8 @@ class StudioWindow(QMainWindow):
     def _kick_scan_check(self):
         """Compute the per-layout scans once, in a worker (H2):
         card fingerprint, checklist, manifest summary, track list,
-        pack list and pack overlaps. Keyed on (layout, fingerprint)
+        pack list, pack overlaps and the Backups history scan.
+        Keyed on (layout, fingerprint)
         (row 518). Each scan keeps its own error, so one failure
         does not blank the rest and none reads as empty."""
         if (self.layout is None or self.busy or self._closing
@@ -2925,6 +2926,28 @@ class StudioWindow(QMainWindow):
                 fingerprint = card_fingerprint(layout)
             except Exception:
                 fingerprint = None
+            def history_scan():
+                # The Backups page's heavy reads (Phase 7, row 578):
+                # the history hashes every PC backup and builds the
+                # undo preview, and the recovery assessment rehashes
+                # every stopped target, so they run here, in the
+                # dispatcher job, never inside a render. The recovery
+                # options ride along per stopped item, so rendering
+                # the Backups page reads only this snapshot.
+                stopped = assess_recovery(layout)
+                options = {}
+                for item in stopped:
+                    txid = item.get("id")
+                    if not txid:
+                        continue
+                    try:
+                        options[txid] = recovery_options(layout, txid)
+                    except Exception as exc:
+                        options[txid] = ("error",
+                                         str(exc) or type(exc).__name__)
+                return {"history": transaction_history(layout),
+                        "stopped": stopped, "options": options}
+
             data = {}
             for key, fn in (
                     ("checklist", lambda: checklist(layout)),
@@ -2932,7 +2955,8 @@ class StudioWindow(QMainWindow):
                     ("tracks", lambda: list_tracks(layout)),
                     ("titles", lambda: titles_scan(layout)),
                     ("packs", lambda: list_packs(layout)),
-                    ("overlaps", lambda: pack_overlaps(layout))):
+                    ("overlaps", lambda: pack_overlaps(layout)),
+                    ("history", history_scan)):
                 try:
                     data[key] = ("ready", fn())
                 except Exception as exc:
@@ -5466,7 +5490,7 @@ class StudioWindow(QMainWindow):
              f"{copy.get(r['backup'], r['backup'])}.", "-")
             for r in item.get("operations", [])])])
 
-    def _stopped_rows(self, stopped):
+    def _stopped_rows(self, stopped, options_by_id=None):
         rows = [section("Stopped changes", "nothing automatic")]
         if not stopped:
             rows.append(note("None found. A missing or damaged library can "
@@ -5493,10 +5517,20 @@ class StudioWindow(QMainWindow):
                     "be written until a person looks at the PC library "
                     "and the card."))
                 continue
-            try:
-                options = recovery_options(self.layout, txid)
-            except Exception as exc:
-                rows.append(banner("red", "No choice can be offered", str(exc)))
+            # The options come from the per-layout snapshot, computed
+            # in the dispatcher job (Phase 7, row 578): a render never
+            # rehashes a stopped change's targets on this thread.
+            options = (options_by_id or {}).get(txid)
+            if options is None:
+                rows.append(banner(
+                    "red", "No choice can be offered",
+                    "The recovery choices for this record were not part "
+                    "of the last check. Press Check again on the Card "
+                    "tab, then come back."))
+                continue
+            if isinstance(options, tuple):
+                rows.append(banner("red", "No choice can be offered",
+                                   options[1]))
                 continue
             choices = QWidget(); cb = hbox(choices, spacing=12)
             for action, label, body in (
@@ -5558,18 +5592,36 @@ class StudioWindow(QMainWindow):
                               "Card tab first; reading it changes nothing.")]
             rows += self._save_rows() + self._where_rows()
             return sub, self._main(rows), rail
-        try:
-            history = transaction_history(self.layout)
-        except Exception as exc:
-            history = None; self.error = str(exc)
+        # History, the stopped-change assessment and the recovery
+        # options all come from the per-layout snapshot's 'history'
+        # scan, computed in the dispatcher job (Phase 7, row 578):
+        # this page used to hash every PC backup and rehash every
+        # stopped target again on every redraw, on the GUI thread.
+        hstate, hvalue = self._scan_get("history")
+        history = hvalue["history"] if hstate == "ready" else None
         if self.b_jump == "Save copies":
             return sub, self._main(self._save_rows()), rail
         if self.b_jump == "Where things are kept":
             return sub, self._main(self._where_rows(history)), rail
         rows = [section("Changes", "newest first")]
-        if history is None:
-            rows.append(note("The change history could not be read just now. "
-                             "Nothing was changed."))
+        if hstate == "pending":
+            rows = [section("Changes"),
+                    empty_box("Studio is checking this card",
+                              "The change history is being read in the "
+                              "background, so the window stays responsive. "
+                              "It appears here by itself when the check "
+                              "finishes. Nothing has been changed.")]
+            return sub, self._main(rows + self._save_rows()
+                                   + self._where_rows()), rail
+        if hstate == "error":
+            # The detail view surfaces the snapshot's own error
+            # (row 501): a failed check never reads as empty lists.
+            self.error = hvalue
+            rows.append(banner(
+                "red", "Studio could not check this card's change records",
+                "The change history could not be read: " + str(hvalue)
+                + ". Nothing was changed. Press Check again on the "
+                  "Card tab to retry."))
             return sub, self._main(rows + self._save_rows()
                                    + self._where_rows()), rail
         for problem in history.problems:
@@ -5630,17 +5682,7 @@ class StudioWindow(QMainWindow):
                         INK if sel else DIM2, wrap=True)
                 why.setFixedWidth(190); row.box.addWidget(why)
             rows.append(row)
-        try:
-            stopped = assess_recovery(self.layout)
-        except Exception as exc:
-            stopped = []
-            rows.append(banner(
-                "red",
-                "Studio could not check this card's change records",
-                "The change records could not be read, so the stopped "
-                "changes below may be incomplete: "
-                + (str(exc) or type(exc).__name__)))
-        rows += self._stopped_rows(stopped)
+        rows += self._stopped_rows(hvalue["stopped"], hvalue["options"])
         rows.append(section("Change copies on this PC",
                             f"{human_bytes(history.backups_total_bytes)} in all"))
         if not history.backups:
@@ -5697,12 +5739,33 @@ class StudioWindow(QMainWindow):
             "expected, it would not offer this button.",
             "The recovery is recorded in the same journal. A stop part way "
             "can resume in the same direction and never switch."])
-        try:
-            item = next((i for i in assess_recovery(self.layout)
-                         if i.get("id") == self.recovery_id), None) \
-                if self.layout else None
-        except Exception as exc:
-            item = None; self.error = str(exc)
+        # The assessment and the options come from the per-layout
+        # snapshot's 'history' scan (Phase 7, row 578), never from a
+        # rehash on this thread; the snapshot's own error is what
+        # this detail view surfaces (row 501).
+        item, options = None, None
+        if self.layout:
+            hstate, hvalue = self._scan_get("history")
+            if hstate == "pending":
+                return sub, self._main([empty_box(
+                    "Studio is checking this card",
+                    "The stopped changes are being read in the "
+                    "background. This page appears by itself when the "
+                    "check finishes. Nothing has been written.")], actionbar(
+                    Btn("Back", icon="undo",
+                        on_click=lambda: self.go("backups")))), rail
+            if hstate == "error":
+                self.error = hvalue
+                return sub, self._main([empty_box(
+                    "Studio could not check this card's change records",
+                    "The stopped changes could not be read: "
+                    + str(hvalue) + ". Nothing was written. Go back to "
+                    "Backups and look at what Studio can see now.")],
+                    actionbar(Btn("Back", icon="undo",
+                                  on_click=lambda: self.go("backups")))), rail
+            item = next((i for i in hvalue["stopped"]
+                         if i.get("id") == self.recovery_id), None)
+            options = hvalue["options"].get(self.recovery_id)
         if item is None:
             return sub, self._main([empty_box(
                 "That stopped change is not here any more",
@@ -5710,20 +5773,19 @@ class StudioWindow(QMainWindow):
                 "Studio can see now.")], actionbar(
                 Btn("Back", icon="undo",
                     on_click=lambda: self.go("backups")))), rail
-        try:
-            options = recovery_options(self.layout, self.recovery_id)
-            choice = options[self.recovery_action]
-        except Exception as exc:
-            # Same protection as the assessment above (audit M10):
-            # a failure here is a page in words, not an escape from
-            # the page builder.
+        if not isinstance(options, dict):
+            # Same protection as before (audit M10): a failure here
+            # is a page in words, not an escape from the page builder.
+            detail = (options[1] if isinstance(options, tuple)
+                      else "the choices were not part of the last check")
             return sub, self._main([empty_box(
                 "Studio could not work out the choices for that change",
-                "The options could not be read: " + str(exc)
+                "The options could not be read: " + detail
                 + ". Nothing was written. Go back to Backups and look "
                   "at what Studio can see now.")], actionbar(
                 Btn("Back", icon="undo",
                     on_click=lambda: self.go("backups")))), rail
+        choice = options[self.recovery_action]
         finish = self.recovery_action == "finish"
         rows = [L("<b>Nothing has been written yet.</b> "
                   + ("Finish the stopped change." if finish
