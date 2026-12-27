@@ -693,7 +693,7 @@ class Pill(QWidget):
 
 
 class Strip(QWidget):
-    """/// section label with the 12px top-right slant."""
+    """Section label with the 12px top-right slant."""
 
     def __init__(self, text):
         super().__init__()
@@ -701,7 +701,7 @@ class Strip(QWidget):
         self.setAccessibleName(text)
 
     def sizeHint(self):
-        return QSize(QFontMetrics(F(12.5, 900, True, .1)).horizontalAdvance(self.text) + 58, 26)
+        return QSize(QFontMetrics(F(12.5, 900, True, .1)).horizontalAdvance(self.text) + 36, 26)
 
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -716,12 +716,8 @@ class Strip(QWidget):
         p.drawPolygon(QPolygonF([QPointF(0, 0), QPointF(w - 12, 0),
                                  QPointF(w, h), QPointF(0, h)]))
         p.setBrush(W)
-        for i in range(3):
-            x = 10 + i * 5
-            p.drawPolygon(QPolygonF([QPointF(x + 3, 7), QPointF(x + 6, 7),
-                                     QPointF(x + 3, 19), QPointF(x, 19)]))
         p.setFont(F(12.5, 900, True, .1)); p.setPen(W)
-        p.drawText(QRectF(32, 0, w - 32, h), Qt.AlignmentFlag.AlignVCenter, self.text)
+        p.drawText(QRectF(10, 0, w - 10, h), Qt.AlignmentFlag.AlignVCenter, self.text)
 
 
 class DripRule(QWidget):
