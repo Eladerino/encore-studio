@@ -2191,6 +2191,12 @@ class StudioWindow(QMainWindow):
                 studio_settings.mark_setup_prompt_seen()
                 return
             _ToolsDialog(self, statuses).exec()
+            # The prompt is seen now, whichever answer was given, so
+            # it will not come back; repaint so the missing-tools
+            # banner in render() takes over from here. A download
+            # started from the dialog owns the page already.
+            if not self.busy and not self._closing:
+                self.render()
         except Exception as exc:
             _log_line("tools setup prompt did not run: "
                       + (str(exc) or type(exc).__name__))
@@ -2629,6 +2635,41 @@ class StudioWindow(QMainWindow):
             holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
             hb.addWidget(banner("c", "Nothing to do", self.notice))
             b.addWidget(holder)
+        # The tools offer is once-only: the first-launch prompt is
+        # marked seen on any answer, including "I have my own copy"
+        # and "Not now", and never comes back. Without this line a
+        # player who answered it and never found the tools would
+        # have nothing on any main screen pointing at the standing
+        # route, so while the cached probe says a tool is missing a
+        # plain banner says so here, with the same Set up tools
+        # button the Mods and Convert screens use. It is passive (no
+        # dialog, no download), it goes away by itself once the
+        # probe finds every tool, and it stays off the Tools page
+        # itself, which already says all of this per tool, and off
+        # the Working page, where a download may be running.
+        missing_tools = [] if (self.busy
+                               or self.page.startswith("about")) \
+            else self._tools_missing()
+        if missing_tools:
+            labels = {"ffmpeg": "FFmpeg",
+                      "vgmstream": "vgmstream-cli"}
+            names = " and ".join(labels[n] for n in missing_tools)
+            holder = QWidget(); hb = hbox(holder, (22, 10, 22, 0), 10)
+            hb.addWidget(banner(
+                "y", "Tools are not set up yet",
+                f"{names} not found on this PC. Convert needs FFmpeg "
+                "and the loop check needs vgmstream-cli. Set them up "
+                "in Settings > Tools: Studio can download each one "
+                "there when you press the button, or you can choose "
+                "your own copy. Nothing is downloaded from here."), 1)
+            hb.addWidget(Btn("Set up tools", "ghost", icon="search",
+                             on_click=lambda: self.go("about_tools"),
+                             desc="Open Settings > Tools, where Studio "
+                                  "can download the missing tools for "
+                                  "you, or you can choose your own "
+                                  "copies."),
+                         0, Qt.AlignmentFlag.AlignTop)
+            b.addWidget(holder)
         body = QWidget(); bb = hbox(body, (22, 12, 22, 12), 14)
         bb.addWidget(main, 2)
         if rail is not None:
@@ -2838,6 +2879,17 @@ class StudioWindow(QMainWindow):
         if self._tool_cache is not None:
             return True, self._tool_cache
         return False, None
+
+    def _tools_missing(self):
+        """The names of the tools the cached probe did not find, in
+        display order. Empty while the probe is still running (the
+        state is not known yet, so nothing is claimed) and empty
+        when every tool was found."""
+        known, statuses = self._tool_state()
+        if not known:
+            return []
+        return [name for name in ("ffmpeg", "vgmstream")
+                if not statuses[name].ok]
 
     def _kick_tool_check(self):
         """Probe both tools in a worker, once, and cache the result
