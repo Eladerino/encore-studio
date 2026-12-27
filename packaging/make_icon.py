@@ -30,6 +30,7 @@ from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 SVG = ROOT / "src" / "encore_studio" / "assets" / "encore-icon.svg"
 SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICNS_SIZES = (16, 32, 64, 128, 256, 512, 1024)
 
 
 def render_png(renderer: QSvgRenderer, size: int) -> bytes:
@@ -61,10 +62,27 @@ def pack_ico(images: list[tuple[int, bytes]]) -> bytes:
     return header + entries + blobs
 
 
+_ICNS_TYPES = {16: b"icp4", 32: b"icp5", 64: b"icp6", 128: b"ic07",
+               256: b"ic08", 512: b"ic09", 1024: b"ic10"}
+
+
+def pack_icns(images: list[tuple[int, bytes]]) -> bytes:
+    """Pack PNG renders into a macOS .icns: the 'icns' header, then
+    one length-prefixed PNG per pixel size under its OSType. One
+    entry per pixel size is the honest minimum; macOS picks the
+    entry whose pixel size fits the place it is drawing."""
+    body = b""
+    for size, png in images:
+        body += _ICNS_TYPES[size] + struct.pack(">I", len(png) + 8) + png
+    return b"icns" + struct.pack(">I", len(body) + 8) + body
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", default=str(
         Path(__file__).with_name("encore-studio.ico")))
+    parser.add_argument("--icns", default=None,
+                        help="also write a macOS .icns to this path")
     args = parser.parse_args(argv)
 
     app = QGuiApplication.instance() or QGuiApplication(sys.argv[:1])
@@ -77,6 +95,13 @@ def main(argv=None) -> int:
     out.write_bytes(pack_ico(images))
     print(f"wrote {out} ({out.stat().st_size} bytes, sizes "
           f"{', '.join(str(s) for s in SIZES)})")
+    if args.icns:
+        icns_images = [(size, render_png(renderer, size))
+                       for size in ICNS_SIZES]
+        icns_out = Path(args.icns)
+        icns_out.write_bytes(pack_icns(icns_images))
+        print(f"wrote {icns_out} ({icns_out.stat().st_size} bytes, sizes "
+              f"{', '.join(str(s) for s in ICNS_SIZES)})")
     del app
     return 0
 
