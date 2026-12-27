@@ -24,9 +24,9 @@ from unittest import mock
 
 from helpers import make_card
 from encore_studio import (
-    Refusal, apply_plan, apply_recovery, detect_layout,
-    find_unclosed_journals, plan_install_tracks, recovery_options,
-    transaction_history, undo_last,
+    DriftRefusal, Refusal, apply_plan, apply_recovery, detect_layout,
+    find_unclosed_journals, plan_disable_tracks, plan_install_tracks,
+    plan_undo_last, recovery_options, transaction_history, undo_last,
 )
 from encore_studio import transactions as tx
 
@@ -41,7 +41,7 @@ def adx(fill=1):
     return bytes(head) + bytes([fill]) * (100 * 18 * 2)
 
 
-A, B = adx(1), adx(2)
+A, B, C = adx(1), adx(2), adx(3)
 
 
 def reseal(journal, mutate):
@@ -135,6 +135,166 @@ class UndoTwoPhase(Base):
                   for x in result.journal.read_text().splitlines()]
         self.assertEqual(events[1], "staged_and_backed_up")
         self.assertEqual(events[-1], "closed")
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+
+
+def strip_event(journal, event):
+    lines = [json.loads(x) for x in journal.read_text().splitlines()]
+    kept = [r for r in lines if r["event"] != event]
+    out = [tx._sealed({k: v for k, v in r.items()
+                       if k not in ("seq", "checksum")}, i)
+           for i, r in enumerate(kept)]
+    journal.write_text("\n".join(json.dumps(x, sort_keys=True)
+                                 for x in out) + "\n")
+
+
+class UndoRecovery(Base):
+    def stopped_undo_of_three_adds(self):
+        """Install three library tracks in one change, then stop its
+        undo at the second mutation of pass 2: the first reversed
+        operation (Three) is undone, the other two are not."""
+        apply_plan(self.layout, plan_install_tracks(
+            self.layout, [self.incoming("One.adx", A),
+                          self.incoming("Two.adx", B),
+                          self.incoming("Three.adx", C)],
+            destination="library"))
+        real = tx._just_before_mutation
+        calls = {"n": 0}
+
+        def flaky(target, expected):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise DriftRefusal("synthetic pass-2 stop")
+            return real(target, expected)
+
+        with mock.patch.object(tx, "_just_before_mutation",
+                               side_effect=flaky):
+            with self.assertRaises(Refusal):
+                undo_last(self.layout)
+        unclosed = find_unclosed_journals(self.layout)
+        self.assertEqual(len(unclosed), 1)
+        self.assertFalse((self.library / "tracks" / "Three.adx").exists())
+        return unclosed[0]["id"]
+
+    def entry(self, txid):
+        return next(e for e in transaction_history(self.layout).entries
+                    if e.id == txid)
+
+    def test_pass2_stop_rollback_restores_exactly(self):
+        txid = self.stopped_undo_of_three_adds()
+        options = recovery_options(self.layout, txid)
+        self.assertTrue(options["rollback"]["available"], options)
+        self.assertTrue(options["finish"]["available"], options)
+        apply_recovery(self.layout, txid, "rollback")
+        for name, data in (("One.adx", A), ("Two.adx", B), ("Three.adx", C)):
+            self.assertEqual((self.library / "tracks" / name).read_bytes(), data)
+        self.assertEqual(self.entry(txid).outcome, "rolled_back")
+        # The undo was put back, so the original change is undoable
+        # again, and a fresh undo removes all three.
+        original = next(e for e in transaction_history(self.layout).entries
+                        if e.kind == "change")
+        self.assertTrue(original.undoable, original.not_undoable_reason)
+        undo_last(self.layout)
+        self.assertEqual(list((self.library / "tracks").iterdir()), [])
+
+    def test_pass2_stop_finish_completes_exactly(self):
+        txid = self.stopped_undo_of_three_adds()
+        apply_recovery(self.layout, txid, "finish")
+        self.assertEqual(list((self.library / "tracks").iterdir()), [])
+        self.assertEqual(self.entry(txid).outcome, "committed")
+        original = next(e for e in transaction_history(self.layout).entries
+                        if e.kind == "change")
+        self.assertFalse(original.undoable)
+        self.assertEqual(original.undone_by, txid)
+        self.assertFalse(plan_undo_last(self.layout).ok)
+
+    def stopped_undo_of_replace(self):
+        """Replace One on both volumes, then stop the undo at the
+        second mutation: the card copy is restored, the library
+        master is not yet."""
+        self.replace_one()
+        real = tx._just_before_mutation
+        calls = {"n": 0}
+
+        def flaky(target, expected):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise DriftRefusal("synthetic pass-2 stop")
+            return real(target, expected)
+
+        with mock.patch.object(tx, "_just_before_mutation",
+                               side_effect=flaky):
+            with self.assertRaises(Refusal):
+                undo_last(self.layout)
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+        self.assertEqual((self.library / "tracks" / "One.adx").read_bytes(), B)
+        return find_unclosed_journals(self.layout)[0]["id"]
+
+    def test_replace_stop_rollback_puts_back_the_before_state(self):
+        txid = self.stopped_undo_of_replace()
+        self.assertTrue(recovery_options(self.layout, txid)
+                        ["rollback"]["available"])
+        apply_recovery(self.layout, txid, "rollback")
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), B)
+        self.assertEqual((self.library / "tracks" / "One.adx").read_bytes(), B)
+
+    def test_replace_stop_finish_restores_both(self):
+        txid = self.stopped_undo_of_replace()
+        self.assertTrue(recovery_options(self.layout, txid)
+                        ["finish"]["available"])
+        apply_recovery(self.layout, txid, "finish")
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+        self.assertEqual((self.library / "tracks" / "One.adx").read_bytes(), A)
+
+    def test_restored_remove_rolls_back_with_a_safety_copy(self):
+        # Undo a disable, but stop the undo journal's own close: the
+        # card file is back (the undo's after state) with the journal
+        # still unclosed.
+        self.install()
+        apply_plan(self.layout, plan_disable_tracks(self.layout, ["One.adx"]))
+        real_append = tx._append_journal
+
+        def flaky(path, record):
+            if record.get("event") == "closed":
+                raise OSError("synthetic stop at close")
+            return real_append(path, record)
+
+        with mock.patch.object(tx, "_append_journal", side_effect=flaky):
+            with self.assertRaises(OSError):
+                undo_last(self.layout)
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+        txid = find_unclosed_journals(self.layout)[0]["id"]
+        self.assertTrue(recovery_options(self.layout, txid)
+                        ["rollback"]["available"])
+        apply_recovery(self.layout, txid, "rollback")
+        self.assertFalse((self.tracks / "One.adx").exists())
+        safety = (self.library / "backups" / txid / "rollback-000-One.adx")
+        self.assertEqual(safety.read_bytes(), A)
+        self.assertEqual(self.entry(txid).outcome, "rolled_back")
+
+    def test_finish_not_offered_before_the_staged_event(self):
+        txid = self.stopped_undo_of_three_adds()
+        journal = self.library / "journal" / f"{txid}.jsonl"
+        strip_event(journal, "staged_and_backed_up")
+        options = recovery_options(self.layout, txid)
+        self.assertFalse(options["finish"]["available"], options)
+        self.assertTrue(options["rollback"]["available"], options)
+        with self.assertRaises(Refusal):
+            apply_recovery(self.layout, txid, "finish")
+
+    def test_forged_undo_journal_pointing_outside_refuses(self):
+        self.replace_one()
+        undone = undo_last(self.layout)
+        lines = undone.journal.read_text().splitlines()
+        undone.journal.write_text("\n".join(lines[:-1]) + "\n")
+        reseal(undone.journal, lambda b: b["operations"][1].update(
+            target={"root": "card",
+                    "path": "jsrf-encore/game/default.xbe"}))
+        options = recovery_options(self.layout, undone.id)
+        self.assertFalse(options["finish"]["available"], options)
+        self.assertFalse(options["rollback"]["available"], options)
+        with self.assertRaises(Refusal):
+            apply_recovery(self.layout, undone.id, "rollback")
         self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
 
 
