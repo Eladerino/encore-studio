@@ -101,7 +101,7 @@ from .titles import (ARTIST_NOTE, FALLBACK_FONT_NOTE, HONESTY_ENTRY,
                      load_master, save_master, set_entry as set_title_entry,
                      title_problem)
 
-from .saves import PUT_BACK_STEPS, copy_saves
+from .saves import copy_saves, put_back_steps
 from .manifest import manifest_summary
 from .transactions import (apply_missing_folder_repair, apply_plan,
                            apply_recovery, apply_undo_plan, assess_recovery,
@@ -5391,7 +5391,7 @@ class StudioWindow(QMainWindow):
             lb_.addWidget(show)
             rows.append(line)
         if copies:
-            rows.append(note(PUT_BACK_STEPS))
+            rows.append(note(put_back_steps(self.layout)))
         return rows
 
     def _copy_saves_now(self):

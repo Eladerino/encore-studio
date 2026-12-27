@@ -38,7 +38,7 @@ OLD_FOLDER_MESSAGE = (
 
 @dataclass(frozen=True)
 class Layout:
-    understood: str  # "sd_root", "switch" or "game"
+    understood: str  # "sd_root", "switch", "game" or "install"
     understood_text: str
     switch_dir: Path
     game_dir: Path
@@ -47,6 +47,13 @@ class Layout:
     # location; the default is Documents/Encore Studio. It is a path
     # only here: detection never creates it.
     library_dir: Path = field(default_factory=default_library_dir)
+    # "card": the Switch SD layout (switch_dir is the card's switch
+    # folder). "install": an Encore install folder off the Switch,
+    # where switch_dir is the folder holding the install and game_dir
+    # is the install itself. The inner layout under game_dir is the
+    # same either way; kind only changes which program file the
+    # checklist looks for and how the target is described.
+    kind: str = "card"
 
     @property
     def sd_root(self) -> Path:
@@ -74,23 +81,58 @@ class Layout:
 
 
 def _layout(understood: str, text: str, switch_dir: Path, game_dir: Path,
-            library_base: str | Path | None = None) -> Layout:
+            library_base: str | Path | None = None,
+            kind: str = "card") -> Layout:
     library = default_library_dir(library_base)
-    if (is_within(library, switch_dir.parent)
-            or is_within(switch_dir.parent, library)):
+    # The volume root the library must stay clear of: the card root
+    # for a card layout, the install folder itself for an install
+    # (whose parent is just whatever folder holds it, often a drive
+    # root the library legitimately lives under).
+    root = switch_dir.parent if kind == "card" else game_dir
+    if is_within(library, root) or is_within(root, library):
         raise Refusal(
             "The Studio library belongs on this PC, under Documents by "
             "default, and that library folder overlaps the SD card folder. "
             "Choose a library folder on the PC, away from the card. "
             "Nothing has been written.", code="library_on_card")
-    old = find_child(switch_dir, OLD_FOLDER)
+    # The old-folder migration guard is a Switch story; an install
+    # folder is never blocked by a jsrf-unleashed sibling.
+    old = find_child(switch_dir, OLD_FOLDER) if kind == "card" else None
     return Layout(understood, text, switch_dir, game_dir,
-                  old if old is not None and old.is_dir() else None, library)
+                  old if old is not None and old.is_dir() else None,
+                  library, kind)
+
+
+def _looks_like_install(folder: Path) -> bool:
+    """An Encore install folder off the Switch: game/, save/ and
+    options.txt or settings together, with no card around them.
+
+    The engine keeps this same inner layout on every platform (off
+    the Switch its folders hang off the settings file's folder), so a
+    Windows install folder carries it, and so does a phone or Mac
+    install folder a player can reach as files. The program file is
+    deliberately not part of the signature: the Windows engine exe
+    proves it when present, and a phone or Mac copy has neither exe
+    nor NRO to show."""
+    if not folder.is_dir():
+        return False
+    game = find_child(folder, "game")
+    if game is None or not game.is_dir():
+        return False
+    save = find_child(folder, "save")
+    if save is None or not save.is_dir():
+        return False
+    if find_child(folder, "options.txt") is not None:
+        return True
+    return find_child(folder, "settings") is not None
 
 
 def detect_layout(path: str | Path,
                   library_base: str | Path | None = None) -> Layout:
     """Accept an SD root, a switch folder, or switch/jsrf-encore itself.
+
+    Also accepts an Encore install folder off the Switch (see
+    _looks_like_install), or a folder holding exactly one.
 
     library_base is the exact PC library root when given. Without it the
     root is Documents/Encore Studio. Detection writes nothing either way.
@@ -153,6 +195,33 @@ def detect_layout(path: str | Path,
     if name == "switch":
         raise Refusal("This switch folder has no jsrf-encore folder in it. "
                       "Install JSRF Encore first, then come back.", code="no_encore")
+    # An Encore install folder off the Switch (a Windows install, or
+    # a phone or Mac install folder reached as files): the same inner
+    # layout, without the card around it. The folder itself first,
+    # then a single install folder inside the chosen one, mirroring
+    # how an SD root is understood through its switch folder.
+    if _looks_like_install(p):
+        return _layout("install",
+                       "This is a JSRF Encore install folder (game, "
+                       "saves and settings in one folder).",
+                       p.parent, p, library_base, kind="install")
+    try:
+        children = [e for e in p.iterdir() if e.is_dir()]
+    except OSError:
+        children = []
+    installs = [e for e in children if _looks_like_install(e)]
+    if len(installs) > 1:
+        raise Refusal(
+            "This folder holds more than one JSRF Encore install "
+            "folder (" + ", ".join(e.name for e in installs) + "). "
+            "Choose the install folder itself, so Studio changes the "
+            "right one.", code="two_install_folders")
+    if installs:
+        child = installs[0]
+        return _layout("install",
+                       "This is a JSRF Encore install folder (game, "
+                       "saves and settings in one folder).",
+                       p, child, library_base, kind="install")
     raise Refusal("This does not look like an SD card, a switch folder, or the "
                   "JSRF Encore folder, so Studio will not create anything in it. "
                   "Choose the card itself, its switch folder, or switch/jsrf-encore.",
@@ -248,7 +317,33 @@ def checklist(layout: Layout, free_bytes: int | None = None) -> list[CheckLine]:
                    if e.is_file() and e.name.lower().endswith(".nro")),
                   key=lambda e: ascii_fold(e.name)) if layout.game_dir.is_dir() else []
     nro = find_child(layout.game_dir, NRO_NAME)
-    if nro is None or not nro.is_file():
+    if layout.kind == "install" and (nro is None or not nro.is_file()):
+        # An install folder shows its program differently: the
+        # Windows engine exe under engine/, or nothing Studio can
+        # see (a phone or Mac copy has neither exe nor NRO). Absence
+        # is a warning, not a failure: the game, save and settings
+        # files are what marked this as an install.
+        engine = find_child(layout.game_dir, "engine")
+        exe = find_child(engine, "jsrf_recomp.exe") \
+            if engine is not None else None
+        if exe is not None and exe.is_file():
+            size = exe.stat().st_size
+            digest = sha256_file(exe)
+            lines.append(CheckLine(
+                "program", "pass", "JSRF Encore",
+                f"{exe.name}, {human_bytes(size)} ({size} bytes), SHA-256 {digest}. "
+                "Studio shows the size and hash for support. It does not claim a "
+                "version, and a hash alone does not prove where a file came from.",
+                {"name": exe.name, "size": size, "sha256": digest}))
+        else:
+            lines.append(CheckLine(
+                "program", "warning", "JSRF Encore",
+                "Studio cannot see Encore's program files in this folder "
+                "(no jsrf-encore.nro, and no engine/jsrf_recomp.exe). A "
+                "copy of a phone or Mac install would not have either "
+                "one. The game, save and settings files here are what "
+                "mark this folder as an Encore install."))
+    elif nro is None or not nro.is_file():
         found = ", ".join(e.name for e in nros) or "none"
         lines.append(CheckLine(
             "nro", "fail", "JSRF Encore",
@@ -283,7 +378,9 @@ def checklist(layout: Layout, free_bytes: int | None = None) -> list[CheckLine]:
 
     free = shutil.disk_usage(layout.switch_dir).free if free_bytes is None else free_bytes
     lines.append(CheckLine("free_space", "pass" if free > 0 else "fail", "Free space",
-                           f"{human_bytes(free)} free on this card.",
+                           f"{human_bytes(free)} free on this card."
+                           if layout.kind == "card" else
+                           f"{human_bytes(free)} free on this drive.",
                            {"free_bytes": free}))
 
     tracks = active_track_files(layout)
@@ -294,10 +391,14 @@ def checklist(layout: Layout, free_bytes: int | None = None) -> list[CheckLine]:
     if count > MAX_ACTIVE_TRACKS:
         lines.append(CheckLine(
             "tracks", "fail", "Custom tracks",
-            f"{count} valid tracks are on the card, but Encore lists at most "
+            f"{count} valid tracks are "
+            + ("on the card" if layout.kind == "card"
+               else "in this install")
+            + f", but Encore lists at most "
             f"{MAX_ACTIVE_TRACKS}, and which ones it lists past that is not "
-            "alphabetical or predictable; the cap follows arbitrary FAT "
-            "directory order before sorting. Disable some tracks so 64 "
+            "alphabetical or predictable; the cap follows "
+            + ("arbitrary FAT " if layout.kind == "card" else "")
+            + "directory order before sorting. Disable some tracks so 64 "
             "or fewer valid tracks remain.",
             {"count": count, "invalid": invalid, "cap": MAX_ACTIVE_TRACKS}))
     elif count == MAX_ACTIVE_TRACKS:
@@ -349,7 +450,9 @@ def unpack_note(layout: Layout, free_bytes: int | None = None) -> UnpackNote:
     free = (shutil.disk_usage(layout.switch_dir).free
             if free_bytes is None else free_bytes)
     size = game.image_sizes[0]
-    detail = game.detail + (f" {human_bytes(free)} is free on this card.")
+    detail = game.detail + (f" {human_bytes(free)} is free on this card."
+                            if layout.kind == "card" else
+                            f" {human_bytes(free)} is free on this drive.")
     if free < size:
         detail += (" By that estimate only, the first launch may not "
                    "have room to unpack; Studio does not know the real "

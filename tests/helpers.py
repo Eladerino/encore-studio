@@ -63,6 +63,31 @@ def make_card(root: Path, *, game: str = "extracted", nro: bool = True,
     return encore
 
 
+def make_install(root: Path, *, exe: bool = True,
+                 game: str = "extracted") -> Path:
+    """A synthetic off-Switch install shape: one folder holding game/,
+    save/, options.txt and a settings file, with the Windows engine
+    under engine/ when exe is set. No game data: tiny placeholders."""
+    install = root / "JSRF Encore"
+    (install / "game").mkdir(parents=True)
+    (install / "custom_tracks").mkdir()
+    (install / "save").mkdir()
+    (install / "save" / "save.bin").write_bytes(b"synthetic save bytes" * 10)
+    (install / "options.txt").write_text("synthetic=1\n", encoding="utf-8")
+    (install / "settings").write_text("synthetic\n", encoding="utf-8")
+    if exe:
+        (install / "engine").mkdir()
+        (install / "engine" / "jsrf_recomp.exe").write_bytes(
+            b"synthetic exe placeholder" * 100)
+    if game == "extracted":
+        (install / "game" / "default.xbe").write_bytes(b"x" * 64)
+        (install / "game" / "Media").mkdir()
+        (install / "game" / "Media" / "placeholder.txt").write_text("x")
+    elif game == "one_image":
+        (install / "game" / "my copy.iso").write_bytes(b"i" * 2048)
+    return install
+
+
 def tree_snapshot(root: Path) -> dict:
     # Keys are forward-slash relative paths on every platform, so a
     # literal expectation like "switch/jsrf-encore/custom_tracks/"

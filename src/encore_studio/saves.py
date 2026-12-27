@@ -242,3 +242,19 @@ PUT_BACK_STEPS = (
     "saves), and settings and options.txt if you want your settings and "
     "options back too. Copy all of the save folders from one copy, never "
     "mix copies. Studio does not write saves to the card itself.")
+
+PUT_BACK_STEPS_INSTALL = (
+    "To put a save copy back by hand: close Encore first. The save "
+    "copy's folder mirrors the install folder. Copy each of these "
+    "that the copy holds over the same place in the install folder: "
+    "game/UDATA, save/TitleData and save/UserData (your saves), and "
+    "settings and options.txt if you want your settings and options "
+    "back too. Copy all of the save folders from one copy, never "
+    "mix copies. Studio does not write saves to the install itself.")
+
+
+def put_back_steps(layout) -> str:
+    """The put-back steps worded for the target layout."""
+    if getattr(layout, "kind", "card") == "install":
+        return PUT_BACK_STEPS_INSTALL
+    return PUT_BACK_STEPS

@@ -3,9 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import has_ffmpeg, make_card, tone_adx_bytes, tree_snapshot
+from helpers import (has_ffmpeg, make_card, make_install, tone_adx_bytes,
+                     tree_snapshot)
 from encore_studio import Refusal, checklist, classify_own_game, detect_layout
 from encore_studio.detection import OLD_FOLDER_MESSAGE
+from encore_studio.saves import PUT_BACK_STEPS, put_back_steps
+from encore_studio.transactions import (MODS_FOLDER_MISSING,
+                                        mods_folder_missing)
 
 
 class DetectionTests(unittest.TestCase):
@@ -110,6 +114,99 @@ class DetectionTests(unittest.TestCase):
         lines = {l.id: l for l in checklist(self.detect(self.root))}
         self.assertEqual(lines["tracks"].status, "fail")
         self.assertIn("not alphabetical", lines["tracks"].detail)
+
+
+class InstallTargetTests(unittest.TestCase):
+    """An Encore install folder off the Switch as a staging target."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.games = Path(self.td.name) / "Games"
+        self.install = make_install(self.games)
+        self.library = Path(self.td.name) / "Documents" / "Encore Studio"
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def detect(self, path):
+        return detect_layout(path, library_base=self.library)
+
+    def test_install_folder_detected_itself_and_by_parent(self):
+        for path in (self.install, self.games):
+            layout = self.detect(path)
+            self.assertEqual(layout.understood, "install")
+            self.assertEqual(layout.kind, "install")
+            self.assertEqual(layout.game_dir, self.install)
+            self.assertEqual(layout.switch_dir, self.games)
+            self.assertEqual(layout.library_dir, self.library)
+            self.assertFalse(self.library.exists())  # detection writes nothing
+
+    def test_card_layouts_still_say_card(self):
+        root = Path(self.td.name) / "card"
+        encore = make_card(root)
+        self.assertEqual(self.detect(root).kind, "card")
+        self.assertEqual(self.detect(encore).kind, "card")
+
+    def test_incomplete_signature_is_refused(self):
+        bare = Path(self.td.name) / "bare"
+        (bare / "game").mkdir(parents=True)
+        with self.assertRaises(Refusal):
+            self.detect(bare)
+        (bare / "save").mkdir()  # game + save, but no options or settings
+        with self.assertRaises(Refusal):
+            self.detect(bare)
+
+    def test_two_install_folders_refused_as_ambiguous(self):
+        both = Path(self.td.name) / "both"
+        both.mkdir()
+        make_install(both)  # both/JSRF Encore
+        second = both / "Encore Again"
+        (second / "game").mkdir(parents=True)
+        (second / "save").mkdir()
+        (second / "options.txt").write_text("x")
+        with self.assertRaises(Refusal) as cm:
+            self.detect(both)
+        self.assertEqual(cm.exception.code, "two_install_folders")
+
+    def test_library_overlap_still_refused_for_installs(self):
+        with self.assertRaises(Refusal) as cm:
+            detect_layout(self.install,
+                          library_base=self.install / "Encore Studio")
+        self.assertEqual(cm.exception.code, "library_on_card")
+        # A library elsewhere on the same drive is fine: the install's
+        # parent folder is not a volume root to stay clear of.
+        layout = detect_layout(self.install, library_base=self.library)
+        self.assertEqual(layout.kind, "install")
+
+    def test_install_checklist_program_line_from_engine_exe(self):
+        lines = {l.id: l for l in checklist(self.detect(self.install),
+                                            free_bytes=10**9)}
+        self.assertNotIn("nro", lines)
+        self.assertEqual(lines["program"].status, "pass")
+        self.assertEqual(lines["program"].data["name"], "jsrf_recomp.exe")
+        self.assertEqual(len(lines["program"].data["sha256"]), 64)
+        self.assertIn("on this drive", lines["free_space"].detail)
+        self.assertEqual(lines["own_game"].status, "pass")
+
+    def test_install_checklist_without_program_warns_not_fails(self):
+        bare = Path(self.td.name) / "phonecopy"
+        install = make_install(bare, exe=False)
+        lines = {l.id: l for l in checklist(self.detect(install),
+                                            free_bytes=10**9)}
+        self.assertEqual(lines["program"].status, "warning")
+        self.assertIn("phone or Mac", lines["program"].detail)
+        self.assertFalse([l for l in lines.values() if l.status == "fail"])
+
+    def test_install_wording_for_mods_and_save_steps(self):
+        layout = self.detect(self.install)
+        self.assertNotIn("card", mods_folder_missing(layout))
+        self.assertIn("start Encore once", mods_folder_missing(layout))
+        card_root = Path(self.td.name) / "card2"
+        make_card(card_root)
+        card = self.detect(card_root)
+        self.assertEqual(mods_folder_missing(card), MODS_FOLDER_MISSING)
+        self.assertIn("install folder", put_back_steps(layout))
+        self.assertEqual(put_back_steps(card), PUT_BACK_STEPS)
 
 
 class OwnGameTests(unittest.TestCase):

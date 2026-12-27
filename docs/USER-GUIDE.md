@@ -45,6 +45,14 @@ folder. There is no drive scan. Choose the SD root, `switch/`, or
 `switch/jsrf-encore/` itself. A folder that is none of those is refused with
 a reason, and nothing is written.
 
+You can also choose an Encore install folder off the Switch: the folder
+that holds `game/`, `save/` and `options.txt` together, such as a Windows
+install folder, or a phone or Mac install folder you can reach as files.
+Studio stages the same tracks and mods into it. The checklist shows the
+Windows engine file where there is one; a phone or Mac copy has no program
+file for Studio to show, and the checklist says so as a warning, not a
+failure.
+
 If only the old `switch/jsrf-unleashed/` folder is present, Studio does not
 rename, move, or merge it. Start Encore once so the port brings the game,
 saves, and settings over itself, then come back.
@@ -231,7 +239,13 @@ another PC wrote.
 
 **No FFmpeg.** Conversion is unavailable and the rest of Studio still works.
 Open Settings > Tools (under About & Help) and press Download and
-install, or choose an FFmpeg file you already have.
+install, or choose an FFmpeg file you already have. The download offer
+pops up on its own only once, the first time Studio starts with a tool
+missing; whatever you answer there, the standing place for it is
+Settings > Tools. The download is offered on Windows: Studio's pinned
+copies are Windows builds, so on a Mac or Linux there is no Download
+button and the Tools page says to install the tools with your package
+manager or choose your own copies instead.
 
 **The converted track plays once, then silence.** It was converted with Play
 once. Tracks says Loops or Plays once for each file. Convert it again with

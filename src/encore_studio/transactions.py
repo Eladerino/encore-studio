@@ -105,6 +105,17 @@ MODS_FOLDER_MISSING = (
     "it behind a file change.")
 
 
+def mods_folder_missing(layout: Layout) -> str:
+    """MODS_FOLDER_MISSING, worded for the target: on an install
+    folder there is no card to put a build on."""
+    if layout.kind == "install":
+        return ("Encore's mods folder is not there as a plain folder. "
+                "Encore builds with mod support make it at their first "
+                "launch: start Encore once from this install, then try "
+                "again. Studio will not create it behind a file change.")
+    return MODS_FOLDER_MISSING
+
+
 def _check_target(layout: Layout, path: Path) -> None:
     if not any(is_within(path, root) for root in _allowed_roots(layout)):
         raise Refusal(
@@ -267,6 +278,8 @@ def _display(layout: Layout, path: Path | None) -> str:
     if is_within(path, layout.switch_dir):
         rel = Path(path).resolve(strict=False).relative_to(
             layout.switch_dir.resolve(strict=False))
+        if layout.kind == "install":
+            return "Install " + rel.as_posix()
         return "SD card switch/" + rel.as_posix()
     if is_within(path, layout.library_dir):
         rel = Path(path).resolve(strict=False).relative_to(
@@ -425,7 +438,7 @@ def _finish_plan(layout: Layout, plan: Plan, card_free_bytes: int | None = None,
             "behind a file change.")
     if any(_in_mods(layout, o.target) for o in plan.operations) and (
             layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
-        plan.refusals.append(MODS_FOLDER_MISSING)
+        plan.refusals.append(mods_folder_missing(layout))
     plan.card_free_bytes = (_free(layout.switch_dir) if card_free_bytes is None
                             else card_free_bytes)
     plan.library_free_bytes = (_free(layout.library_dir)
@@ -1791,7 +1804,7 @@ def _check_plan_drift(layout: Layout, plan: Plan) -> None:
                       "Nothing was written.", code="missing_folder")
     if any(_in_mods(layout, o.target) for o in plan.operations) and (
             layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
-        raise Refusal(MODS_FOLDER_MISSING + " Nothing was written.",
+        raise Refusal(mods_folder_missing(layout) + " Nothing was written.",
                       code="missing_folder")
     if any(o.volume == "card" for o in plan.operations) and layout.staging_refusal:
         raise Refusal(layout.staging_refusal + " Nothing was written.",
@@ -2191,7 +2204,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                       "written.", code="missing_folder")
     if any(_in_mods(layout, t) for t in targets) and (
             layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
-        raise Refusal(MODS_FOLDER_MISSING + " Nothing was written.",
+        raise Refusal(mods_folder_missing(layout) + " Nothing was written.",
                       code="missing_folder")
 
     problems = _undo_problems(layout, ops)
