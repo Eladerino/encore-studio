@@ -298,5 +298,70 @@ class UndoRecovery(Base):
         self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
 
 
+class SaveCopySpace(Base):
+    """D: apply, undo and recovery each copy the saves into the PC
+    library after their space check, so the check counts a cheap
+    size estimate of that copy whenever the change touches the
+    card. Each tight case below passes the old arithmetic exactly
+    and must refuse with the save copy counted."""
+
+    def setUp(self):
+        super().setUp()
+        titled = self.encore / "save" / "TitleData"
+        titled.mkdir()
+        (titled / "save.bin").write_bytes(b"s" * 1000)
+        self.save_bytes = tx._save_copy_bytes(self.layout)
+        self.assertGreater(self.save_bytes, 1000)
+
+    def test_apply_counts_the_save_copy(self):
+        plan = plan_install_tracks(self.layout, [self.incoming("One.adx")])
+        self.assertTrue(plan.ok, plan.refusals)
+        with self.assertRaises(Refusal) as cm:
+            apply_plan(self.layout, plan, card_free_bytes=10**12,
+                       library_free_bytes=plan.library_byte_cost)
+        self.assertEqual(cm.exception.code, "no_space")
+        self.assertFalse((self.tracks / "One.adx").exists())
+        self.assertFalse((self.library / "journal").exists())
+        room = (plan.library_byte_cost + self.save_bytes
+                + plan.card_byte_cost + 1)
+        apply_plan(self.layout, plan, card_free_bytes=room,
+                   library_free_bytes=room)
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+
+    def test_undo_counts_the_save_copy(self):
+        self.install()
+        base = tx.JOURNAL_ALLOWANCE + 2 * len(A)
+        with self.assertRaises(Refusal) as cm:
+            undo_last(self.layout, card_free_bytes=10**12,
+                      library_free_bytes=base)
+        self.assertEqual(cm.exception.code, "no_space")
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+        undo_last(self.layout, card_free_bytes=10**12,
+                  library_free_bytes=base + self.save_bytes)
+        self.assertFalse((self.tracks / "One.adx").exists())
+
+    def test_recovery_counts_the_save_copy(self):
+        result = self.install()
+        (self.tracks / "One.adx").unlink()
+        staged = self.tracks / f".encore-studio-{result.id}-001.tmp"
+        staged.write_bytes(A)
+        lines = result.journal.read_text().splitlines()
+        result.journal.write_text("\n".join(lines[:2]) + "\n")
+        # The old finish arithmetic for this stop: the journal
+        # allowance alone (the library master is already after; only
+        # the card copy is unfinished, and its staged size counts on
+        # the card, not here).
+        base = tx.JOURNAL_ALLOWANCE
+        with self.assertRaises(Refusal) as cm:
+            apply_recovery(self.layout, result.id, "finish",
+                           card_free_bytes=10**12, library_free_bytes=base)
+        self.assertEqual(cm.exception.code, "no_space")
+        self.assertFalse((self.tracks / "One.adx").exists())
+        apply_recovery(self.layout, result.id, "finish",
+                       card_free_bytes=10**12,
+                       library_free_bytes=base + self.save_bytes + len(A))
+        self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1731,9 +1731,42 @@ def apply_missing_folder_repair(layout: Layout,
     return plan.folders
 
 
+def _save_copy_bytes(layout: Layout) -> int:
+    """A cheap estimate of the save copy a card change writes into
+    the PC library after its space check: the summed file sizes
+    under save_sources, capped at MAX_SAVE_BYTES, the cap copy_saves
+    itself enforces. The walk is the saves module's own, so a walk
+    refusal (a link in the saves, an unreadable folder, too many
+    files) stays a refusal here, before any space number is
+    believed. Sizes only; nothing is hashed or copied."""
+    from .saves import MAX_SAVE_BYTES, _walk, save_sources
+    total = 0
+    for _rel, path in save_sources(layout):
+        try:
+            files = _walk(path) if path.is_dir() else [path]
+            for f in files:
+                total += f.stat().st_size
+                if total >= MAX_SAVE_BYTES:
+                    return MAX_SAVE_BYTES
+        except OSError as exc:
+            raise Refusal(
+                f"Studio could not read {path.name} on the card "
+                f"({exc.strerror or exc}), so it cannot tell what the "
+                "save copy before this change would need. Nothing was "
+                "written.", code="save_unreadable")
+    return total
+
+
 def _apply_space(layout, plan, card_free_bytes, library_free_bytes):
+    library_cost = plan.library_byte_cost
+    if any(o.volume == "card" for o in plan.operations):
+        # The save copy is written into the library after this check
+        # (_copy_saves_first), so what it needs counts here, or a
+        # change could pass the check and then fail on the copy, or
+        # squeeze the library it was measured against (row 578).
+        library_cost += _save_copy_bytes(layout)
     refusals = _space_refusals(
-        plan.card_byte_cost, plan.library_byte_cost,
+        plan.card_byte_cost, library_cost,
         _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
         _free(layout.library_dir) if library_free_bytes is None else library_free_bytes,
         _same_volume(layout.switch_dir, layout.library_dir))
@@ -2235,6 +2268,9 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
                     + sum(op["existing_size"] for op in ops
                           if op["volume"] == "library"
                           and op["kind"] in ("replace", "remove")))
+    if any(op["volume"] == "card" for op in ops):
+        # The save copy an undo writes first counts too (row 578).
+        library_cost += _save_copy_bytes(layout)
     refusals = _space_refusals(
         card_cost, library_cost,
         _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
@@ -3031,6 +3067,10 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                 r["op"]["source_size"] for r in rows
                 if r["state"] != "after" and r["op"]["volume"] == "library"
                 and r["op"]["kind"] in ("add", "replace"))
+        if any(r["op"]["volume"] == "card" for r in rows):
+            # The save copy a recovery writes first counts too
+            # (row 578).
+            library_cost += _save_copy_bytes(layout)
         space = _space_refusals(
             card_cost, library_cost,
             _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
