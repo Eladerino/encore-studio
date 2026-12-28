@@ -369,9 +369,16 @@ _KB_REASONS = (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
 class _Button(QAbstractButton):
     """Custom-painted button base: Enter selects (the footer promise;
     QAbstractButton alone answers Space only), and the painted focus ring
-    shows for keyboard focus, not after a mouse click."""
+    shows for keyboard focus, not after a mouse click.
+
+    Hover and pressed are tracked here so every painted subclass can
+    show the standard states (the title-bar buttons proved the shape
+    first). The states are paints, not animation: the boards' one
+    motion rule is no animation except the progress bar, so a state
+    appears the moment it is true and is gone the moment it is not."""
 
     _kb_focus = False
+    _hover = False
 
     def focusInEvent(self, e):
         self._kb_focus = e.reason() in _KB_REASONS
@@ -383,6 +390,26 @@ class _Button(QAbstractButton):
 
     def show_focus(self):
         return self.hasFocus() and self._kb_focus
+
+    def enterEvent(self, e):
+        self._hover = True
+        super().enterEvent(e); self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        super().leaveEvent(e); self.update()
+
+    def mousePressEvent(self, e):
+        super().mousePressEvent(e); self.update()
+
+    def mouseReleaseEvent(self, e):
+        super().mouseReleaseEvent(e); self.update()
+
+    def show_hover(self):
+        return self._hover and self.isEnabled()
+
+    def show_pressed(self):
+        return self.isDown() and self.isEnabled()
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and self.isEnabled():
@@ -392,9 +419,19 @@ class _Button(QAbstractButton):
 
 class _Focusable(QWidget):
     """Clickable custom widget base (rows, previews): Tab reaches it,
-    Enter or Space activates it, Up and Down move within its kind."""
+    Enter or Space activates it, Up and Down move within its kind.
+
+    Mouse activation follows the native button shape: a press arms the
+    widget and paints it pressed, the release fires only while the
+    pointer is still inside, and a release outside cancels. (Rows and
+    previews used to fire on the press itself, so a press could never
+    be taken back.) Hover is tracked for the same state paints the
+    button base offers; both are instant paints, never animation."""
 
     _kb_focus = False
+    _hover = False
+    _armed = False
+    _space_armed = False
 
     def focusInEvent(self, e):
         self._kb_focus = e.reason() in _KB_REASONS
@@ -402,17 +439,65 @@ class _Focusable(QWidget):
 
     def focusOutEvent(self, e):
         self._kb_focus = False
+        self._space_armed = False
         super().focusOutEvent(e); self.update()
 
     def show_focus(self):
         return self.hasFocus() and self._kb_focus
 
+    def _clickable(self):
+        return False
+
+    def keyReleaseEvent(self, e):
+        if e.key() == Qt.Key.Key_Space and self._space_armed \
+                and not e.isAutoRepeat():
+            self._space_armed = False
+            if self.isEnabled():
+                self._activate()
+            e.accept(); return
+        super().keyReleaseEvent(e)
+
+    def enterEvent(self, e):
+        self._hover = True
+        super().enterEvent(e); self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        super().leaveEvent(e); self.update()
+
+    def show_hover(self):
+        return self._hover and self.isEnabled() and self._clickable()
+
+    def show_pressed(self):
+        return (self._armed and self.isEnabled()
+                and self.rect().contains(self.mapFromGlobal(QCursor.pos())))
+
+    def mousePressEvent(self, e):
+        if (self._clickable() and self.isEnabled()
+                and e.button() == Qt.MouseButton.LeftButton):
+            self._armed = True; self.update(); e.accept(); return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._armed and e.button() == Qt.MouseButton.LeftButton:
+            inside = self.rect().contains(e.position().toPoint())
+            self._armed = False; self.update()
+            if inside and self.isEnabled():
+                self._activate(); e.accept(); return
+        super().mouseReleaseEvent(e)
+
     def _activate(self):
         pass
 
     def keyPressEvent(self, e):
-        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             self._activate(); e.accept(); return
+        if e.key() == Qt.Key.Key_Space:
+            # Native shape, as on the button base: Space arms on the
+            # press and fires on the release, so it can be taken back.
+            if not e.isAutoRepeat():
+                self._space_armed = True
+            e.accept(); return
         if e.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             peers = [w for w in self.window().findChildren(type(self))
                      if w.focusPolicy() != Qt.FocusPolicy.NoFocus
@@ -551,13 +636,22 @@ class Btn(_Button):
         w, h = self.width(), self.height()
         on = self.isEnabled()
         if self.kind == "hlink":
-            p.setFont(F(13, 900, True, .06)); p.setPen(W)
+            p.setFont(F(13, 900, True, .06))
+            p.setPen(DIM if self.show_pressed() else W)
             p.drawText(QRectF(4, 0, w - 4, h), Qt.AlignmentFlag.AlignVCenter, self.text())
+            if self.show_hover():  # a link underlines, like links do
+                tw = QFontMetrics(F(13, 900, True, .06)).horizontalAdvance(self.text())
+                p.setPen(QPen(W, 1))
+                p.drawLine(QPointF(4, h / 2 + 10), QPointF(4 + tw, h / 2 + 10))
             if self.show_focus():
                 focus_ring(p, QRectF(0, 2, w, h - 4))
             return
         if self.kind == "ghost":
             color = C1 if on else DISTX
+            if self.show_pressed():
+                color = C1.darker(115)
+            elif self.show_hover():
+                color = C1.lighter(125)
             p.setFont(F(13, 700)); p.setPen(color)
             p.drawText(QRectF(4, 0, w - 4, h), Qt.AlignmentFlag.AlignVCenter, self.text())
             if self.show_focus():
@@ -585,21 +679,35 @@ class Btn(_Button):
                               QPointF(w, h), QPointF(0, h)])
             p.setPen(Qt.PenStyle.NoPen); p.setBrush(INK)
             p.drawPolygon(poly.translated(3, 3))
-            p.setBrush(grad(0, 0, 0, h, Y1, Y2)); p.setPen(QPen(INK, 2))
+            if self.show_pressed():  # the button sinks onto its shadow
+                poly = poly.translated(2, 2)
+            top, bot = ((Y1.lighter(108), Y2.lighter(108)) if self.show_hover()
+                        else (Y1, Y2))
+            p.setBrush(grad(0, 0, 0, h, top, bot)); p.setPen(QPen(INK, 2))
             p.drawPolygon(poly)
+            if self.show_pressed():  # keep the label with the sunken face
+                p.translate(2, 2)
             color = INK
         elif not on:
             p.setBrush(DISBG); p.setPen(QPen(TBORD, 2))
             p.drawRect(QRectF(1, 1, w - 2, h - 2)); color = DISTX
         else:
-            p.setBrush(grad(0, 0, 0, h, QColor("#262631"), QColor("#16161e")))
-            p.setPen(QPen(FBORD, 2)); p.drawRect(QRectF(1, 1, w - 2, h - 2))
+            top, bot, bord = QColor("#262631"), QColor("#16161e"), FBORD
+            if self.show_pressed():
+                top, bot = QColor("#191922"), QColor("#0e0e13")
+            elif self.show_hover():
+                top, bot = QColor("#2e2e3a"), QColor("#1c1c26")
+                bord = FBORD.lighter(150)
+            p.setBrush(grad(0, 0, 0, h, top, bot))
+            p.setPen(QPen(bord, 2)); p.drawRect(QRectF(1, 1, w - 2, h - 2))
             color = W
         x = 12 if self.small else 18
         if self.icon:
             p.drawPixmap(x, (h - 16) // 2, icon_pm(self.icon, color, 16)); x += 24
         p.setFont(self._font()); p.setPen(color)
         p.drawText(QRectF(x, 0, w - x - 6, h), Qt.AlignmentFlag.AlignVCenter, self.text())
+        if self.kind == "primary" and on and self.show_pressed():
+            p.translate(-2, -2)  # the ring belongs on the widget, not the sink
         if self.show_focus():
             focus_ring(p, QRectF(0, 0, self.width(), self.height()))
 
@@ -627,10 +735,11 @@ class TabBtn(_Button):
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if HC:  # F3: rectangular tabs, system colours, state in words too
-            p.setBrush(Y1 if self.on else KBD); p.setPen(QPen(LINE, 1))
+            p.setBrush(Y1 if self.on else KBD if self.isEnabled() else DISBG)
+            p.setPen(QPen(LINE, 1))
             p.drawRect(QRectF(1, 1, self.width() - 2, 38))
             p.setFont(F(15, 900, True, .08))
-            p.setPen(INK if self.on else BTNTX)
+            p.setPen(INK if self.on else BTNTX if self.isEnabled() else DISTX)
             p.drawText(QRectF(20, 0, self.width() - 24, 40),
                        Qt.AlignmentFlag.AlignVCenter, self.text())
             if self.show_focus():
@@ -640,11 +749,19 @@ class TabBtn(_Button):
         if self.on:
             p.setPen(Qt.PenStyle.NoPen); p.setBrush(INK)
             p.drawPolygon(poly.translated(3, 3))
-            p.setBrush(grad(0, 0, 0, 40, Y1, Y2)); p.setPen(Qt.PenStyle.NoPen)
+            top, bot = ((Y1.darker(104), Y2.darker(110)) if self.show_pressed()
+                        else (Y1, Y2))
+            p.setBrush(grad(0, 0, 0, 40, top, bot)); p.setPen(Qt.PenStyle.NoPen)
+        elif not self.isEnabled():  # busy disables the tabs; say so in paint
+            p.setBrush(WELL); p.setPen(QPen(TBORD, 1))
+        elif self.show_pressed():
+            p.setBrush(BLACK); p.setPen(QPen(TBORD, 1))
+        elif self.show_hover():
+            p.setBrush(QColor("#16161f")); p.setPen(QPen(TBORD, 1))
         else:
             p.setBrush(WELL2); p.setPen(QPen(TBORD, 1))
         p.drawPolygon(poly)
-        color = INK if self.on else W
+        color = INK if self.on else W if self.isEnabled() else DIM2
         x = s / 2 + 20
         p.setFont(F(15, 900, True, .08)); p.setPen(color)
         p.drawText(QRectF(x, 0, self.width(), 40), Qt.AlignmentFlag.AlignVCenter, self.text())
@@ -776,18 +893,20 @@ class Row(_Focusable):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
             self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
+    def _clickable(self):
+        return self.on_click is not None
+
     def _activate(self):
         if self.on_click:
             self.on_click()
 
-    def mousePressEvent(self, e):
-        if self.on_click and e.button() == Qt.MouseButton.LeftButton:
-            self.on_click()
-        super().mousePressEvent(e)
-
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if not self.sel:
+            if self.show_hover():  # a wash, never a box (Dec 17 selection rule)
+                wash = QColor(WELL2)
+                wash.setAlpha(170 if self.show_pressed() else 90)
+                p.fillRect(self.rect(), wash)
             p.setPen(QPen(DIV, 1))
             p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
             if self.show_focus():  # keyboard focus ring, not selection
@@ -881,8 +1000,23 @@ class Toggle(_Button):
 
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setBrush(C1 if self.on else KBD)
-        p.setPen(QPen(INK if self.sel else C1 if self.on else FBORD, 1))
+        if not self.isEnabled():
+            p.setBrush(DISBG); p.setPen(QPen(TBORD, 1))
+            p.drawRect(QRectF(0, 2, 22, 22))
+            if self.on:
+                p.drawPixmap(4, 6, icon_pm("ok", DISTX, 14))
+            p.setFont(F(12, 800, ls=.06)); p.setPen(DISTX)
+            p.drawText(QRectF(30, 0, 38, 26), Qt.AlignmentFlag.AlignVCenter,
+                       "ON" if self.on else "OFF")
+            return
+        bord = INK if self.sel else C1 if self.on else FBORD
+        if self.show_hover() and not self.sel:
+            bord = bord.lighter(150)
+        fill = C1 if self.on else KBD
+        if self.show_pressed():
+            fill = fill.darker(112)
+        p.setBrush(fill)
+        p.setPen(QPen(bord, 1))
         p.drawRect(QRectF(0, 2, 22, 22))
         if self.on:
             p.drawPixmap(4, 6, icon_pm("ok", INK, 14))
@@ -919,7 +1053,15 @@ class RadioCard(_Button):
     def paintEvent(self, _):
         p = QPainter(self)
         p.fillRect(self.rect(), PANEL)
-        p.setPen(QPen(Y1 if self.on else TBORD, 1))
+        if not self.isEnabled():
+            bord = TBORD
+        elif self.on or self.show_pressed():
+            bord = Y1
+        elif self.show_hover():
+            bord = FBORD.lighter(170)
+        else:
+            bord = TBORD
+        p.setPen(QPen(bord, 1))
         p.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
         if self.show_focus():
             focus_ring(p, QRectF(0, 0, self.width(), self.height()))
@@ -930,6 +1072,7 @@ class SkewChip(_Button):
 
     def __init__(self, text, on=False, done=False, on_click=None, focus_id=None):
         super().__init__(); self.setText(text.upper()); self.on = on; self.done = done
+        self.clickable = on_click is not None
         self.setFixedHeight(24)
         self.setAccessibleName(text + (", selected" if on and on_click else
                                        ", current step" if on else
@@ -944,17 +1087,31 @@ class SkewChip(_Button):
     def sizeHint(self):
         return QSize(QFontMetrics(F(10.5, 800, True, .08)).horizontalAdvance(self.text()) + 26, 24)
 
+    def show_hover(self):
+        return self.clickable and super().show_hover()
+
+    def show_pressed(self):
+        return self.clickable and super().show_pressed()
+
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         poly, s = skew_poly(self.width(), 24, 12)
-        p.setPen(Qt.PenStyle.NoPen); p.setBrush(C1 if self.on else WELL2)
+        fill = C1 if self.on else WELL2
+        if self.clickable and not self.isEnabled():
+            fill = WELL
+        elif self.clickable and self.show_pressed():
+            fill = fill.darker(115)
+        elif self.clickable and self.show_hover():
+            fill = fill.lighter(125)
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(fill)
         if HC:
             p.setPen(QPen(LINE, 1))
             p.drawRect(QRectF(1, 1, self.width() - 2, 22)); s = 0
         else:
             p.drawPolygon(poly)
         p.setFont(F(10.5, 800, True, .08))
-        p.setPen(INK if self.on else C1 if self.done else W)
+        p.setPen(INK if self.on else C1 if self.done else W
+                 if self.isEnabled() or not self.clickable else DISTX)
         p.drawText(QRectF(s / 2, 0, self.width() - s, 24),
                    Qt.AlignmentFlag.AlignCenter, self.text())
         if self.show_focus():  # slanted paint, rectangular ring (board F2)
@@ -6495,12 +6652,12 @@ class _Preview(_Focusable):
             self._pm_key = key
         return self._pm
 
+    def _clickable(self):
+        return self.clicked is not None
+
     def _activate(self):
         if self.clicked:
             self.clicked()
-
-    def mousePressEvent(self, e):
-        self._activate()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -6516,6 +6673,10 @@ class _Preview(_Focusable):
         if pm is not None:
             p.drawPixmap((self.width() - pm.width()) // 2,
                          (self.height() - pm.height()) // 2, pm)
+        if self.show_hover():
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(FBORD.lighter(160), 1))
+            p.drawRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1))
         if self.show_focus():
             focus_ring(p, QRectF(0, 0, self.width(), self.height()))
 
