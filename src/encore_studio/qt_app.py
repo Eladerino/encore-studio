@@ -904,8 +904,8 @@ class Row(_Focusable):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if not self.sel:
             if self.show_hover():  # a wash, never a box (Dec 17 selection rule)
-                wash = QColor(WELL2)
-                wash.setAlpha(170 if self.show_pressed() else 90)
+                wash = QColor(W)
+                wash.setAlpha(30 if self.show_pressed() else 16)
                 p.fillRect(self.rect(), wash)
             p.setPen(QPen(DIV, 1))
             p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
