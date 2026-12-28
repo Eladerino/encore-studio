@@ -203,7 +203,14 @@ def _wait_for(test, predicate, what, timeout=15.0):
 
 
 def _texts(widget):
-    return " ".join(w.text() for w in widget.findChildren(QLabel))
+    parts = [w.text() for w in widget.findChildren(QLabel)]
+    # Section headings are painted Strip widgets, not QLabels: the
+    # heading text lives in the accessible name, in original case.
+    # Without this, a heading-only string (the Tracks page's target
+    # section, say) can never be seen by the wording assertions.
+    from encore_studio import qt_app as qa
+    parts += [w.accessibleName() for w in widget.findChildren(qa.Strip)]
+    return " ".join(parts)
 
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not available on this machine")
