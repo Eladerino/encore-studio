@@ -259,8 +259,9 @@ class DisabledPaintTests(unittest.TestCase):
         off = qa.TabBtn("Tracks", on_click=lambda: None)
         off.setFixedSize(160, 43)
         off.setEnabled(False)
-        self.assertEqual(self._pixel(on, 30, 20), QColor("#09090c"))
-        self.assertEqual(self._pixel(off, 30, 20), QColor("#0a0a0e"))
+        # (148, 6) is inside the skewed fill, clear of the label text.
+        self.assertEqual(self._pixel(on, 148, 6), QColor("#09090c"))
+        self.assertEqual(self._pixel(off, 148, 6), QColor("#0a0a0e"))
 
     def test_disabled_controls_paint_without_error(self):
         from encore_studio import qt_app as qa
@@ -270,6 +271,7 @@ class DisabledPaintTests(unittest.TestCase):
                   qa.RadioCard(False, on_click=lambda: None),
                   qa.SkewChip("Shelf", on_click=lambda: None),
                   qa.TabBtn("Mods", on_click=lambda: None)):
+            w.setFixedSize(170, 48)  # Toggle/chip keep their own heights
             w.setEnabled(False)
             img = self._grab(w)
             self.assertFalse(img.isNull())
