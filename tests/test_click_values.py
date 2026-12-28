@@ -116,11 +116,16 @@ class TabNavigationClickTests(unittest.TestCase):
         tabs = {b.property("focus_id"): b for b in win.findChildren(qa.TabBtn)}
         self.assertIn("tab:Tracks", tabs)
         self.assertIn("tab:Mods", tabs)
+        self.assertIn("tab:Graffiti", tabs)
         QTest.mouseClick(tabs["tab:Tracks"], Qt.MouseButton.LeftButton)
         self.app.processEvents()
         self.assertEqual(win.page, "tracks")
         tabs = {b.property("focus_id"): b for b in win.findChildren(qa.TabBtn)}
         QTest.mouseClick(tabs["tab:Mods"], Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertEqual(win.page, "mods")
+        tabs = {b.property("focus_id"): b for b in win.findChildren(qa.TabBtn)}
+        QTest.mouseClick(tabs["tab:Graffiti"], Qt.MouseButton.LeftButton)
         self.app.processEvents()
         self.assertEqual(win.page, "graffiti")
 
