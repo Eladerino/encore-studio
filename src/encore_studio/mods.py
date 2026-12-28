@@ -40,7 +40,7 @@ from pathlib import Path
 
 from .common import (Refusal, conflict_key, find_child, human_bytes,
                      is_within, name_problem, normalize_new_name, sha256_file)
-from .detection import Layout
+from .detection import Layout, target_words
 from .graffiti import inspect_png
 from .transactions import Plan, _finish_plan, _op, source_problem
 
@@ -178,6 +178,7 @@ class Pack:
     card_files: tuple[PackFile, ...]
     state: str        # "on", "off", "changed", "card_only"
     problems: tuple[str, ...] = ()
+    kind: str = "card"  # the target kind this pack was listed against
 
     @property
     def size(self) -> int:
@@ -186,9 +187,10 @@ class Pack:
 
     @property
     def state_text(self) -> str:
-        return {"on": "On the card", "off": "On this PC only",
-                "changed": "On the card, but different from this PC",
-                "card_only": "On the card only"}[self.state]
+        w = target_words(self.kind)
+        return {"on": w.on_cap, "off": "On this PC only",
+                "changed": f"{w.on_cap}, but different from this PC",
+                "card_only": f"{w.on_cap} only"}[self.state]
 
 
 def _walk(root: Path) -> tuple[list[PackFile], list[str]]:
@@ -259,7 +261,7 @@ def list_packs(layout: Layout) -> tuple[Pack, ...]:
         else:
             state = "card_only"
         out.append(Pack((lp or cp).name, lp, cp, tuple(lf), tuple(cf), state,
-                        tuple(lprob + cprob)))
+                        tuple(lprob + cprob), layout.kind))
     return tuple(out)
 
 
@@ -303,10 +305,11 @@ def plan_pack_on_card(layout: Layout, name: str, card_free_bytes: int | None = N
     first), identical ones left alone. Card files the library pack does
     not have are left alone and named."""
     pack = _pack_by_name(layout, name)
-    plan = Plan(f"Put the mod pack {pack.name} on the card")
+    w = target_words(layout.kind)
+    plan = Plan(f"Put the mod pack {pack.name} {w.on_low}")
     plan.warnings.append(UNTESTED_NOTE)
     if pack.library is None:
-        plan.refusals.append(f"{pack.name} is only on the card, so there is "
+        plan.refusals.append(f"{pack.name} is only {w.on_low}, so there is "
                              "nothing on this PC to put there.")
         return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
     plan.refusals.extend(f"{pack.name}: {p}." for p in pack.problems)
@@ -318,7 +321,7 @@ def plan_pack_on_card(layout: Layout, name: str, card_free_bytes: int | None = N
         target = _card_target(base, f.rel)
         digest = sha256_file(f.path)
         if target.is_symlink():
-            plan.refusals.append(f"{f.rel} on the card is a link, so Studio "
+            plan.refusals.append(f"{f.rel} {w.on_low} is a link, so Studio "
                                  "will not write through it.")
         elif target.is_file():
             if sha256_file(target) == digest and target.stat().st_size == f.size:
@@ -326,20 +329,20 @@ def plan_pack_on_card(layout: Layout, name: str, card_free_bytes: int | None = N
             plan.operations.append(_op(layout, "replace", target, f.path, digest,
                                        f.size, existing=target))
         elif target.exists():
-            plan.refusals.append(f"{f.rel} on the card is a folder, not a file.")
+            plan.refusals.append(f"{f.rel} {w.on_low} is a folder, not a file.")
         else:
             plan.operations.append(_op(layout, "add", target, f.path, digest, f.size))
     extra = card_keys - {conflict_key(f.rel) for f in pack.library_files}
     if extra:
         names = sorted(f.rel for f in pack.card_files if conflict_key(f.rel) in extra)
         plan.warnings.append(
-            f"The card copy of {pack.name} also has {len(names)} file"
+            f"The {w.copy_noun} of {pack.name} also has {len(names)} file"
             f"{'' if len(names) == 1 else 's'} this PC's copy does not "
             f"({', '.join(names[:5])}{', and more' if len(names) > 5 else ''}). "
             "Studio leaves them as they are.")
     _overlap_warning(layout, plan, pack)
     if not plan.operations and not plan.refusals:
-        plan.warnings.append(f"{pack.name} is already on the card exactly as it is on this PC.")
+        plan.warnings.append(f"{pack.name} is already {w.on_low} exactly as it is on this PC.")
     return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
 
 
@@ -353,7 +356,7 @@ def _overlap_warning(layout: Layout, plan: Plan, pack: Pack) -> None:
         if shared:
             winner = folder.name if key > conflict_key(pack.name) else pack.name
             plan.warnings.append(
-                f"{folder.name} on the card also changes {len(shared)} of "
+                f"{folder.name} {target_words(layout.kind).on_low} also changes {len(shared)} of "
                 f"the same file{'' if len(shared) == 1 else 's'} "
                 f"({', '.join(shared[:3])}{', and more' if len(shared) > 3 else ''}). "
                 f"Encore uses {winner}'s, because its name comes later.")
@@ -365,9 +368,10 @@ def plan_pack_off_card(layout: Layout, name: str, card_free_bytes: int | None = 
     first, so undo can put them back. Folders left empty stay; Encore
     ignores an empty pack."""
     pack = _pack_by_name(layout, name)
-    plan = Plan(f"Take the mod pack {pack.name} off the card")
+    w = target_words(layout.kind)
+    plan = Plan(f"Take the mod pack {pack.name} {w.off}")
     if pack.card is None:
-        plan.refusals.append(f"{pack.name} is not on the card.")
+        plan.refusals.append(f"{pack.name} is not {w.on_low}.")
         return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
     plan.refusals.extend(f"{pack.name}: {p}." for p in pack.problems)
     for f in pack.card_files:

@@ -87,7 +87,7 @@ from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
                         ConvertOptions, LoopRequest, convert_track,
                         ffmpeg_override, ffmpeg_status, probe_audio, FfmpegStatus,
                         render_joined_track, set_ffmpeg_path)
-from .detection import checklist, detect_layout, unpack_note
+from .detection import checklist, detect_layout, target_words, unpack_note
 from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
                        list_graffiti_shelves, plan_graffiti_import)
 from .mods import (NO_GAME_NAMES, UNTESTED_NOTE, list_packs, make_graffiti,
@@ -1014,8 +1014,11 @@ def panel(bg=PANEL, border=LINE):
 
 
 def _page_name(page):
-    """The tab name a page is shown under (the graffiti page is Mods)."""
-    return {"graffiti": "Mods"}.get(page, str(page).title())
+    """The tab name a page is shown under (the graffiti page is Mods,
+    and the target page is Folder: it holds an SD card or an install
+    folder, and calling it Card named only one of them)."""
+    return {"graffiti": "Mods", "card": "Folder"}.get(
+        page, str(page).title())
 
 
 def section(title, right=None, right_widget=None):
@@ -1580,8 +1583,9 @@ class _ReplaceSongDialog(QDialog):
         lay.addWidget(L("Replace a song", 18, W, 900, True))
         lay.addWidget(L(
             "Your song is converted and put in your song pack on this "
-            "PC, in place of the stock song you pick. The card is not "
-            "changed until you put the pack on it.", 13.5, W, wrap=True))
+            "PC, in place of the stock song you pick. Your chosen folder "
+            "is not changed until you put the pack on it.", 13.5, W,
+            wrap=True))
         lay.addWidget(L("Which stock song should yours play in place of?",
                         13.5, W, 700))
         self.song = QComboBox(self)
@@ -2370,7 +2374,7 @@ class StudioWindow(QMainWindow):
             warn="Each tool comes from its own release and is checked "
                  "against the checksum pinned in Studio before the "
                  "zip is opened. Nothing is installed system-wide, "
-                 "and your card and library are not touched.",
+                 "and your chosen folder and library are not touched.",
             cancel_event=cancel,
             cancel_label="Cancel download",
             cancel_desc="Stop the download. A tool that already "
@@ -2580,7 +2584,7 @@ class StudioWindow(QMainWindow):
                  "done": self.plan_back}.get(self.page, "card"))
 
     def _start_work(self, heading, fn, on_ok, error_page, steps,
-                    warn_title="Leave the card in",
+                    warn_title=None,
                     warn="If Studio is interrupted it stops and shows what "
                          "it observed. It does not finish or roll back on "
                          "its own; Backups offers a choice only where the "
@@ -2595,6 +2599,8 @@ class StudioWindow(QMainWindow):
         # no counts and the bar stays indeterminate.
         if self.busy:
             return  # one worker, ever; a second start races the write
+        if warn_title is None:
+            warn_title = self._tw.leave_title
         self.busy = True; self._close_refused = False; self.error = ""
         self._work = {"heading": heading, "steps": steps,
                       "warn_title": warn_title, "warn": warn,
@@ -2870,6 +2876,14 @@ class StudioWindow(QMainWindow):
         if self._update_url:
             QDesktopServices.openUrl(QUrl(self._update_url))
 
+    @property
+    def _tw(self):
+        """The words for the chosen target (see detection.target_words).
+        Card wording is byte-identical to what the app has always said;
+        an install folder is named as one, never as a card."""
+        return target_words(getattr(self.layout, "kind", "card")
+                            if self.layout else "card")
+
     def _header(self):
         w = QWidget(); b = hbox(w, (22, 12, 22, 0), 18)
         b.addWidget(Mark(), 0, Qt.AlignmentFlag.AlignBottom)
@@ -2890,7 +2904,7 @@ class StudioWindow(QMainWindow):
             pill.setToolTip(name); pill.setAccessibleDescription(name)
             b.addWidget(pill, 0, Qt.AlignmentFlag.AlignBottom)
         else:
-            b.addWidget(Pill("card", [("No card chosen", True)], alert=True),
+            b.addWidget(Pill("card", [("No folder chosen", True)], alert=True),
                         0, Qt.AlignmentFlag.AlignBottom)
         if self.width() >= 1050:
             free, _ = free_of(self.library_dir)
@@ -3211,7 +3225,7 @@ class StudioWindow(QMainWindow):
             self._kick_scan_check()
             self._kick_tool_check()
         self._needs_attention = needs
-        for key, text, mini in (("card", "Card", None), ("tracks", "Tracks", None),
+        for key, text, mini in (("card", "Folder", None), ("tracks", "Tracks", None),
                                 ("graffiti", "Mods", "UNTESTED"),
                                 ("backups", "Backups", None)):
             b.addWidget(TabBtn(text, active == key, mini,
@@ -3308,7 +3322,7 @@ class StudioWindow(QMainWindow):
     # -------------------------------------------------------------- card
     def _choose_folder(self):
         chosen = QFileDialog.getExistingDirectory(
-            self, "Choose your SD card or Encore folder")
+            self, "Choose your SD card, install folder or Encore folder")
         if not chosen:
             return
         self._close_zip(); self.plan = None; self.repair = None
@@ -3355,21 +3369,25 @@ class StudioWindow(QMainWindow):
         return self._card_first() if self.layout is None else self._card_checklist()
 
     def _card_first(self):
-        rows = [section("Choose your Switch SD card"),
-                L("Studio works with one card at a time. It reads first and "
-                  "changes nothing until you approve a list of files.",
-                  13.5, DIM, wrap=True)]
+        rows = [section("Choose your Encore folder"),
+                L("Studio works with one folder at a time: your Switch SD "
+                  "card, or the folder Encore is installed in on this PC. "
+                  "It reads first and changes nothing until you approve a "
+                  "list of files.", 13.5, DIM, wrap=True)]
         pick = Row(sel=True, seed=3, on_click=self._choose_folder, min_h=52,
                    name="Choose a folder",
-                   desc="The SD card itself, its switch folder, or "
-                        "switch/jsrf-encore. Existing Encore folder only.")
+                   desc="The SD card itself, its switch folder, "
+                        "switch/jsrf-encore, or an Encore install folder. "
+                        "Existing Encore folder only.")
         ic = QLabel(); ic.setPixmap(icon_pm("folder", INK, 20))
         ic.setStyleSheet("background:transparent;")
         pick.box.addWidget(ic)
         col = vbox(spacing=1)
         col.addWidget(L("CHOOSE A FOLDER", 14, INK, 800))
         col.addWidget(L("The SD card itself, its switch folder, or "
-                        "switch/jsrf-encore. Studio does not scan your drives.",
+                        "switch/jsrf-encore, or the folder Encore is "
+                        "installed in (game, save and settings in one "
+                        "folder). Studio does not scan your drives.",
                         12, SEL_SUB, wrap=True))
         pick.box.addLayout(col, 1)
         pick.box.addWidget(Chip("Existing Encore folder only", "ok", "card"))
@@ -3377,12 +3395,12 @@ class StudioWindow(QMainWindow):
         if self.refusal:
             rows.append(banner("c", "That folder can't be used", self.refusal))
         rows.append(section("Before anything changes"))
-        cards = [("1 · Read", "Studio looks at the card and lists what it "
-                  "finds. Reading changes nothing."),
+        cards = [("1 · Read", "Studio looks at the folder and lists what "
+                  "it finds. Reading changes nothing."),
                  ("2 · Review", "Every change shows its exact files and space "
                   "first. Nothing is written until you press the yellow button."),
                  ("3 · Copies first", "Any file Studio will replace or remove "
-                  "is copied to this PC before the card changes."),
+                  "is copied to this PC before the folder changes."),
                  ("4 · Undo", "Your latest change can be undone from Backups, "
                   "and undo can refuse if files no longer match. Undo never "
                   "touches your saves.")]
@@ -3393,15 +3411,17 @@ class StudioWindow(QMainWindow):
             rows.append(pair)
         bar = actionbar(Btn("Choose folder…", "primary", "arrow",
                             on_click=self._choose_folder),
-                        "Studio writes nothing to the card to recognise it. "
-                        "No fresh install: an existing Encore folder only.")
-        rail = help_rail("Which card?", [
+                        "Studio writes nothing to the folder to recognise "
+                        "it. No fresh install: an existing Encore folder only.")
+        rail = help_rail("Which folder?", [
             "Pick the SD card from your Switch, its <b>switch</b> folder, or "
-            "<b>switch/jsrf-encore</b>. Studio does not scan drives or guess.",
-            "If two cards are in, pick one. Studio works with one card at a "
-            "time and shows its folder and free space at the top of every screen.",
+            "<b>switch/jsrf-encore</b>, or the folder Encore is installed "
+            "in on this PC (game, save and settings in one folder). Studio "
+            "does not scan drives or guess.",
+            "Pick one folder. Studio works with one folder at a time and "
+            "shows it and its free space at the top of every screen.",
             "<b>Nothing chosen yet?</b> Graffiti prep and About &amp; Help "
-            "work without a card. Tracks need a folder first."])
+            "work without a folder. Tracks need a folder first."])
         return [], self._main(rows, bar), rail
 
     def _card_checklist(self):
@@ -3409,8 +3429,8 @@ class StudioWindow(QMainWindow):
         _cstate, _cvalue = self._scan_get("checklist")
         if _cstate == "pending":
             return ([], self._main([
-                section("Card checklist"),
-                empty_box("Studio is checking this card",
+                section(f"{self._tw.short} checklist"),
+                empty_box(self._tw.checking,
                           "The checklist is being read in the "
                           "background, so the window stays responsive. "
                           "It appears here by itself when the check "
@@ -3421,15 +3441,19 @@ class StudioWindow(QMainWindow):
             _checklist_error = _cvalue
         else:
             lines = _cvalue; _checklist_error = None
-        titles = {"folder": "Switch SD card", "old_folder": "Old jsrf-unleashed folder",
+        titles = {"folder": ("Switch SD card"
+                             if getattr(layout, "kind", "card") == "card"
+                             else "Encore install folder"),
+                  "old_folder": "Old jsrf-unleashed folder",
                   "nro": "Encore app", "second_nro": "Extra NRO",
                   "own_game": "Your game files", "media": "Media folder",
                   "free_space": "Free space", "tracks": "Custom tracks folder",
                   "track_health": "Track health"}
-        rows = [section("Card checklist", "Read just now · nothing was changed")]
+        rows = [section(f"{self._tw.short} checklist",
+                        "Read just now · nothing was changed")]
         if _checklist_error:
             rows.append(banner(
-                "red", "Studio could not check this card",
+                "red", f"Studio could not check {self._tw.this}",
                 "The checklist could not be read: " + _checklist_error
                 + ". Nothing was changed. Press Check again to retry."))
         if layout.old_folder is not None:
@@ -3486,14 +3510,19 @@ class StudioWindow(QMainWindow):
                 erow.box.addWidget(c)
                 ecol = vbox(spacing=1)
                 ecol.addWidget(L("Encore folder", 14, W, 700))
-                ecol.addWidget(L("switch/jsrf-encore", 12, DIM2))
+                ecol.addWidget(L("switch/jsrf-encore"
+                                 if getattr(layout, "kind", "card") == "card"
+                                 else str(layout.game_dir), 12, DIM2))
                 erow.box.addLayout(ecol, 1); rows.append(erow)
         if layout.old_folder is None:
             row = Row()
             c = Chip("Not there", "ok"); c.setFixedWidth(104); row.box.addWidget(c)
             col = vbox(spacing=1)
             col.addWidget(L("Old jsrf-unleashed folder", 14, W, 700))
-            col.addWidget(L("Not on this card, so nothing to sort out.", 12, DIM2))
+            col.addWidget(L("Not on this card, so nothing to sort out."
+                            if getattr(layout, "kind", "card") == "card" else
+                            "Not beside this install, so nothing to sort out.",
+                            12, DIM2))
             row.box.addLayout(col, 1); rows.append(row)
         rows.append(section("Encore's own files",
                             "package list · integrity only"))
@@ -3552,7 +3581,8 @@ class StudioWindow(QMainWindow):
                 unpack.detail + " Studio does not unpack your game and "
                 "never reads it; names and sizes only."))
         rows.append(section("Space"))
-        for name, path in (("Card", layout.switch_dir), ("This PC", self.library_dir)):
+        for name, path in ((self._tw.space_name, layout.switch_dir),
+                           ("This PC", self.library_dir)):
             free, total = free_of(path)
             w = QWidget(); b = hbox(w, spacing=14); b.setContentsMargins(0, 5, 0, 5)
             lab = L(name, 13.5, W, 600); lab.setFixedWidth(96); b.addWidget(lab)
@@ -3578,7 +3608,11 @@ class StudioWindow(QMainWindow):
             rail = help_rail("Encore app", [
                 "<b>Found</b> means Studio saw it. "
                 + esc(summary.detail if summary else ""),
-                "It doesn't promise the game runs. Only your Switch can show that.",
+                "It doesn't promise the game runs. Only your Switch can "
+                "show that."
+                if getattr(layout, "kind", "card") == "card" else
+                "It doesn't promise the game runs. Only running Encore "
+                "can show that.",
                 "If a file doesn't match, Studio says <b>Unknown</b>, not "
                 "broken. Unknown can just mean a newer or older Encore than "
                 "Studio knows.",
@@ -3588,7 +3622,9 @@ class StudioWindow(QMainWindow):
             rail = help_rail(titles.get(picked.id, picked.title),
                              [esc(picked.detail),
                               "Reading changes nothing. Use Safely Remove "
-                              "Hardware before taking the card out."])
+                              "Hardware before taking the card out."
+                              if getattr(layout, "kind", "card") == "card"
+                              else "Reading changes nothing."])
         return [], self._main(rows, bar), rail
 
     def _repair_review(self):
@@ -3631,8 +3667,8 @@ class StudioWindow(QMainWindow):
                      label=entry.name,
                      desc=("Waiting in the queue; nothing is written until "
                            "Review." if entry.name in self.queue else
-                           "Turn on to copy it to the card, off to remove "
-                           "only the card copy. Review comes first."))
+                           f"Turn on to copy it {self._tw.to}, off to remove "
+                           f"only the {self._tw.copy_noun}. Review comes first."))
         tog.setEnabled(entry.state in ("active", "unmanaged", "disabled"))
         row.box.addWidget(tog)
         checked = verify_adx(entry.path)
@@ -3647,7 +3683,7 @@ class StudioWindow(QMainWindow):
               13.5, INK if sel else W, 600)
         t.setFixedWidth(56); row.box.addWidget(t)
         if entry.state == "drift":
-            row.box.addWidget(Chip("Changed on card", "warn"))
+            row.box.addWidget(Chip(self._tw.changed_cap, "warn"))
         elif checked.ok:
             row.box.addWidget(Chip("Checks out", "ok"))
             # The loop state is already read by the verify above for
@@ -3662,10 +3698,14 @@ class StudioWindow(QMainWindow):
         if self.width() >= 1050:
             # Below the breakpoint the section heading and help rail carry
             # where/size; keeping both columns clips the whole list.
-            where = {"active": Chip("On card · on this PC", "mute", "card"),
+            _wn = {"card": "Card", "install": "Install"}[self._tw.short]
+            where = {"active": Chip(f"{self._tw.on_cap} · on this PC"
+                                    if self._tw.short == "Install"
+                                    else "On card · on this PC",
+                                    "mute", "card"),
                      "disabled": Chip("Only on this PC", "mute", "pc"),
                      "unmanaged": Chip("Not from this PC", "pink", "info"),
-                     "drift": Chip("Card + PC differ", "warn", "card")}[entry.state]
+                     "drift": Chip(f"{_wn} + PC differ", "warn", "card")}[entry.state]
             row.box.addWidget(where)
             s = L(human_bytes(entry.size), 13, INK if sel else DIM2,
                   700 if sel else 500, align=Qt.AlignmentFlag.AlignRight)
@@ -3673,29 +3713,30 @@ class StudioWindow(QMainWindow):
         return row
 
     def _tracks(self):
-        sub = [self._jump(["All", "On the card", "Only on this PC",
+        sub = [self._jump(["All", self._tw.on_cap, "Only on this PC",
                            "Not from this PC"], self.jump,
                           lambda i: (setattr(self, "jump", i), self.render()))]
         if not self.layout:
-            main = self._main([section("On the card"),
+            main = self._main([section("On your folder"),
                                empty_box("No folder chosen yet",
                                          "There is nothing to list and no "
-                                         "card has been touched. Choose your "
-                                         "SD card or Encore folder first; "
-                                         "Studio reads before it changes "
-                                         "anything.")],
+                                         "folder has been touched. Choose your "
+                                         "SD card, install folder or Encore "
+                                         "folder first; Studio reads before "
+                                         "it changes anything.")],
                               actionbar(Btn("Choose folder…", "primary", "arrow",
                                             on_click=self._choose_folder)))
             return sub, main, help_rail("Tracks", [
-                "Your tracks are kept on this PC. Turning one on copies it "
-                "to the card. Turning it off removes only the card copy.",
+                "Your tracks are kept on this PC. Turning one on copies "
+                "it to your chosen folder. Turning it off removes only "
+                "that folder's copy.",
                 TRACKS_PAGE_LINE])
         self._tracks_error = None
         entries = self._entries()
         _tstate, _tvalue = self._scan_get("tracks") if self.layout else ("ready", None)
         if _tstate == "pending":
             main = self._main([section("Tracks"),
-                               empty_box("Studio is checking this card",
+                               empty_box(self._tw.checking,
                                          "The track list is being read "
                                          "in the background. It appears "
                                          "here by itself when the check "
@@ -3703,7 +3744,7 @@ class StudioWindow(QMainWindow):
                                          "changed.")])
             return sub, main, help_rail("Tracks", [
                 "Your tracks are kept on this PC. Turning one on copies "
-                "it to the card.", TRACKS_PAGE_LINE])
+                "it to your chosen folder.", TRACKS_PAGE_LINE])
         if _tstate == "error":
             main = self._main([section("Tracks"),
                                empty_box("Studio could not check the tracks",
@@ -3711,11 +3752,11 @@ class StudioWindow(QMainWindow):
                                          "read: " + str(_tvalue) + ". "
                                          "Nothing was changed, and no "
                                          "tracks are hidden by this: "
-                                         "press Check again on the Card "
+                                         "press Check again on the Folder "
                                          "tab to retry.")])
             return sub, main, help_rail("Tracks", [
                 "Your tracks are kept on this PC. Turning one on copies "
-                "it to the card."])
+                "it to your chosen folder."])
         if self.sel_track is None and entries:
             self.sel_track = entries[0].name
         count = sum(1 for e in entries if e.active_path is not None
@@ -3732,7 +3773,7 @@ class StudioWindow(QMainWindow):
                          desc="A zip of individual ADX tracks, imported whole "
                               "or not at all into your library, behind Review. "
                               "No partial import, and the zip is never copied "
-                              "to the card.")]
+                              f"{self._tw.to}.")]
         search = self._f_search = field(self.search, "Find a track", 240,
                                         name="Find a track")
         self._bind_field(search, "search")
@@ -3758,10 +3799,10 @@ class StudioWindow(QMainWindow):
                 tb.addWidget(btn)
             tb.addStretch(1); tb.addWidget(search)
         rows = [tools,
-                L("Your tracks are kept on this PC. Turning one on copies it "
-                  "to the card. Turning it off removes only the card copy. "
-                  "Joined tracks are not available in this version.",
-                  12.5, DIM2, wrap=True),
+                L("Your tracks are kept on this PC. Turning one on copies "
+                  f"it {self._tw.to}. Turning it off removes only the "
+                  f"{self._tw.copy_noun}. Joined tracks are not available "
+                  "in this version.", 12.5, DIM2, wrap=True),
                 note(TRACKS_PAGE_LINE)]
         _tstate2, _tscan = self._scan_get("titles")
         if _tstate2 == "ready" and _tscan is not None:
@@ -3770,7 +3811,7 @@ class StudioWindow(QMainWindow):
                                  "read: " + str(_tscan["problem"])))
             if _tscan.get("drift"):
                 rows.append(note(
-                    "The titles.txt on the card does not match the "
+                    f"The titles.txt {self._tw.on_low} does not match the "
                     "titles in your library on this PC. It may have "
                     "been edited by hand. Studio's library copy is "
                     "the source, and the next change that touches "
@@ -3778,9 +3819,9 @@ class StudioWindow(QMainWindow):
             for _orphan in _tscan.get("orphans", []):
                 rows.append(note(
                     f"The title for {_orphan.file} ({_orphan.title}) "
-                    "names a track that is not in the library or on "
-                    "the card. It is listed here, and it goes away "
-                    "at the next change you apply, shown in that "
+                    f"names a track that is not in the library or "
+                    f"{self._tw.on_low}. It is listed here, and it goes "
+                    "away at the next change you apply, shown in that "
                     "change's review. Nothing is pruned while you "
                     "are only looking."))
             for _warn in _tscan.get("warnings", []):
@@ -3792,48 +3833,52 @@ class StudioWindow(QMainWindow):
         drifted = [e for e in entries if e.state == "drift"]
         hand = [e for e in entries if e.state == "unmanaged"]
         if self.layout.staging_refusal:
-            rows.append(banner("red", "Card changes are paused",
+            rows.append(banner("red", f"{self._tw.short} changes are paused",
                                self.layout.staging_refusal))
         elif self._needs_attention:
             known, _items = self._recovery_state()
             if known:
                 rows.append(banner("red", "A change stopped partway",
-                                   "Card changes are paused until you look at "
-                                   "Backups. Studio has written nothing on its "
-                                   "own, and it will not guess."))
+                                   f"{self._tw.short} changes are paused "
+                                   "until you look at Backups. Studio has "
+                                   "written nothing on its own, and it will "
+                                   "not guess."))
             else:
                 rows.append(banner(
                     "red",
-                    "Studio could not check this card's change records",
-                    "The recovery check has not finished, or the card "
-                    "could not be read. Studio has written nothing on "
-                    "its own, and it will not guess. Backups shows "
-                    "what Studio can see."))
+                    f"Studio could not check {self._tw.records}",
+                    f"The recovery check has not finished, or "
+                    f"{self._tw.the} could not be read. Studio has "
+                    "written nothing on its own, and it will not guess. "
+                    "Backups shows what Studio can see."))
         if count > MAX_ACTIVE_TRACKS:
             rows.append(banner(
-                "red", f"{count} tracks on the card, Encore lists "
+                "red", f"{count} tracks {self._tw.on_low}, Encore lists "
                        f"{MAX_ACTIVE_TRACKS}",
-                f"Which ones Encore lists past {MAX_ACTIVE_TRACKS} follows "
-                "arbitrary FAT directory order, not the alphabet, so it is "
-                f"not predictable. Turn at least {count - MAX_ACTIVE_TRACKS} "
+                (f"Which ones Encore lists past {MAX_ACTIVE_TRACKS} follows "
+                 "arbitrary FAT directory order, not the alphabet, so it is "
+                 if self._tw.short == "Card" else
+                 f"Which ones Encore lists past {MAX_ACTIVE_TRACKS} follows "
+                 "directory order, not the alphabet, so it is ")
+                + f"not predictable. Turn at least {count - MAX_ACTIVE_TRACKS} "
                 "off to be sure every track shows up. Invalid .adx files "
                 "and sidecars take no place."))
         elif count == MAX_ACTIVE_TRACKS:
             rows.append(banner(
-                "y", f"The card is full at {MAX_ACTIVE_TRACKS}",
+                "y", f"{self._tw.the_cap} is full at {MAX_ACTIVE_TRACKS}",
                 "One more valid track would push something out of the list "
                 "unpredictably. Turning one off in the same change can make "
                 "room for another; the queue is checked on the result."))
         if invalid:
             rows.append(note(
-                f"{len(invalid)} invalid .adx file(s) on the card take no "
-                "place and Encore skips them: "
+                f"{len(invalid)} invalid .adx file(s) {self._tw.on_low} "
+                "take no place and Encore skips them: "
                 + ", ".join(e.name for e in invalid)
                 + ". Studio leaves them alone unless you name one; an "
                   "invalid or overlong hand-placed name can still be renamed."))
         if drifted:
             rows.append(note(
-                f"{len(drifted)} track(s) changed on the card: "
+                f"{len(drifted)} track(s) changed {self._tw.on_low}: "
                 + ", ".join(e.name for e in drifted)
                 + ". Studio will not overwrite either copy, and there is no "
                   "keep-this-one button in this version; sort the copies out "
@@ -3841,14 +3886,14 @@ class StudioWindow(QMainWindow):
         if hand:
             keep = QWidget(); kb = hbox(keep, spacing=10)
             kb.addWidget(note(
-                f"{len(hand)} track(s) are on the card only, put there by "
-                "hand or by Studio on another computer. Studio leaves them "
-                "alone unless you choose."), 1)
+                f"{len(hand)} track(s) are {self._tw.on_low} only, put "
+                "there by hand or by Studio on another computer. Studio "
+                "leaves them alone unless you choose."), 1)
             kb.addWidget(Btn("Keep all in my library…", icon="copy", small=True,
                              focus_id="btn:adopt-all",
-                             desc="Copy every card-only track into this PC "
-                                  "library, behind Review. The card copies "
-                                  "are untouched.",
+                             desc=f"Copy every {self._tw.only_adj} track into "
+                                  "this PC library, behind Review. The "
+                                  f"{self._tw.copy_noun} copies are untouched.",
                              on_click=lambda: self._plan(
                                  lambda: plan_adopt_unmanaged(self.layout),
                                  "tracks")))
@@ -3858,17 +3903,17 @@ class StudioWindow(QMainWindow):
         only_pc = [e for e in shown if e.active_path is None]
         if self.jump == "Only on this PC":
             on_card = []
-        if self.jump == "On the card":
+        if self.jump == self._tw.on_cap:
             only_pc = []
         if self.jump == "Not from this PC":
             on_card = [e for e in on_card if e.state == "unmanaged"]; only_pc = []
         if not entries:
             rows.append(empty_box(
-                "No tracks yet, on the card or this PC",
+                f"No tracks yet, {self._tw.on_low} or this PC",
                 "Import a finished ADX, or convert a song from your own "
                 "music. It lands in your library on this PC first; turning "
-                "it on copies it to the card, behind Review. Nothing has "
-                "been written."))
+                f"it on copies it {self._tw.to}, behind Review. Nothing "
+                "has been written."))
         elif self.search and not shown:
             rows.append(empty_box(
                 f'Nothing matches "{self.search}"',
@@ -3880,20 +3925,22 @@ class StudioWindow(QMainWindow):
                 "This view is empty, the library is not. Choose All above "
                 "to see every track Studio can see."))
         else:
-            rows.append(section("On the card", right_widget=SegBar(count))
+            rows.append(section(self._tw.on_cap, right_widget=SegBar(count))
                         if self.width() >= 1050 else
-                        section("On the card",
+                        section(self._tw.on_cap,
                                 f"{count} of {MAX_ACTIVE_TRACKS} places used"))
             rows += [self._track_row(e) for e in on_card] or [empty_box(
-                "No tracks on the card in this view",
+                f"No tracks {self._tw.on_low} in this view",
                 f"{count} of {MAX_ACTIVE_TRACKS} places are used. Turn a "
                 "library track on and review the change to copy it over.")]
             rows.append(section("Only on this PC",
-                                "off: kept in your library, not on the card"))
+                                f"off: kept in your library, not "
+                                f"{self._tw.on_low}"))
             rows += [self._track_row(e) for e in only_pc] or [empty_box(
                 "Nothing only on this PC in this view",
-                "Everything Studio can see here is already on the card, "
-                "or the view above is narrowing the list.")]
+                f"Everything Studio can see here is already "
+                f"{self._tw.on_low}, or the view above is narrowing "
+                "the list.")]
         bar = None
         if self.queue:
             desc = " · ".join(f"Turn {v} {n}" for n, v in self.queue.items())
@@ -3906,8 +3953,9 @@ class StudioWindow(QMainWindow):
         entry = next((e for e in entries if e.name == self.sel_track), None)
         if entry is None:
             rail = help_rail("Tracks", [
-                f"<b>{count} of {MAX_ACTIVE_TRACKS}</b> valid tracks on the "
-                "card. Only valid, listable ADX counts toward the 64.",
+                f"<b>{count} of {MAX_ACTIVE_TRACKS}</b> valid tracks "
+                f"{self._tw.on_low}. Only valid, listable ADX counts "
+                "toward the 64.",
                 JOINED_TRACKS_GATED])
         else:
             extra = QWidget(); eb = vbox(extra, spacing=8)
@@ -3929,9 +3977,9 @@ class StudioWindow(QMainWindow):
             if entry.state == "unmanaged":
                 eb.addWidget(Btn("Keep in my library…", icon="copy", small=True,
                                  focus_id="btn:adopt-one",
-                                 desc="Copy this card-only track into this PC "
-                                      "library, behind Review. The card copy "
-                                      "is untouched.",
+                                 desc=f"Copy this {self._tw.only_adj} track "
+                                      "into this PC library, behind Review. "
+                                      f"The {self._tw.copy_noun} is untouched.",
                                  on_click=lambda e=entry: self._plan(
                                      lambda: plan_adopt_unmanaged(
                                          self.layout, [e.name]), "tracks")),
@@ -4000,7 +4048,7 @@ class StudioWindow(QMainWindow):
             ["Tracks", "Working", "Review"],
             warn_title="Nothing is written yet",
             warn="Studio reads the zip and plans the import on this "
-                 "PC. The zip is never copied to the card, and no "
+                 f"PC. The zip is never copied {self._tw.to}, and no "
                  "track is imported until you review the plan and "
                  "press the yellow button.")
 
@@ -4033,7 +4081,8 @@ class StudioWindow(QMainWindow):
         self._f_rename = field(self.rename_name, name="New file name")
         self._f_rename.setAccessibleDescription(
             "The whole file name, including .adx. At most 95 bytes. A name "
-            "Windows or the card would treat as another track is refused.")
+            f"Windows or {self._tw.the} would treat as another track is "
+            "refused.")
         self._f_title = field(self.rename_title, name="Track title")
         self._f_artist = field(self.rename_artist, name="Artist")
         self._bind_field(self._f_rename, "rename_name")
@@ -4056,19 +4105,21 @@ class StudioWindow(QMainWindow):
         self._f_rename.textChanged.connect(recount)
         self._f_rename.textChanged.connect(_refresh_preview)
         _refresh_preview()
-        where = {"active": "On the card and in your library: both copies move "
-                           "together.",
-                 "disabled": "Only on this PC: nothing is written to the card.",
-                 "unmanaged": "On the card only: it stays card-only.",
-                 "drift": "Changed on the card: the core will refuse until "
-                          "the two copies are sorted out by hand."}[entry.state]
+        where = {"active": f"{self._tw.on_cap} and in your library: both "
+                           "copies move together.",
+                 "disabled": f"Only on this PC: nothing is written "
+                             f"{self._tw.to}.",
+                 "unmanaged": f"{self._tw.on_cap} only: it stays "
+                              f"{self._tw.only_adj}.",
+                 "drift": f"{self._tw.changed_cap}: the core will refuse "
+                          "until the two copies are sorted out by hand."}[entry.state]
         rows = [section("Rename a track"),
                 L(entry.name, 14.5, W, 700, wrap=True),
                 L(where + " New copies are written and checked first, then "
                   "the old name goes, with a copy kept on this PC, so undo "
                   "can put the old shape back. A case-only or Unicode-only "
-                  "change is refused, because a card may see it as the same "
-                  "name.", 13.5, DIM, wrap=True),
+                  f"change is refused, because {self._tw.the} may see it "
+                  "as the same name.", 13.5, DIM, wrap=True),
                 lbl("New file name"), self._f_rename, count,
                 lbl("Title"), self._f_title, self._rename_preview,
                 lbl("Artist"), self._f_artist, note(ARTIST_NOTE),
@@ -4097,8 +4148,8 @@ class StudioWindow(QMainWindow):
             "The file name is the name you see in the game, so keep it "
             "readable.",
             "An invalid or overlong hand-placed name can be renamed; the "
-            "64 cap is checked on the result, so renaming one into a full "
-            "card can still refuse.",
+            f"64 cap is checked on the result, so renaming one into a "
+            f"full {self._tw.space_name.lower()} can still refuse.",
             esc(entry.reason)])
 
     def _import_adx(self):
@@ -4148,7 +4199,7 @@ class StudioWindow(QMainWindow):
     def _space_grid(self, plan):
         f = panel(PANEL, TBORD); b = vbox(f, spacing=0)
         rows = [("SPACE", "FREE NOW", "NEEDED AT THE BUSIEST MOMENT", "LEFT AT THAT MOMENT"),
-                ("Card", human_bytes(plan.card_free_bytes),
+                (self._tw.space_name, human_bytes(plan.card_free_bytes),
                  human_bytes(plan.card_byte_cost),
                  human_bytes(max(0, plan.card_free_bytes - plan.card_byte_cost))),
                 ("This PC", human_bytes(plan.library_free_bytes),
@@ -4174,15 +4225,15 @@ class StudioWindow(QMainWindow):
         sub = [self._stepbar(f"Back to {_page_name(back)}", back,
                              ["Choose", "Review", "Working", "Done"], 2)]
         rail = help_rail("Review", [
-            "Every change in Studio stops here first. You see each file on "
-            "the card and on this PC, and the space each needs at the "
-            "busiest moment.",
+            f"Every change in Studio stops here first. You see each file "
+            f"{self._tw.on_low} and on this PC, and the space each needs "
+            "at the busiest moment.",
             "<b>Why two copies at once?</b> New files are written beside "
-            "the old ones, checked, and only then swapped in. So the card "
-            "briefly needs room for both.",
+            f"the old ones, checked, and only then swapped in. So "
+            f"{self._tw.the} briefly needs room for both.",
             "Any file Studio will replace or remove is copied to this PC "
-            "before the card changes. Backups are per change, not a full "
-            "restore point."])
+            f"before {self._tw.the} changes. Backups are per change, not "
+            "a full restore point."])
         head = L("<b>Nothing has been written yet.</b> This is every file "
                  "the change will touch.", 14.5, W, wrap=True)
         head.setTextFormat(Qt.TextFormat.RichText)
@@ -4192,7 +4243,7 @@ class StudioWindow(QMainWindow):
                       "Created empty inside your existing Encore folder. "
                       "No file is written, so there is no backup and no undo.",
                       "-") for n in plan.folders]
-            rows = [head, self._table([("On the card", items)]),
+            rows = [head, self._table([(self._tw.on_cap, items)]),
                     L(plan.summary(), 13.5, DIM, wrap=True)]
             primary = Btn("Create the folder", "primary", "arrow",
                           on_click=self._apply)
@@ -4230,7 +4281,8 @@ class StudioWindow(QMainWindow):
                            "there is no import-the-rest button to offer. Fix "
                            "the zip and choose it again."),
                     self._table([("Entry in the zip", items)]),
-                    note("Unchanged: the zip, your card, your library.")]
+                    note(f"Unchanged: the zip, your "
+                         f"{self._tw.space_name.lower()}, your library.")]
             primary = Btn("Import this zip", "primary", "arrow")
             primary.setEnabled(False)
             return sub, self._main(rows, actionbar(
@@ -4253,16 +4305,17 @@ class StudioWindow(QMainWindow):
                 "touched, after this Review. It never touches your saves "
                 "or settings.",
                 "Checked again under the writer lock when you press the "
-                "button: the same change, the same card, the same files and "
+                f"button: the same change, the same "
+                f"{self._tw.space_name.lower()}, the same files and "
                 "copies, or nothing is written.",
                 "<b>Can't undo</b> is shown here in words when a copy is "
                 "gone or changed, a record is damaged or unfinished, space "
-                "is short, or the card changed since. Per-change copies are "
-                "not a full restore point."])
+                f"is short, or {self._tw.the} changed since. Per-change "
+                "copies are not a full restore point."])
         elif self.review_kind == "zip":
             head = L(f"<b>Nothing has been written yet.</b> Import "
                      f"{esc(self.zip_name)} whole into your library. The zip "
-                     "itself is never copied to the card, and one refused "
+                     f"itself is never copied {self._tw.to}, and one refused "
                      "track refuses the whole zip.", 14.5, W, wrap=True)
             head.setTextFormat(Qt.TextFormat.RichText)
         what = {"add": ("+", C1, "Added. Copied, checked, then given its name."),
@@ -4305,7 +4358,7 @@ class StudioWindow(QMainWindow):
         rows = [head]
         if plan.operations:
             rows.append(self._table([
-                (f"On the card · {len(items('card'))} changes", items("card")),
+                (f"{self._tw.on_cap} · {len(items('card'))} changes", items("card")),
                 ("On this PC", items("library")),
                 ("On this PC · copies made first", copies),
                 ("Studio's record · this PC only", record)]))
@@ -4380,7 +4433,7 @@ class StudioWindow(QMainWindow):
     def _working(self):
         work = self._work or {"heading": "Working",
                               "steps": ["Choose", "Review", "Working", "Done"],
-                              "warn_title": "Leave the card in", "warn": ""}
+                              "warn_title": self._tw.leave_title, "warn": ""}
         sub = [self._stepbar("Working", self.plan_back, work["steps"], 3)]
         if not self.busy:  # never animate progress for work that is not on
             rows = [empty_box("Nothing is running",
@@ -4436,7 +4489,7 @@ class StudioWindow(QMainWindow):
                 icon="bad", focus_id="btn:cancel-convert",
                 desc=work.get("cancel_desc") or
                      "Stop FFmpeg. No partial track is left at the target, "
-                     "and the card is not being touched.",
+                     f"and {self._tw.the} is not being touched.",
                 on_click=self._cancel_work)
             self._p_cancel.setProperty("keep_enabled", True)
             self._p_cancel.setEnabled(not work.get("cancel_asked"))
@@ -4446,7 +4499,9 @@ class StudioWindow(QMainWindow):
                             "does not.")
         return sub, self._main(rows, bar), help_rail("What's happening", [
             "Studio copies first and changes the card last, where a card "
-            "is involved at all.",
+            "is involved at all." if self._tw.short == "Card" else
+            "Studio copies first and changes the install folder last, "
+            "where it is involved at all.",
             "A second writer is refused by the core lock while this runs.",
             "Tabs, Esc and the close button wait for the work instead of "
             "racing it."])
@@ -4462,11 +4517,13 @@ class StudioWindow(QMainWindow):
         sure = {"CREATED": "An empty folder inside your existing Encore "
                            "folder. No file was written, so there is no "
                            "backup and no undo.",
-                "CONVERTED": "A checked file in your PC library only. The "
-                             "card was not touched, and nothing is claimed "
-                             "about how it sounds or loops.",
+                "CONVERTED": "A checked file in your PC library only. "
+                             f"{self._tw.the_cap} was not touched, and "
+                             "nothing is claimed about how it sounds or "
+                             "loops.",
                 "COPIED": "A hash-checked copy on this PC. The original "
-                          "record, the card and the library were not changed.",
+                          f"record, {self._tw.the} and the library were not "
+                          "changed.",
                 "TOOLS READY": "Each tool was downloaded from its own "
                           "release, its checksum matched the pin in "
                           "Studio before the zip was opened, and it "
@@ -4474,21 +4531,28 @@ class StudioWindow(QMainWindow):
                           "live in Studio's own folder on this PC; "
                           "nothing was installed system-wide.",
                 "GRAFFITI MADE": "A checked graffiti file in a pack on "
-                                 "this PC only. The card was not touched "
+                                 "this PC only. "
+                                 f"{self._tw.the_cap} was not touched "
                                  "until you put the pack on it.",
                 "SONG READY": "A checked song in a pack on this PC only. "
-                              "The card was not touched until you put "
-                              "the pack on it.",
-                "JOINED": "A checked file in your PC library only. The "
-                          "card was not touched.",
+                              f"{self._tw.the_cap} was not touched until "
+                              "you put the pack on it.",
+                "JOINED": "A checked file in your PC library only. "
+                          f"{self._tw.the_cap} was not touched.",
                 "SAVES COPIED": "A copy on this PC, read back file by file "
-                                "against the card. The card was not "
-                                "changed."
+                                f"against {self._tw.the}. "
+                                f"{self._tw.the_cap} was not changed."
                 }.get(self.done_title,
                       "Studio wrote the files and read them back through "
                       "the operating system, which may be through a cache. "
                       "That is not proof of what is on the flash, and there "
-                      "is no checked-on-the-card tier in this version.")
+                      "is no checked-on-the-card tier in this version."
+                      if self._tw.short == "Card" else
+                      "Studio wrote the files and read them back through "
+                      "the operating system, which may be through a cache. "
+                      "That is not proof of what is in the folder, and "
+                      "there is no checked-in-the-folder tier in this "
+                      "version.")
         tools_done = self.done_title == "TOOLS READY"
         # Results that only touched this PC get no card caveats: the
         # safe-removal note and the card-reader rail are for card writes.
@@ -4500,7 +4564,7 @@ class StudioWindow(QMainWindow):
                         14.5, W, wrap=True),
                 section("How sure is Studio?"),
                 card_box("Now · " + self.done_title.title(), sure)]
-        if not pc_only:
+        if not pc_only and self._tw.short == "Card":
             rows.append(note("Use Safely Remove Hardware before taking "
                              "the card out."))
         items = ([Btn("Undo this change…", icon="undo",
@@ -4516,12 +4580,15 @@ class StudioWindow(QMainWindow):
                 "file or remove Studio's copy at any time."])
         elif pc_only:
             rail = help_rail("On this PC", [
-                "This result is on this PC only. Nothing reaches the "
-                "card until you put it there behind Review."])
+                "This result is on this PC only. Nothing reaches "
+                f"{self._tw.the} until you put it there behind Review."])
         else:
             rail = help_rail("Written, not yet checked", [
                 "Card readers can hold on to data after Windows thinks "
-                "it's written. Studio can't see inside them."])
+                "it's written. Studio can't see inside them."
+                if self._tw.short == "Card" else
+                "Studio read the files back after writing them. That "
+                "is what this screen can promise, no more."])
         return sub, self._main(rows, bar), rail
 
     # ----------------------------------------------------------- convert
@@ -4730,7 +4797,7 @@ class StudioWindow(QMainWindow):
                               f"{self.convert_name or 'your-song'}.adx · "
                               + ("loops" if self.convert_loop else "plays once")
                               + ". Goes into your library on this PC. Turn "
-                              "it on afterwards to copy it to the card."))
+                              f"it on afterwards to copy it {self._tw.to}."))
         if not ff.available:
             rb.addWidget(banner("red", "FFmpeg not found", ff.detail
                                 + " Nothing was written."))
@@ -4761,7 +4828,7 @@ class StudioWindow(QMainWindow):
                          + ("" if ready else
                             " Turn on the play-once acknowledgement first."))
                         if self.layout
-                        else "Choose a card folder first: the library lives "
+                        else "Choose a folder first: the library lives "
                              "with that choice.", primary)
         return sub, self._main([cols], bar), help_rail(
                 "Loop or play once" if self.convert_loop else "Play once, then silence", [
@@ -4899,8 +4966,9 @@ class StudioWindow(QMainWindow):
         bar = actionbar(Btn("Back", icon="undo", on_click=lambda: self.go("convert")),
                         None, primary)
         return sub, self._main(rows, bar), help_rail("Review", [
-            "The card is not touched. Turn the track on afterwards to copy "
-            "it to the card, behind Review like everything else."])
+            f"{self._tw.the_cap} is not touched. Turn the track on "
+            f"afterwards to copy it {self._tw.to}, behind Review like "
+            "everything else."])
 
     def _do_convert(self):
         options, bad = self._convert_options()
@@ -4936,7 +5004,7 @@ class StudioWindow(QMainWindow):
                               + " ".join(result.warnings)
                               + title_note
                               + " It is in your library only; turn it on "
-                                "behind Review to copy it to the card. "
+                                f"behind Review to copy it {self._tw.to}. "
                                 "Conversion is not journalled, so there is "
                                 "no undo for it.")
             self.done_title = "CONVERTED"; self.done_undo = False
@@ -4952,11 +5020,12 @@ class StudioWindow(QMainWindow):
                 progress_callback=emit, cancel_event=cancel,
                 on_stalled=lambda: emit(("stalled",))),
             on_ok, "convert", ["Song", "Review", "Working", "Done"],
-            warn_title="The card is not being touched",
+            warn_title=self._tw.not_touched_title,
             warn="Conversion writes a checked scratch file beside the "
                  "target in your library, then commits it without "
                  "clobbering. It is not journalled or undoable. Turn the "
-                 "track on afterwards, behind Review, to copy it to the card.",
+                 f"track on afterwards, behind Review, to copy it "
+                 f"{self._tw.to}.",
             progress_kind="fraction", cancel_event=cancel)
 
     # ---------------------------------------------------------- join
@@ -5050,8 +5119,8 @@ class StudioWindow(QMainWindow):
                               f"{self.join_name or 'your-mix'}.adx · one entry "
                               "in Encore's menu, no skip inside it. Up to "
                               f"{MAX_JOINED_SECONDS // 60} minutes. Goes into "
-                              "your library on this PC; turn it on to copy it "
-                              "to the card."))
+                              "your library on this PC; turn it on to copy "
+                              f"it {self._tw.to}."))
         if not ff.available:
             rb.addWidget(banner("red", "FFmpeg not found", ff.detail))
         rb.addStretch(1)
@@ -5063,7 +5132,8 @@ class StudioWindow(QMainWindow):
                            and bool(self.layout))
         bar = actionbar(Btn("Cancel", on_click=lambda: self.go("tracks")),
                         "Joining writes one checked track into your PC "
-                        "library. The card is not touched.", primary)
+                        f"library. {self._tw.the_cap} is not touched.",
+                        primary)
         return sub, self._main([cols], bar), help_rail("Joined tracks", [
             "Studio crossfades the songs you pick into one track. Encore "
             "shows it as one entry in the Music menu, named after the file.",
@@ -5101,7 +5171,7 @@ class StudioWindow(QMainWindow):
                               f"{result.verify_reason}. "
                               + " ".join(result.warnings)
                               + " It is in your library only; turn it on "
-                                "behind Review to copy it to the card.")
+                                f"behind Review to copy it {self._tw.to}.")
             self.done_title = "JOINED"; self.done_undo = False
             self.join_picks = []
             self.plan_back = "tracks"; self.go("done")
@@ -5115,7 +5185,7 @@ class StudioWindow(QMainWindow):
                 progress_callback=emit, cancel_event=cancel,
                 on_stalled=lambda: emit(("stalled",))),
             on_ok, "join", ["Songs", "Working", "Done"],
-            warn_title="The card is not being touched",
+            warn_title=self._tw.not_touched_title,
             warn="Joining writes a checked scratch file beside the target in "
                  "your library, then keeps it without overwriting anything.",
             progress_kind="fraction", cancel_event=cancel)
@@ -5139,7 +5209,7 @@ class StudioWindow(QMainWindow):
         preview.setAccessibleName(path.name + (", selected" if sel else ""))
         preview.setAccessibleDescription(
             f"{entry.reason}. Enter selects it. Prep only; nothing goes "
-            "to the card.")
+            f"{self._tw.to}.")
         preview.setProperty("focus_id", f"tile:{path}")
         preview.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         b.addWidget(preview)
@@ -5169,7 +5239,8 @@ class StudioWindow(QMainWindow):
         holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
         hb.addWidget(banner("y", "Mods are new and untested",
                             UNTESTED_NOTE + " Your originals are never "
-                            "changed, and the card only changes behind Review."))
+                            f"changed, and {self._tw.the} only changes "
+                            "behind Review."))
         sub.append(holder)
         tools = QWidget(); tb = hbox(tools, spacing=10); tb.setContentsMargins(0, 8, 0, 0)
         tb.addWidget(Btn("Import PNG…", icon="plus", on_click=self._import_png))
@@ -5210,7 +5281,7 @@ class StudioWindow(QMainWindow):
                                 or not path.name.casefold().endswith(".png"):
                             found.append(GraffitiEntry(
                                 path.name, path, 0, False,
-                                "not read here; choose a card folder for the "
+                                "not read here; choose a folder for the "
                                 "core shelf check"))
                         else:
                             r = inspect_png(path)
@@ -5258,16 +5329,17 @@ class StudioWindow(QMainWindow):
             rows.append(empty_box(
                 "No designs yet",
                 "Import PNG pictures and choose a shelf for each. Your "
-                "originals are never changed. A design reaches the card "
-                "only once you make it into graffiti and put that pack on "
-                "the card under Mods."))
+                f"originals are never changed. A design reaches "
+                f"{self._tw.the} only once you make it into graffiti "
+                f"and put that pack {self._tw.on_low} under Mods."))
         send = Btn("Make graffiti…", "primary", icon="plus",
                    desc="Turns the selected design into graffiti for a stock "
                         "slot, in a pack on this PC. " + UNTESTED_NOTE,
                    on_click=self._make_graffiti)
         bar = actionbar(Chip(f"{usable} designs · {human_bytes(size)}", "mute"),
-                        "Select a design, then make it into graffiti. The card "
-                        "only changes when you put a pack on it.",
+                        "Select a design, then make it into graffiti. "
+                        f"{self._tw.the_cap} only changes when you put a "
+                        "pack on it.",
                         send)
         chosen = next((x for _s, _l, e, _n in shelves for x in e
                        if str(x.path) == self.sel_png), None)
@@ -5293,9 +5365,14 @@ class StudioWindow(QMainWindow):
                 "graffiti format for a stock slot you pick. <b>Replace a "
                 "song</b> converts your song to play in place of a stock "
                 "song. Both build a pack on this PC.",
-                "<b>Put on card</b> copies a pack to the card's mods folder "
-                "behind Review, with backups and undo. <b>Take off card</b> "
-                "removes it, and the stock files come back.",
+                f"<b>Put on card</b> copies a pack to the card's mods "
+                "folder behind Review, with backups and undo. <b>Take "
+                "off card</b> removes it, and the stock files come back."
+                if self._tw.short == "Card" else
+                f"<b>Put {self._tw.on_low}</b> copies a pack to "
+                f"{self._tw.the}'s mods folder behind Review, with "
+                f"backups and undo. <b>Take {self._tw.off}</b> removes "
+                "it, and the stock files come back.",
                 esc(UNTESTED_NOTE)])
         return sub, self._main(rows, bar), rail
 
@@ -5327,7 +5404,7 @@ class StudioWindow(QMainWindow):
             rows.append(note("Replace a song needs FFmpeg: "
                              + self._ffmpeg_status().detail, 13, DIM))
         if not self.layout:
-            rows.append(note("Choose your card folder on Card to make and "
+            rows.append(note("Choose your folder on Folder to make and "
                              "manage mod packs.", 13, DIM))
             return rows
         if self.mods_note:
@@ -5335,8 +5412,8 @@ class StudioWindow(QMainWindow):
         _pstate, _pvalue = self._scan_get("packs")
         _ostate, _ovalue = self._scan_get("overlaps")
         if _pstate == "pending" or _ostate == "pending":
-            rows.append(note("Studio is checking the mod packs on "
-                             "this card. The list appears here by "
+            rows.append(note("Studio is checking the mod packs "
+                             f"{self._tw.on_low}. The list appears here by "
                              "itself when the check finishes.", 13, DIM))
             return rows
         if _pstate == "error" or _ostate == "error":
@@ -5346,9 +5423,10 @@ class StudioWindow(QMainWindow):
             return rows
         packs = _pvalue; overlaps = _ovalue
         if not self.layout.mods_dir.is_dir():
-            rows.append(note("This card has no mods folder yet. Start an "
-                             "Encore build with mod support once and it "
-                             "makes one; Studio will not create it.", 13, DIM))
+            rows.append(note(f"{self._tw.this_cap} has no mods folder yet. "
+                             "Start an Encore build with mod support once "
+                             "and it makes one; Studio will not create it.",
+                             13, DIM))
         if not packs:
             rows.append(empty_box(
                 "No mod packs yet",
@@ -5365,14 +5443,14 @@ class StudioWindow(QMainWindow):
             rb.addLayout(col, 1)
             rb.addWidget(Chip(pack.state_text, kinds[pack.state]))
             if pack.library is not None and pack.state != "on":
-                put = Btn("Put on card", on_click=lambda n=pack.name: self._pack_on(n),
-                          desc=f"Copies {pack.name} to the card behind Review.")
+                put = Btn(f"Put {self._tw.on_low}", on_click=lambda n=pack.name: self._pack_on(n),
+                          desc=f"Copies {pack.name} {self._tw.to} behind Review.")
                 put.setEnabled(not self.busy)
                 rb.addWidget(put)
             if pack.card is not None:
-                off = Btn("Take off card", "ghost",
+                off = Btn(f"Take {self._tw.off}", "ghost",
                           on_click=lambda n=pack.name: self._pack_off(n),
-                          desc=f"Removes {pack.name} from the card behind "
+                          desc=f"Removes {pack.name} {self._tw.from_} behind "
                                "Review, with a backup on this PC.")
                 off.setEnabled(not self.busy)
                 rb.addWidget(off)
@@ -5381,7 +5459,7 @@ class StudioWindow(QMainWindow):
             lines = [f"{name}: Encore uses {packs_[-1]}'s copy"
                      for name, packs_ in list(overlaps.items())[:4]]
             more = len(overlaps) - len(lines)
-            rows.append(note("Packs on the card that change the same file: "
+            rows.append(note(f"Packs {self._tw.on_low} that change the same file: "
                              + "; ".join(lines)
                              + (f"; and {more} more" if more > 0 else "")
                              + ". In name order, the later pack wins.", 13, DIM))
@@ -5404,8 +5482,9 @@ class StudioWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Replace it?")
         box.setText(
-            f"{what} is already in that pack on this PC. Replace it? The "
-            "card is not changed until you put the pack on it.")
+            f"{what} is already in that pack on this PC. Replace it? "
+            f"{self._tw.the_cap} is not changed until you put the pack "
+            "on it.")
         yes = box.addButton("Replace it",
                             QMessageBox.ButtonRole.AcceptRole)
         another = box.addButton("Choose another",
@@ -5454,8 +5533,9 @@ class StudioWindow(QMainWindow):
         def on_ok(result):
             self.done_text = (f"Made {slot.stem} from {png.name} in the pack "
                               f"{result.pack}. " + " ".join(result.notes)
-                              + " It is on this PC only; put the pack on the "
-                                "card under Mods. " + UNTESTED_NOTE)
+                              + f" It is on this PC only; put the pack "
+                                f"{self._tw.on_low} under Mods. "
+                              + UNTESTED_NOTE)
             self.done_title = "GRAFFITI MADE"; self.done_undo = False
             self.plan_back = "graffiti"; self.go("done")
 
@@ -5464,7 +5544,7 @@ class StudioWindow(QMainWindow):
             "Making your graffiti",
             lambda emit: make_graffiti(self.layout, png, slot, overwrite=overwrite),
             on_ok, "graffiti", ["Design", "Working", "Done"],
-            warn_title="The card is not being touched",
+            warn_title=self._tw.not_touched_title,
             warn="Studio reads your PNG and writes the graffiti files into a "
                  "pack in your library. Your PNG is never changed.")
 
@@ -5514,8 +5594,8 @@ class StudioWindow(QMainWindow):
             label = f"named {named}" if named else "with no name (Encore shows the pack's name)"
             self.done_text = (f"Made {stem} from {source.name}, {how}, "
                               f"{label}, in "
-                              "your song pack on this PC. Put the pack on the "
-                              "card under Mods. " + UNTESTED_NOTE)
+                              f"your song pack on this PC. Put the pack "
+                              f"{self._tw.on_low} under Mods. " + UNTESTED_NOTE)
             self.done_title = "SONG READY"; self.done_undo = False
             self.plan_back = "graffiti"; self.go("done")
 
@@ -5528,7 +5608,7 @@ class StudioWindow(QMainWindow):
                                    play_once=play_once,
                                    title=title, artist=artist),
             on_ok, "graffiti", ["Song", "Working", "Done"],
-            warn_title="The card is not being touched",
+            warn_title=self._tw.not_touched_title,
             warn="Conversion writes a checked scratch file beside the target "
                  "in your library, then keeps it. Your song is never changed.",
             progress_kind="fraction", cancel_event=cancel)
@@ -5542,7 +5622,7 @@ class StudioWindow(QMainWindow):
             r = inspect_png(picked[0])
             ignored = len(picked) - 1
             self.png_note = (f"{Path(picked[0]).name}: {r.reason}. Inspected "
-                             "only: choose a card folder first so Studio knows "
+                             "only: choose a folder first so Studio knows "
                              "the library a plan may write to. Nothing was copied."
                              + (f" The other {ignored} PNG file"
                                 f"{'s were' if ignored != 1 else ' was'} "
@@ -5597,7 +5677,7 @@ class StudioWindow(QMainWindow):
 
         def on_ok(result):
             if result is None:
-                self.done_text = "There were no saves on the card to copy."
+                self.done_text = f"There were no saves {self._tw.on_low} to copy."
             else:
                 self.done_text = (f"Copied {result.files} save files "
                                   f"({human_bytes(result.size)}) to this PC "
@@ -5612,9 +5692,9 @@ class StudioWindow(QMainWindow):
                          lambda _emit: copy_saves(layout,
                                                   "Copied on request"),
                          on_ok, "backups", ["Copy", "Done"],
-                         warn_title="Leave the card in",
+                         warn_title=self._tw.leave_title,
                          warn="Studio reads your saves and writes only to "
-                              "this PC. Nothing on the card changes.")
+                              f"this PC. Nothing {self._tw.on_low} changes.")
 
     def _where_rows(self, history=None):
         rows = [section("Where things are kept")]
@@ -5677,12 +5757,14 @@ class StudioWindow(QMainWindow):
         for item in stopped:
             title = self._RECOVERY_WORDS.get(item.get("state"),
                                              "A change needs a look")
+            if item.get("state") == "wrong_card" and self._tw.short == "Install":
+                title = "A change is waiting for its folder"
             rows.append(banner(
                 "red", title,
-                f"{item.get('detail', '')} Card changes are paused until "
-                "this is sorted. Studio decided this by reading each file, "
-                "not by trusting its own notes, and it has changed nothing "
-                "on its own."))
+                f"{item.get('detail', '')} {self._tw.short} changes are "
+                "paused until this is sorted. Studio decided this by "
+                "reading each file, not by trusting its own notes, and "
+                "it has changed nothing on its own."))
             if item.get("operations"):
                 rows.append(self._recovery_table(item))
             txid = item.get("id") or ""
@@ -5691,8 +5773,8 @@ class StudioWindow(QMainWindow):
                     "This problem names no single record (the journal "
                     "index or folder itself), so there is no one journal "
                     "to copy as evidence from this screen. Nothing will "
-                    "be written until a person looks at the PC library "
-                    "and the card."))
+                    f"be written until a person looks at the PC library "
+                    f"and {self._tw.the}."))
                 continue
             # The options come from the per-layout snapshot, computed
             # in the dispatcher job (Phase 7, row 578): a render never
@@ -5702,7 +5784,7 @@ class StudioWindow(QMainWindow):
                 rows.append(banner(
                     "red", "No choice can be offered",
                     "The recovery choices for this record were not part "
-                    "of the last check. Press Check again on the Card "
+                    "of the last check. Press Check again on the Folder "
                     "tab, then come back."))
                 continue
             if isinstance(options, tuple):
@@ -5740,9 +5822,9 @@ class StudioWindow(QMainWindow):
                     "Copy the record as evidence", icon="copy", small=True,
                     focus_id=f"btn:evidence:{txid}",
                     desc="A hash-checked copy of the journal and its "
-                         "assessment in a new PC folder. The original, the "
-                         "card and the library are untouched, and nothing "
-                         "is set aside or deleted.",
+                         "assessment in a new PC folder. The original, "
+                         f"{self._tw.the} and the library are untouched, "
+                         "and nothing is set aside or deleted.",
                     on_click=lambda t=txid: self._copy_evidence(t)))
             rows.append(note("There is no set-aside that moves originals, no "
                              "pruning, and no automatic finish or rollback. "
@@ -5757,16 +5839,20 @@ class StudioWindow(QMainWindow):
         rail = help_rail("Undo", [
             "Undo puts back the files your latest finished change touched, "
             "after a Review of its own. It never touches your saves.",
-            "Undo works on the PC that made the change, with the same card in.",
+            "Undo works on the PC that made the change, with the same "
+            "card in." if self._tw.short == "Card" else
+            "Undo works on the PC that made the change, with the same "
+            "folder chosen.",
             "<b>Can't undo</b> appears when a copy Studio needs is gone or "
-            "changed, a record is damaged or unfinished, or the card "
+            f"changed, a record is damaged or unfinished, or {self._tw.the} "
             "changed since. The row says which."])
         if not self.layout:
             rows = [section("Changes"),
                     empty_box("No folder chosen",
                               "There is no change record to look at yet. "
-                              "Choose your SD card or Encore folder on the "
-                              "Card tab first; reading it changes nothing.")]
+                              "Choose your SD card, install folder or "
+                              "Encore folder on the Folder tab first; "
+                              "reading it changes nothing.")]
             rows += self._save_rows() + self._where_rows()
             return sub, self._main(rows), rail
         # History, the stopped-change assessment and the recovery
@@ -5783,7 +5869,7 @@ class StudioWindow(QMainWindow):
         rows = [section("Changes", "newest first")]
         if hstate == "pending":
             rows = [section("Changes"),
-                    empty_box("Studio is checking this card",
+                    empty_box(self._tw.checking,
                               "The change history is being read in the "
                               "background, so the window stays responsive. "
                               "It appears here by itself when the check "
@@ -5795,10 +5881,10 @@ class StudioWindow(QMainWindow):
             # (row 501): a failed check never reads as empty lists.
             self.error = hvalue
             rows.append(banner(
-                "red", "Studio could not check this card's change records",
+                "red", f"Studio could not check {self._tw.records}",
                 "The change history could not be read: " + str(hvalue)
                 + ". Nothing was changed. Press Check again on the "
-                  "Card tab to retry."))
+                  "Folder tab to retry."))
             return sub, self._main(rows + self._save_rows()
                                    + self._where_rows()), rail
         for problem in history.problems:
@@ -5827,8 +5913,9 @@ class StudioWindow(QMainWindow):
             col = vbox(spacing=1)
             col.addWidget(L(entry.description, 14, INK if sel else W, 700,
                             wrap=True))
-            col.addWidget(L(("Card and this PC" if entry.touches_card
-                             else "This PC only")
+            col.addWidget(L(((f"{self._tw.short} and this PC"
+                              if entry.touches_card
+                              else "This PC only"))
                             + f" · record {entry.id} · journal {entry.state}"
                             + (f" · {human_bytes(entry.backup_bytes)} of copies"
                                if entry.backups else ""),
@@ -5925,7 +6012,7 @@ class StudioWindow(QMainWindow):
             hstate, hvalue = self._scan_get("history")
             if hstate == "pending":
                 return sub, self._main([empty_box(
-                    "Studio is checking this card",
+                    self._tw.checking,
                     "The stopped changes are being read in the "
                     "background. This page appears by itself when the "
                     "check finishes. Nothing has been written.")], actionbar(
@@ -5934,7 +6021,7 @@ class StudioWindow(QMainWindow):
             if hstate == "error":
                 self.error = hvalue
                 return sub, self._main([empty_box(
-                    "Studio could not check this card's change records",
+                    f"Studio could not check {self._tw.records}",
                     "The stopped changes could not be read: "
                     + str(hvalue) + ". Nothing was written. Go back to "
                     "Backups and look at what Studio can see now.")],
@@ -5968,8 +6055,11 @@ class StudioWindow(QMainWindow):
                   + ("Finish the stopped change." if finish
                      else "Put it back how it was.")
                   + " This is the core assessment, not a separate plan: "
-                    "every check is repeated under the writer lock, with the "
-                    "card fingerprint, before any write.",
+                    "every check is repeated under the writer lock, with "
+                    "the card fingerprint, before any write."
+                    if self._tw.short == "Card" else
+                    "every check is repeated under the writer lock, with "
+                    "the folder fingerprint, before any write.",
                   14.5, W, wrap=True),
                 banner("y", self._RECOVERY_WORDS.get(item.get("state"),
                                                      "A change needs a look"),
@@ -6015,8 +6105,9 @@ class StudioWindow(QMainWindow):
 
         def on_ok(dest):
             self.done_text = (f"Evidence copied to {dest}. The original "
-                              "record, the card and the library were not "
-                              "changed, and nothing was set aside or deleted.")
+                              f"record, {self._tw.the} and the library were "
+                              "not changed, and nothing was set aside or "
+                              "deleted.")
             self.done_title = "COPIED"; self.done_undo = False
             self.plan_back = "backups"; self.go("done")
 
@@ -6025,7 +6116,7 @@ class StudioWindow(QMainWindow):
                          lambda _emit: copy_recovery_evidence(layout, txid),
                          on_ok, "backups",
                          ["Choose", "Review", "Working", "Done"],
-                         warn_title="The card is not being touched",
+                         warn_title=self._tw.not_touched_title,
                          warn="Only the journal bytes and their assessment "
                               "are copied, into a new folder on this PC.")
 
@@ -6099,21 +6190,31 @@ class StudioWindow(QMainWindow):
         if self.layout:
             known, items = self._recovery_state()
             stopped_text = (f"Stopped changes: {len(items)}" if known
-                            else "Stopped changes: could not check this "
-                                 "card's change records")
+                            else "Stopped changes: could not check "
+                                 + self._tw.records)
         else:
             stopped_text = "Stopped changes: 0"
         tracks_state = self._scan_get("tracks")[0] if self.layout else "ready"
         if tracks_state == "ready":
             tracks_line = (f"Tracks on card: {count} of {MAX_ACTIVE_TRACKS} "
-                           f"· library entries: {len(entries)}")
+                           f"· library entries: {len(entries)}"
+                           if self._tw.short == "Card" else
+                           f"Tracks in install: {count} of "
+                           f"{MAX_ACTIVE_TRACKS} · library entries: "
+                           f"{len(entries)}")
         elif tracks_state == "pending":
-            tracks_line = "Tracks on card: not checked yet"
+            tracks_line = ("Tracks on card: not checked yet"
+                           if self._tw.short == "Card" else
+                           "Tracks in install: not checked yet")
         else:
-            tracks_line = "Tracks on card: could not check"
+            tracks_line = ("Tracks on card: could not check"
+                           if self._tw.short == "Card" else
+                           "Tracks in install: could not check")
         help_text = "\n".join([
             f"Encore Studio {__version__} · {sys.platform}",
-            "Card: " + ("chosen" if self.layout else "none chosen"),
+            ("Card: " if self._tw.short == "Card" or not self.layout
+             else "Install folder: ")
+            + ("chosen" if self.layout else "none chosen"),
             tracks_line,
             stopped_text,
             f"Fonts: {FONT_VERDICT}",
@@ -6243,8 +6344,9 @@ class StudioWindow(QMainWindow):
                        "around.", 13.5, W, wrap=True))
         rb.addWidget(section("Two hashes, two jobs"))
         rb.addWidget(L("The Studio zip hash says the download matches the "
-                       "published file. Encore's package list on the Card tab "
-                       "says files on a card match the package they came in. "
+                       "published file. Encore's package list on the Folder "
+                       "tab says files in a folder match the package they "
+                       "came in. "
                        "Neither does the other's job, and neither is "
                        "\"verified safe\".", 13.5, W, wrap=True))
         rb.addStretch(1)
@@ -6257,7 +6359,8 @@ class StudioWindow(QMainWindow):
         qa = [
             ("Studio refused my folder",
              "Studio works with an existing Encore folder only: the SD card "
-             "itself, its switch folder, or switch/jsrf-encore. There is no "
+             "itself, its switch folder, switch/jsrf-encore, or an Encore "
+             "install folder on this PC. There is no "
              "fresh install, and Studio will not create the Encore folder, "
              "the app or your game to get around a refusal. A missing "
              "custom_tracks folder inside a real Encore folder is the one "
@@ -6335,7 +6438,7 @@ class StudioWindow(QMainWindow):
              "Tab and Shift+Tab move in visual order, Enter or Space "
              "selects, Up and Down move within a list of rows or designs, "
              "Esc backs out, F1 opens this help, and Ctrl+1 to Ctrl+4 jump "
-             "between Card, Tracks, Mods and Backups. The focus ring is "
+             "between Folder, Tracks, Mods and Backups. The focus ring is "
              "rectangular even where the paint is slanted; selection is the "
              "yellow bar. While a write is running, navigation waits."),
             ("Is my library synced or backed up?",
@@ -6451,7 +6554,7 @@ def _install_excepthook(window):
                 pass
         try:
             window.error = (f"Something went wrong: {value or etype.__name__}. "
-                            "Nothing more was done. If the card was "
+                            "Nothing more was done. If the folder was "
                             "removed or changed, choose it again.")
             QTimer.singleShot(0, window.render)
         except RuntimeError:
