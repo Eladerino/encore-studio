@@ -71,8 +71,8 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QComboBox,
                                QDialog,
                                QFileDialog, QInputDialog, QMessageBox,
                                QFrame, QHBoxLayout, QLabel, QLineEdit,
-                               QMainWindow, QProgressBar, QRadioButton,
-                               QScrollArea,
+                               QMainWindow, QProgressBar, QProxyStyle,
+                               QRadioButton, QScrollArea,
                                QSizePolicy, QStyle,
                                QVBoxLayout, QWidget)
 
@@ -423,6 +423,37 @@ class _Focusable(QWidget):
                     Qt.FocusReason.TabFocusReason)
                 e.accept(); return
         super().keyPressEvent(e)
+
+
+class NoFocusRectStyle(QProxyStyle):
+    """Drops the platform style's dotted focus rectangle on Studio's
+    own painted controls.
+
+    Every control Studio paints itself (the tabs, the buttons, the
+    rows) carries a focus_id property and paints its own keyboard
+    focus ring (focus_ring: solid white and ink) when focus arrives
+    by keyboard. On a real desktop the platform style ALSO draws its
+    dotted focus rectangle (PE_FrameFocusRect) around the focused
+    control, which reads as a stray dotted box over the design
+    (Brandon, Dec 28, 2026). That one primitive is all this proxy
+    touches, and only for widgets carrying a focus_id: focus itself,
+    the Tab order and Enter behave exactly as before, and stock Qt
+    widgets (the dialogs' radio buttons and combo boxes, which have
+    no painted ring of their own) keep the native rectangle as their
+    focus cue."""
+
+    def drawPrimitive(self, element, option, painter, widget=None):
+        if (element == QStyle.PrimitiveElement.PE_FrameFocusRect
+                and widget is not None
+                and widget.property("focus_id") is not None):
+            return
+        super().drawPrimitive(element, option, painter, widget)
+
+
+def install_app_style(app):
+    """Wrap the application's style in NoFocusRectStyle. Called once
+    by _main_inner when the real app starts; the tests call it too."""
+    app.setStyle(NoFocusRectStyle(app.style()))
 
 
 class ElideLabel(QLabel):
@@ -1200,17 +1231,27 @@ class Ground(QWidget):
                 p.drawEllipse(QPointF(x, y), 1.5, 1.5)
 
 
-FRAME_CUT = 22  # the board's frame cut: a 22px leg off the top-right corner
+FRAME_CUT = 22  # the board's frame cut: a 22px leg off the top-right
+                # corner, and off the bottom-left (Brandon, Dec 28, 2026)
 
 
-def frame_cut_polygon(w, h):
-    """The frame's outline for a w x h rect: every corner square except
-    the top-right, which is cut on the diagonal (kit.py .frame
-    clip-path, 22px leg). Anything painted inside the frame, the title
-    strip included, must stay inside this outline or it fills the cut
-    back in and the corner reads square."""
-    return QPolygonF([QPointF(0, 0), QPointF(w - FRAME_CUT, 0),
-                      QPointF(w, FRAME_CUT), QPointF(w, h), QPointF(0, h)])
+def frame_cut_polygon(w, h, bottom_left=True):
+    """The frame's outline for a w x h rect: the top-right corner is
+    cut on the diagonal and so is the bottom-left (kit.py .frame
+    clip-path, 22px legs); the other two corners stay square.
+    Anything painted inside the frame, the title strip and the footer
+    included, must stay inside this outline or it fills a cut back in
+    and the corner reads square. The title strip passes
+    bottom_left=False: it sits at the top of the window, so the
+    bottom-left cut is no part of its own rect's outline, and its
+    paint stays exactly what it was before the second cut."""
+    pts = [QPointF(0, 0), QPointF(w - FRAME_CUT, 0),
+           QPointF(w, FRAME_CUT), QPointF(w, h)]
+    if bottom_left:
+        pts += [QPointF(FRAME_CUT, h), QPointF(0, h - FRAME_CUT)]
+    else:
+        pts += [QPointF(0, h)]
+    return QPolygonF(pts)
 
 
 class Frame(QWidget):
@@ -1945,7 +1986,8 @@ class TitleBar(QWidget):
         # the ground shows through it, and the frame's diagonal border
         # shows again.
         cut = QPainterPath()
-        cut.addPolygon(frame_cut_polygon(self.width(), self.height()))
+        cut.addPolygon(frame_cut_polygon(self.width(), self.height(),
+                                         bottom_left=False))
         cut.closeSubpath()
         p.setClipPath(cut)
         p.fillRect(self.rect(), QColor("#141419"))
@@ -1981,6 +2023,33 @@ class TitleBar(QWidget):
             e.accept(); return
         super().mouseDoubleClickEvent(e)
 
+
+
+class FooterBar(QWidget):
+    """The shell's bottom strip: key hints on the left, the standing
+    line on the right. It spans the frame's full width flush with its
+    bottom edge, so its own paint has to respect the frame's
+    bottom-left cut the way the title strip respects the top-right
+    one. It used to be a stylesheet QFrame, whose background filled
+    its whole rect; with the second cut that fill would paint the
+    cut triangle over in panel colour and the corner would read
+    square, so the strip paints itself now: panel fill and top line
+    clipped to the frame outline. High contrast has no cuts, so
+    there it paints its full rect, matching the frame."""
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        if not HC:
+            cut = QPainterPath()
+            cut.addPolygon(QPolygonF([QPointF(0, 0), QPointF(w, 0),
+                                      QPointF(w, h),
+                                      QPointF(FRAME_CUT, h),
+                                      QPointF(0, h - FRAME_CUT)]))
+            cut.closeSubpath()
+            p.setClipPath(cut)
+        p.fillRect(self.rect(), PANEL)
+        p.fillRect(0, 0, w, 1, LINE)
 
 
 class StudioWindow(QMainWindow):
@@ -3221,8 +3290,7 @@ class StudioWindow(QMainWindow):
         return w
 
     def _footer(self):
-        f = QFrame(); f.setFixedHeight(44)
-        f.setStyleSheet(f"QFrame{{background:{PANEL.name()};border-top:1px solid {LINE.name()};}}")
+        f = FooterBar(); f.setFixedHeight(44)
         b = hbox(f, (22, 0, 22, 0), 18)
         for key, text in (("Tab", "Move"), ("Enter", "Select"),
                           ("Esc", "Back"), ("F1", "Help")):
@@ -6462,6 +6530,7 @@ def _install_excepthook(window):
 
 def _main_inner(argv=None) -> int:
     app = QApplication(argv if argv is not None else sys.argv)
+    install_app_style(app)
     app.setWindowIcon(app_icon())
     app.setApplicationVersion(__version__)
     if high_contrast_requested(app.arguments()[1:]):
