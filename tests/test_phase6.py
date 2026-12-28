@@ -120,6 +120,40 @@ class SmokeFlagTests(unittest.TestCase):
         self.assertFalse(qa.smoke_requested(["--high-contrast"]))
         self.assertFalse(qa.smoke_requested(["smoke"]))
 
+    def test_smoke_closes_through_close_event_and_joins_jobs(self):
+        # Claude's Phase 6 review (row 1697): a smoke run must end
+        # by closing the window, not by app.quit, so closeEvent runs
+        # and joins the background jobs the first render started.
+        # A spy closeEvent in a subprocess records that it ran and
+        # that no job thread was still alive once it had run.
+        env = dict(os.environ)
+        env["QT_QPA_PLATFORM"] = "offscreen"
+        env["PYTHONPATH"] = str(ROOT / "src")
+        code = (
+            "from encore_studio import qt_app as qa\n"
+            "seen = []\n"
+            "orig = qa.StudioWindow.closeEvent\n"
+            "def spy(self, e):\n"
+            "    orig(self, e)\n"
+            "    jobs = qa._jobs_of(self)\n"
+            "    seen.append([j.thread.is_alive() for j in jobs])\n"
+            "qa.StudioWindow.closeEvent = spy\n"
+            "rc = qa.main(['EncoreStudio', '--smoke'])\n"
+            "live = any(t for ts in seen for t in ts)\n"
+            "print('SMOKE_CLOSE_SPY rc=%s closes=%s live=%s'\n"
+            "      % (rc, len(seen), live))\n")
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(ROOT), env=env, capture_output=True, text=True,
+            timeout=90)
+        self.assertEqual(proc.returncode, 0,
+                         f"stdout: {proc.stdout}\nstderr: {proc.stderr}")
+        self.assertIn("live=False", proc.stdout)
+        closes = [line for line in proc.stdout.splitlines()
+                  if line.startswith("SMOKE_CLOSE_SPY")]
+        self.assertEqual(len(closes), 1)
+        self.assertNotIn("closes=0", closes[0])
+
     def test_smoke_run_exits_zero(self):
         # The real thing, in a subprocess: the app starts, shows its
         # window, and quits on its own under --smoke. This is the
@@ -183,6 +217,36 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("Gatekeeper", text)
         self.assertIn("right-click", text)
         self.assertNotIn("Windows only", text)
+
+    def test_mac_notes_tools_line_is_per_platform(self):
+        # Claude's Phase 6 review (row 1697): the in-app download
+        # is Windows-only, so with a Mac zip present the tools line
+        # must say so per platform instead of promising a download
+        # Mac users cannot use. The Windows-only notes keep the
+        # original line untouched.
+        flat = " ".join(self._notes(["--mac-sha256", "b" * 64]).split())
+        self.assertIn("On Windows, Studio downloads them only when "
+                      "you ask", flat)
+        self.assertIn("On a Mac, install FFmpeg yourself (and "
+                      "vgmstream-cli too, if you want it) and choose "
+                      "it in Settings > Tools", flat)
+        win = self._notes([])
+        self.assertIn("Studio downloads them only\nwhen you ask, "
+                      "hash-checked against its pinned versions.", win)
+        self.assertNotIn("On a Mac, install FFmpeg", win)
+
+    def test_mac_notes_gatekeeper_leads_with_open_anyway(self):
+        # Row 1697: System Settings > Privacy & Security > Open
+        # Anyway is the route that works on every recent macOS
+        # (macOS 15+ no longer lets right-click > Open past the
+        # check), so it leads; right-click Open stays, labelled
+        # for older macOS.
+        text = self._notes(["--mac-sha256", "b" * 64])
+        self.assertIn("Privacy & Security", text)
+        self.assertIn("Open Anyway", text)
+        self.assertIn("On older macOS, right-click", text)
+        self.assertLess(text.index("Open Anyway"),
+                        text.index("right-click"))
 
     def test_bad_mac_hash_refused(self):
         notes = _load_packaging("release_notes")

@@ -6304,7 +6304,13 @@ def _main_inner(argv=None) -> int:
         # Phase 6 rebase ruling, sheet row 642): a smoke run proves
         # the built app launches, nothing more.
         window.show()
-        QTimer.singleShot(SMOKE_QUIT_MS, app.quit)
+        # Close through the window, not app.quit: closeEvent joins
+        # every background job the first render started (the tool
+        # check, the scan and recovery checks), and
+        # quitOnLastWindowClosed then ends app.exec() on its own.
+        # app.quit would skip closeEvent and leave those jobs
+        # unjoined (Claude's Phase 6 review, sheet row 1697).
+        QTimer.singleShot(SMOKE_QUIT_MS, window.close)
         return app.exec()
     _install_excepthook(window)
     window.show()

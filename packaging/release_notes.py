@@ -65,6 +65,10 @@ def main(argv=None) -> int:
         "library under\n"
         "Documents stays where it is.")
     gatekeeper = ""
+    tools = (
+        "FFmpeg and vgmstream-cli are not in the zip. Studio downloads "
+        "them only\n"
+        "when you ask, hash-checked against its pinned versions.")
     if a.mac_sha256:
         mac_zip = f"EncoreStudio-{a.version}-macos-arm64.zip"
         download += (f"\n\n**Download (macOS, Apple Silicon):** "
@@ -82,25 +86,33 @@ def main(argv=None) -> int:
             "Updating means extracting the new folder; your library "
             "under\n"
             "Documents stays where it is.")
+        tools = (
+            "FFmpeg and vgmstream-cli are not in the zip. On Windows, "
+            "Studio\n"
+            "downloads them only when you ask, hash-checked against "
+            "its pinned\n"
+            "versions. On a Mac, install FFmpeg yourself (and "
+            "vgmstream-cli too,\n"
+            "if you want it) and choose it in Settings > Tools.")
         gatekeeper = """
 ## A note for Mac users
 
 The Mac app is not signed with an Apple developer certificate, so
 macOS Gatekeeper stops it the first time you open it and says it
 cannot be checked for malicious software. That is expected for this
-build, not a sign of damage. To open it the first time, right-click
-(or Control-click) `EncoreStudio.app`, choose Open, then choose Open
-again in the dialog. After that first open it starts normally. If
-macOS still refuses, open System Settings, then Privacy and
-Security, and use the Open Anyway button for Encore Studio.
+build, not a sign of damage. After that first refused open, open
+System Settings, then Privacy & Security, and use the Open Anyway
+button for Encore Studio, then choose Open in the dialog. After
+that first open it starts normally. On older macOS, right-click
+(or Control-click) `EncoreStudio.app`, choose Open, then choose
+Open again in the dialog.
 """
     notes = f"""\
 {download}
 
 {platform}
 
-FFmpeg and vgmstream-cli are not in the zip. Studio downloads them only
-when you ask, hash-checked against its pinned versions.
+{tools}
 {gatekeeper}
 ## Before you run it
 
