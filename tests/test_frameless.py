@@ -161,14 +161,18 @@ class FramelessWindowTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not available on this machine")
 class CornerNotchTests(unittest.TestCase):
-    """The board's frame cut (kit.py .frame clip-path): only the
+    """The board's frame cuts (kit.py .frame clip-path): the
     top-right corner is cut, a 22px leg, and the ground shows through
     the triangle. The frameless title strip is 34px tall, taller than
     the cut, and its first version filled its whole rect in the
     frame's own colour, painting the cut back in so the corner read
     square (shipped in 0.1.2; Brandon spotted the loss Dec 28, 2026).
-    These tests pin the geometry and the strip's paint so the notch
-    cannot silently fill in again."""
+    The bottom-left corner gained the matching cut the same day
+    (Brandon's ask), which put the footer strip in the title strip's
+    old position: it spans the frame's full width at the bottom, and
+    its stylesheet fill would have painted the new cut back in.
+    These tests pin the geometry and both strips' paint so neither
+    notch can silently fill in again."""
 
     @classmethod
     def setUpClass(cls):
@@ -179,6 +183,12 @@ class CornerNotchTests(unittest.TestCase):
         from PySide6.QtCore import QPointF
         self.assertEqual(qa.FRAME_CUT, 22)
         pts = list(qa.frame_cut_polygon(400, 300))
+        self.assertEqual(pts, [QPointF(0, 0), QPointF(378, 0),
+                               QPointF(400, 22), QPointF(400, 300),
+                               QPointF(22, 300), QPointF(0, 278)])
+        # The title strip's variant keeps the pre-cut outline exactly:
+        # no bottom-left cut in its own rect.
+        pts = list(qa.frame_cut_polygon(400, 300, bottom_left=False))
         self.assertEqual(pts, [QPointF(0, 0), QPointF(378, 0),
                                QPointF(400, 22), QPointF(400, 300),
                                QPointF(0, 300)])
@@ -237,6 +247,167 @@ class CornerNotchTests(unittest.TestCase):
                                 QColor("#141419"))
             self.assertEqual(QColor(img.pixel(1394, 17)),
                              QColor("#141419"))
+        finally:
+            win.close()
+
+    def test_footer_paint_stays_inside_the_bottom_left_cut(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QColor, QImage, QPainter, QRegion
+        from PySide6.QtWidgets import QWidget
+        if qa.HC:
+            self.skipTest("high contrast is on in this process")
+        bar = qa.FooterBar()
+        try:
+            bar.resize(400, 44)
+            img = QImage(bar.size(), QImage.Format.Format_ARGB32)
+            img.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(img)
+            bar.render(painter, QPoint(0, 0), QRegion(),
+                       QWidget.RenderFlag.DrawChildren)
+            painter.end()
+            # Deep in the cut triangle the strip paints nothing
+            # (render() leaves the target's untouched black there),
+            # never its panel fill.
+            self.assertNotEqual(QColor(img.pixel(3, 41)),
+                                QColor("#0f0f14"))
+            # Right of the diagonal, and above the triangle, it
+            # paints its normal panel fill.
+            self.assertEqual(QColor(img.pixel(30, 41)),
+                             QColor("#0f0f14"))
+            self.assertEqual(QColor(img.pixel(3, 10)),
+                             QColor("#0f0f14"))
+        finally:
+            bar.close()
+
+    def test_window_shows_ground_through_the_bottom_left_cut(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtGui import QColor
+        if qa.HC:
+            self.skipTest("high contrast is on in this process")
+        win = qa.StudioWindow()
+        try:
+            win.resize(1440, 900); win.show()
+            self.app.processEvents()
+            img = win.grab().toImage()
+            # Frame sits at (16, 14) inside the ground and is 872
+            # tall here; the triangle point is ground, not the frame
+            # fill and not the footer's panel colour, and the point
+            # right of the diagonal is the footer's panel.
+            self.assertNotEqual(QColor(img.pixel(19, 883)),
+                                QColor("#141419"))
+            self.assertNotEqual(QColor(img.pixel(19, 883)),
+                                QColor("#0f0f14"))
+            self.assertEqual(QColor(img.pixel(46, 883)),
+                             QColor("#0f0f14"))
+        finally:
+            win.close()
+
+    def test_high_contrast_footer_paints_its_full_rect(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QColor, QImage, QPainter, QRegion
+        from PySide6.QtWidgets import QWidget
+        was = qa.HC
+        qa.HC = True
+        try:
+            bar = qa.FooterBar()
+            try:
+                bar.resize(400, 44)
+                img = QImage(bar.size(), QImage.Format.Format_ARGB32)
+                img.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(img)
+                bar.render(painter, QPoint(0, 0), QRegion(),
+                           QWidget.RenderFlag.DrawChildren)
+                painter.end()
+                # No cuts in high contrast: the corner is panel too.
+                self.assertEqual(QColor(img.pixel(3, 41)),
+                                 QColor("#0f0f14"))
+            finally:
+                bar.close()
+        finally:
+            qa.HC = was
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 not available on this machine")
+class NoFocusRectStyleTests(unittest.TestCase):
+    """The platform style's dotted focus rectangle (PE_FrameFocusRect)
+    must never reach Studio's own painted controls: they carry a
+    focus_id and paint their own solid keyboard focus ring. Stock Qt
+    widgets keep the native rectangle, and keyboard navigation itself
+    (Tab movement, Enter activation) is untouched."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _proxy_on_recording_base(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtWidgets import QProxyStyle, QStyleFactory
+
+        class Recording(QProxyStyle):
+            def __init__(self):
+                super().__init__(QStyleFactory.create("fusion"))
+                self.seen = []
+
+            def drawPrimitive(self, element, option, painter,
+                              widget=None):
+                self.seen.append(element)
+
+        base = Recording()
+        return qa.NoFocusRectStyle(base), base
+
+    def test_focus_rect_swallowed_for_studio_controls_only(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtGui import QImage, QPainter
+        from PySide6.QtWidgets import QPushButton, QStyle, QStyleOption
+        proxy, base = self._proxy_on_recording_base()
+        img = QImage(40, 40, QImage.Format.Format_ARGB32)
+        painter = QPainter(img)
+        opt = QStyleOption(); opt.rect = img.rect()
+        tab = qa.TabBtn("Card", True)
+        plain = QPushButton("stock")
+        try:
+            focus = QStyle.PrimitiveElement.PE_FrameFocusRect
+            proxy.drawPrimitive(focus, opt, painter, tab)
+            self.assertEqual(base.seen, [])
+            proxy.drawPrimitive(focus, opt, painter, plain)
+            self.assertEqual(base.seen, [focus])
+            # Any other primitive still delegates, even for a tab.
+            other = QStyle.PrimitiveElement.PE_Widget
+            proxy.drawPrimitive(other, opt, painter, tab)
+            self.assertEqual(base.seen, [focus, other])
+        finally:
+            painter.end(); tab.close(); plain.close()
+
+    def test_install_app_style_wraps_the_current_style(self):
+        from encore_studio import qt_app as qa
+        qa.install_app_style(self.app)
+        self.assertIsInstance(self.app.style(), qa.NoFocusRectStyle)
+
+    def test_tab_still_reaches_a_tab_and_enter_still_selects_it(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtTest import QTest
+        if qa.HC:
+            self.skipTest("high contrast is on in this process")
+        win = qa.StudioWindow()
+        try:
+            win.resize(1440, 900); win.show()
+            self.app.processEvents()
+            target = None
+            for _ in range(40):
+                QTest.keyClick(win, Qt.Key.Key_Tab)
+                self.app.processEvents()
+                fw = self.app.focusWidget()
+                if isinstance(fw, qa.TabBtn) and fw.text() == "TRACKS":
+                    target = fw; break
+            self.assertIsNotNone(target,
+                                 "Tab never reached the Tracks tab")
+            self.assertNotEqual(target.focusPolicy(),
+                                Qt.FocusPolicy.NoFocus)
+            QTest.keyClick(target, Qt.Key.Key_Return)
+            self.app.processEvents()
+            self.assertEqual(win.page, "tracks")
         finally:
             win.close()
 
