@@ -159,5 +159,87 @@ class FramelessWindowTests(unittest.TestCase):
             qa.HC = was
 
 
+@unittest.skipUnless(HAVE_QT, "PySide6 not available on this machine")
+class CornerNotchTests(unittest.TestCase):
+    """The board's frame cut (kit.py .frame clip-path): only the
+    top-right corner is cut, a 22px leg, and the ground shows through
+    the triangle. The frameless title strip is 34px tall, taller than
+    the cut, and its first version filled its whole rect in the
+    frame's own colour, painting the cut back in so the corner read
+    square (shipped in 0.1.2; Brandon spotted the loss Dec 28, 2026).
+    These tests pin the geometry and the strip's paint so the notch
+    cannot silently fill in again."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_cut_polygon_geometry(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtCore import QPointF
+        self.assertEqual(qa.FRAME_CUT, 22)
+        pts = list(qa.frame_cut_polygon(400, 300))
+        self.assertEqual(pts, [QPointF(0, 0), QPointF(378, 0),
+                               QPointF(400, 22), QPointF(400, 300),
+                               QPointF(0, 300)])
+
+    def test_title_bar_paint_stays_inside_the_cut(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QColor, QImage, QPainter, QRegion
+        from PySide6.QtWidgets import QWidget
+        if qa.HC:
+            self.skipTest("high contrast is on in this process")
+        win = qa.StudioWindow()
+        try:
+            win.resize(1440, 900); win.show()
+            self.app.processEvents()
+            bar = win.findChildren(qa.TitleBar)[0]
+            # Paint the strip alone onto a transparent image: where
+            # the strip does not paint, the image stays transparent.
+            # (A QImage, not a QPixmap: a pixmap has no alpha channel
+            # to check. And no DrawWindowBackground flag: that paints
+            # the palette background over the whole rect no matter
+            # what the widget's own paint does, hiding the very
+            # transparency this test is checking.)
+            img = QImage(bar.size(), QImage.Format.Format_ARGB32)
+            img.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(img)
+            bar.render(painter, QPoint(0, 0), QRegion(),
+                       QWidget.RenderFlag.DrawChildren)
+            painter.end()
+            w = bar.width()
+            # Deep in the cut triangle the strip paints nothing:
+            # render() leaves the target's untouched black there,
+            # never the strip's fill. (Alpha itself does not survive
+            # render(), so the check is on the colour.)
+            self.assertNotEqual(QColor(img.pixel(w - 3, 3)),
+                                QColor("#141419"))
+            # Left of the diagonal it paints its normal fill.
+            self.assertEqual(QColor(img.pixel(w - 30, 3)),
+                             QColor("#141419"))
+        finally:
+            win.close()
+
+    def test_window_shows_ground_through_the_cut(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtGui import QColor
+        if qa.HC:
+            self.skipTest("high contrast is on in this process")
+        win = qa.StudioWindow()
+        try:
+            win.resize(1440, 900); win.show()
+            self.app.processEvents()
+            img = win.grab().toImage()
+            # Frame sits at (16, 14) inside the ground; the triangle
+            # point is ground, the point left of the cut is frame.
+            self.assertNotEqual(QColor(img.pixel(1421, 17)),
+                                QColor("#141419"))
+            self.assertEqual(QColor(img.pixel(1394, 17)),
+                             QColor("#141419"))
+        finally:
+            win.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1200,6 +1200,19 @@ class Ground(QWidget):
                 p.drawEllipse(QPointF(x, y), 1.5, 1.5)
 
 
+FRAME_CUT = 22  # the board's frame cut: a 22px leg off the top-right corner
+
+
+def frame_cut_polygon(w, h):
+    """The frame's outline for a w x h rect: every corner square except
+    the top-right, which is cut on the diagonal (kit.py .frame
+    clip-path, 22px leg). Anything painted inside the frame, the title
+    strip included, must stay inside this outline or it fills the cut
+    back in and the corner reads square."""
+    return QPolygonF([QPointF(0, 0), QPointF(w - FRAME_CUT, 0),
+                      QPointF(w, FRAME_CUT), QPointF(w, h), QPointF(0, h)])
+
+
 class Frame(QWidget):
     def paintEvent(self, _):
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1208,10 +1221,8 @@ class Frame(QWidget):
             p.setBrush(PANEL); p.setPen(QPen(LINE, 1))
             p.drawRect(QRectF(1, 1, w - 2, h - 2))
             return
-        poly = QPolygonF([QPointF(0, 0), QPointF(w - 22, 0), QPointF(w, 22),
-                          QPointF(w, h), QPointF(0, h)])
         p.setBrush(QColor("#141419")); p.setPen(QPen(QColor("#2c2d36"), 1))
-        p.drawPolygon(poly)
+        p.drawPolygon(frame_cut_polygon(w, h))
 
 
 def _still_alive(obj):
@@ -1868,6 +1879,17 @@ class TitleBar(QWidget):
 
     def paintEvent(self, _):
         p = QPainter(self)
+        # The strip is 34px tall and the frame's cut corner is 22px, so
+        # a plain fillRect covers the whole cut triangle in the frame's
+        # own colour and the corner reads square (that is how the notch
+        # was lost when this strip arrived, Dec 21, 2026). Paint inside
+        # the frame's cut outline instead: the triangle stays unpainted,
+        # the ground shows through it, and the frame's diagonal border
+        # shows again.
+        cut = QPainterPath()
+        cut.addPolygon(frame_cut_polygon(self.width(), self.height()))
+        cut.closeSubpath()
+        p.setClipPath(cut)
         p.fillRect(self.rect(), QColor("#141419"))
         p.setPen(QPen(LINE, 1))
         p.drawLine(0, self.height() - 1, self.width(), self.height() - 1)
