@@ -46,8 +46,8 @@ from .converter import (
     MAX_JOINED_SECONDS, LOOP_UNTESTED_NOTE, JOINED_UNTESTED_NOTE,
 )
 from .detection import (
-    CheckLine, Layout, UnpackNote, checklist, classify_own_game,
-    detect_layout, unpack_note,
+    CheckLine, Layout, TargetWords, UnpackNote, checklist,
+    classify_own_game, detect_layout, target_words, unpack_note,
 )
 from .graffiti import (MAX_PNG_BYTES, MAX_PNG_SIDE, PREP_LABEL, SHELF_LABELS,
                        GraffitiEntry,

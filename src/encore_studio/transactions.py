@@ -68,7 +68,7 @@ from .common import (JOINED_TRACKS_GATED, DriftRefusal, Refusal, ascii_fold,
                      normalize_new_name, sha256_file)
 from .archive import (ArchiveRefusal, ArchiveReport, extract_zip_safely,
                       inspect_zip)
-from .detection import NRO_NAME, Layout, active_track_files
+from .detection import NRO_NAME, Layout, active_track_files, target_words
 from .titles import (MASTER_NAME, STAGED_NAME, TitlesTable, TitleEntry,
                      artist_problem, find_orphans, load_master,
                      render_titles, title_problem)
@@ -119,7 +119,7 @@ def mods_folder_missing(layout: Layout) -> str:
 def _check_target(layout: Layout, path: Path) -> None:
     if not any(is_within(path, root) for root in _allowed_roots(layout)):
         raise Refusal(
-            f"Studio only changes custom_tracks and mods on the card and "
+            f"Studio only changes custom_tracks and mods {target_words(layout.kind).on_low} and "
             f"its own PC library, so it will not touch {path.name} there. Saves and "
             "settings are not written by staging or undo.",
             code="forbidden_target")
@@ -132,7 +132,7 @@ def _source_problem(layout: Layout, path: Path) -> str | None:
     if is_within(path, layout.game_dir / "save"):
         return "that is inside the save folder, and saves are never staged"
     if is_within(path, layout.switch_dir) and not is_within(path, layout.custom_tracks):
-        return "that is on the card outside custom_tracks"
+        return f"that is {target_words(layout.kind).on_low} outside custom_tracks"
     if (is_within(path, layout.library_dir)
             and not is_within(path, layout.library_dir / "tracks")
             and not is_within(path, layout.library_dir / "graffiti")
@@ -227,12 +227,13 @@ def list_tracks(layout: Layout) -> list[TrackEntry]:
         checked = c or m
         result = verify_adx(checked)
         reason = result.reason
+        _w = target_words(layout.kind)
         if state == "drift":
-            reason = ("the card copy and the PC library copy have the same "
+            reason = (f"the {_w.copy_noun} and the PC library copy have the same "
                       "name and different contents, so Studio will not "
                       "overwrite either one. " + reason)
         elif state == "unmanaged":
-            reason = ("on the card only, with no copy in this PC library. "
+            reason = (f"{_w.on_low} only, with no copy in this PC library. "
                       "Studio leaves it alone unless you name it. " + reason)
         out.append(TrackEntry(
             (c or m).name, state, c, m,
@@ -355,7 +356,7 @@ class Plan:
         text = self.description + ". "
         text += ("This will " + ", ".join(parts) + ". ") if parts else "This changes nothing. "
         if self.touches_card:
-            text += (f"It needs {human_bytes(self.card_byte_cost)} on the card "
+            text += (f"It needs {human_bytes(self.card_byte_cost)} {target_words(layout.kind).on_low} "
                      f"({human_bytes(self.card_free_bytes)} free) and "
                      f"{human_bytes(self.library_byte_cost)} on this PC "
                      f"({human_bytes(self.library_free_bytes)} free, including "
@@ -364,15 +365,18 @@ class Plan:
             text += (f"It needs {human_bytes(self.library_byte_cost)} on this PC "
                      f"({human_bytes(self.library_free_bytes)} free, including "
                      f"{human_bytes(self.backup_bytes)} of backups), and writes "
-                     "nothing to the card. ")
+                     f"nothing {target_words(layout.kind).to}. ")
+        _w = target_words(layout.kind)
         text += ("Studio does not write your saves, settings, game or NRO "
-                 "in this change; a failing card or filesystem is outside "
+                 "in this change; a failing "
+                 + ("card" if layout.kind == "card" else "drive")
+                 + " or filesystem is outside "
                  "what any tool can promise. Backups are per change, for "
                  "the files this change touches, not a full restore point. "
                  "Written files are read back and hashed, which may be "
                  "through an operating system cache, not proof of what is "
-                 "on the flash. Undo can refuse if files, backups or the "
-                 "card no longer match the journal.")
+                 "on the flash. Undo can refuse if files, backups or "
+                 f"{_w.the} no longer match the journal.")
         for c in self.conflicts:
             text += f" Conflict: {c}"
         for r in self.refusals:
@@ -400,11 +404,12 @@ def _free(path: Path) -> int:
 
 
 def _space_refusals(card_cost: int, library_cost: int, card_free: int,
-                    library_free: int, same_volume: bool) -> list[str]:
+                    library_free: int, same_volume: bool,
+                    kind: str = "card") -> list[str]:
     out = []
     if card_cost > card_free:
         out.append(
-            f"not enough free space on the card: this change needs "
+            f"not enough free space {target_words(kind).on_low}: this change needs "
             f"{human_bytes(card_cost)} there, and {human_bytes(card_free)} "
             "is free. Nothing has been written.")
     if library_cost > library_free:
@@ -416,7 +421,7 @@ def _space_refusals(card_cost: int, library_cost: int, card_free: int,
     if (same_volume and not out
             and card_cost + library_cost > min(card_free, library_free)):
         out.append(
-            "not enough free space: the card folder and the PC library are "
+            f"not enough free space: the {target_words(kind).space_name.lower()} folder and the PC library are "
             f"on the same volume, so this change needs "
             f"{human_bytes(card_cost + library_cost)} there in total, and "
             f"{human_bytes(min(card_free, library_free))} is free. Nothing "
@@ -434,7 +439,7 @@ def _finish_plan(layout: Layout, plan: Plan, card_free_bytes: int | None = None,
             or not layout.custom_tracks.is_dir()):
         plan.refusals.append(
             "custom_tracks is not there as a plain folder. Use the folder "
-            "repair on the Card tab first; Studio will not create it "
+            "repair on the Folder tab first; Studio will not create it "
             "behind a file change.")
     if any(_in_mods(layout, o.target) for o in plan.operations) and (
             layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
@@ -452,7 +457,7 @@ def _finish_plan(layout: Layout, plan: Plan, card_free_bytes: int | None = None,
             plan.card_fingerprint = None
     plan.refusals.extend(_space_refusals(
         plan.card_byte_cost, plan.library_byte_cost, plan.card_free_bytes,
-        plan.library_free_bytes, plan.same_volume))
+        plan.library_free_bytes, plan.same_volume, layout.kind))
     return plan
 
 
@@ -599,7 +604,7 @@ def _titles_sync(layout: Layout, plan: Plan, entered=None,
     if pruned:
         plan.warnings.append(
             "Title entries for tracks that are not in the library or "
-            "on the card go away in this change: "
+            f"{target_words(layout.kind).on_low} go away in this change: "
             + ", ".join(e.file for e in pruned) + ".")
     new_master = TitlesTable(entries)
     new_bytes = render_titles(new_master) if entries else None
@@ -643,7 +648,7 @@ def _titles_sync(layout: Layout, plan: Plan, entered=None,
                             e.sha256 = sha256_file(live)
                     if staged_current != render_titles(before):
                         plan.warnings.append(
-                            "The titles.txt on the card was edited by "
+                            f"The titles.txt {target_words(layout.kind).on_low} was edited by "
                             "hand or by another tool. Studio's library "
                             "copy is the source, and this change writes "
                             "that copy over it.")
@@ -732,8 +737,10 @@ def plan_install_tracks(layout: Layout, sources: list[str | Path],
         raise Refusal(f"Unknown destination: {destination}")
     if on_conflict not in ("refuse", "replace"):
         raise Refusal(f"Unknown conflict choice: {on_conflict}")
+    _w = target_words(layout.kind)
+    _onto = "onto the card" if layout.kind == "card" else _w.to
     plan = Plan(f"Install {len(sources)} track{'s' if len(sources) != 1 else ''}"
-                + (" onto the card, with the master kept in the PC library"
+                + (f" {_onto}, with the master kept in the PC library"
                    if destination == "active" else " into the PC library"),
                 touches_card=destination == "active")
     masters = _tracks_by_fold(library_tracks(layout))
@@ -761,7 +768,7 @@ def plan_install_tracks(layout: Layout, sources: list[str | Path],
         key = conflict_key(name)
         if key in seen:
             plan.conflicts.append(
-                f"{name} and {seen[key]} are the same file name on a card, "
+                f"{name} and {seen[key]} are the same file name {_w.on_low}, "
                 "which does not tell capital letters apart.")
             continue
         seen[key] = name
@@ -771,13 +778,13 @@ def plan_install_tracks(layout: Layout, sources: list[str | Path],
         active_same = active is not None and sha256_file(active) == digest
         differing = [where for where, p, same in
                      (("the PC library", master, master_same),
-                      ("the card", active, active_same))
+                      (_w.the, active, active_same))
                      if p is not None and not same]
         if destination == "library" and active is not None and not active_same:
             plan.conflicts.append(
-                f"{active.name} is on the card with different contents, so "
+                f"{active.name} is {_w.on_low} with different contents, so "
                 "changing only the PC library copy would leave the two out "
-                "of step. Disable it first, or install onto the card.")
+                f"of step. Disable it first, or install {_w.to}.")
             continue
         if differing and on_conflict == "refuse":
             plan.conflicts.append(
@@ -856,13 +863,14 @@ def plan_enable_tracks(layout: Layout, names: list[str],
             continue
         active = card.get(key)
         if active is not None:
+            _w = target_words(layout.kind)
             if sha256_file(active) == sha256_file(master):
                 plan.conflicts.append(
-                    f"{active.name} is already on the card, identical to "
+                    f"{active.name} is already {_w.on_low}, identical to "
                     "the PC library copy.")
             else:
                 plan.conflicts.append(
-                    f"{active.name} is on the card with different contents "
+                    f"{active.name} is {_w.on_low} with different contents "
                     "from the PC library copy, so Studio will not overwrite "
                     "either one. Check which track you meant, or rename one.")
             continue
@@ -887,18 +895,19 @@ def plan_disable_tracks(layout: Layout, names: list[str],
     copied into the library first in this same change. Drift refuses.
     """
     plan = Plan("Disable tracks, keeping them in the PC library")
+    _w = target_words(layout.kind)
     masters = _tracks_by_fold(library_tracks(layout))
     card = {conflict_key(p.name): p for p in active_track_files(layout)}
     for name, key in _named(plan, names):
         active = card.get(key)
         if active is None:
-            plan.refusals.append(f"{name}: not on the card.")
+            plan.refusals.append(f"{name}: not {_w.on_low}.")
             continue
         digest, size = sha256_file(active), active.stat().st_size
         master = masters.get(key)
         if master is not None and sha256_file(master) != digest:
             plan.conflicts.append(
-                f"{active.name} on the card differs from the PC library "
+                f"{active.name} {_w.on_low} differs from the PC library "
                 "copy with the same name, so disabling would lose one of "
                 "them. Studio changed neither. Check which track you "
                 "meant, or rename one.")
@@ -908,8 +917,8 @@ def plan_disable_tracks(layout: Layout, names: list[str],
                 layout, "add", library_tracks(layout) / active.name,
                 active, digest, size))
             plan.warnings.append(
-                f"{active.name} was on the card only, so it is copied into "
-                "this PC library and read back by hash before the card copy goes.")
+                f"{active.name} was {_w.on_low} only, so it is copied into "
+                f"this PC library and read back by hash before the {_w.copy_noun} goes.")
         plan.operations.append(_op(layout, "remove", active, existing=active))
     if _sync:
         _titles_sync(layout, plan)
@@ -924,7 +933,8 @@ def plan_adopt_unmanaged(layout: Layout, names: list[str] | None = None,
     With no names, every unmanaged track is offered and drift is a note,
     not a blocker for the rest. A named drifted track is a conflict.
     """
-    plan = Plan("Copy card-only tracks into the PC library")
+    _w = target_words(layout.kind)
+    plan = Plan(f"Copy {_w.only_adj} tracks into the PC library")
     entries = {conflict_key(e.name): e for e in list_tracks(layout)}
     if names is None:
         chosen = [(e.name, conflict_key(e.name)) for e in entries.values()
@@ -932,20 +942,20 @@ def plan_adopt_unmanaged(layout: Layout, names: list[str] | None = None,
         for e in entries.values():
             if e.state == "drift":
                 plan.warnings.append(
-                    f"{e.name} differs between the card and the PC library "
+                    f"{e.name} differs between {_w.the} and the PC library "
                     "and was left alone.")
         if not chosen:
-            plan.warnings.append("There are no card-only tracks to copy in.")
+            plan.warnings.append(f"There are no {_w.only_adj} tracks to copy in.")
     else:
         chosen = list(_named(plan, names))
     for name, key in chosen:
         entry = entries.get(key)
         if entry is None or entry.active_path is None:
-            plan.refusals.append(f"{name}: not on the card.")
+            plan.refusals.append(f"{name}: not {_w.on_low}.")
             continue
         if entry.state == "drift":
             plan.conflicts.append(
-                f"{entry.name} differs between the card and the PC library, "
+                f"{entry.name} differs between {_w.the} and the PC library, "
                 "so Studio will not overwrite either one.")
             continue
         if entry.state == "active":
@@ -974,12 +984,12 @@ def plan_remove_library_tracks(layout: Layout, names: list[str],
             continue
         if key in card:
             plan.conflicts.append(
-                f"{master.name} is still on the card. Disable it first, "
+                f"{master.name} is still {target_words(layout.kind).on_low}. Disable it first, "
                 "then remove the PC library copy if you still want to.")
             continue
         plan.operations.append(_op(layout, "remove", master, existing=master))
     plan.warnings.append(
-        "A disabled track stays in the PC library and takes no card space. "
+        f"A disabled track stays in the PC library and takes no {target_words(layout.kind).space_name.lower()} space. "
         "Removing keeps a per-change PC backup, so it may free little "
         "PC space until backups are dealt with separately.")
     _titles_sync(layout, plan)
@@ -1012,17 +1022,18 @@ def plan_rename_track(layout: Layout, name: str, new_name: str,
     problem = track_name_problem(wanted)
     if problem:
         plan.refusals.append(f"{new_name}: {problem}.")
+    _w = target_words(layout.kind)
     if entry is None:
-        plan.refusals.append(f"{name}: not on the card or in the PC library.")
+        plan.refusals.append(f"{name}: not {_w.on_low} or in the PC library.")
         return _finish_plan(layout, plan, card_free_bytes, library_free_bytes)
     if conflict_key(wanted) == conflict_key(entry.name):
         plan.refusals.append(
             "That is the same name once capital letters and Unicode "
-            "spelling are folded, which is how a card may see it, so "
+            f"spelling are folded, which is how {_w.the} may see it, so "
             "Studio will not rename a track onto itself.")
     if entry.state == "drift":
         plan.conflicts.append(
-            f"{entry.name} differs between the card and the PC library, "
+            f"{entry.name} differs between {_w.the} and the PC library, "
             "so Studio will not rename either copy until that is sorted "
             "out by hand.")
     for path in (entry.library_path, entry.active_path):
@@ -1030,7 +1041,7 @@ def plan_rename_track(layout: Layout, name: str, new_name: str,
             plan.refusals.append(f"{entry.name}: {JOINED_TRACKS_GATED}")
             break
     for where, directory in (("the PC library", library_tracks(layout)),
-                             ("the card", layout.custom_tracks)):
+                             (_w.the, layout.custom_tracks)):
         if directory.is_dir():
             clash = [e.name for e in directory.iterdir()
                      if conflict_key(e.name) == conflict_key(wanted)]
@@ -1442,7 +1453,9 @@ def find_unclosed_journals(layout: Layout) -> list[dict]:
             "code": "damaged_journal",
             "message": ("Studio's change journal cannot be trusted: " + p +
                         ". Nothing will be written until a person looks at "
-                        "the PC library and the card. Studio will not guess "
+                        "the PC library and "
+                        + target_words(layout.kind).the
+                        + ". Studio will not guess "
                         "that a damaged or missing journal means clean.")}
            for txid, p in problems]
     for path, records in valid:
@@ -1453,8 +1466,11 @@ def find_unclosed_journals(layout: Layout) -> list[dict]:
                         "code": "unclosed_journal",
                         "message": ("A change did not finish (" +
                                     begin["description"] +
-                                    "). The card may have been pulled, or Studio "
-                                    "may have stopped part way. Check the card "
+                                    "). " + ("The card may have been pulled, or Studio "
+                                    if layout.kind == "card" else
+                                    "The folder may have been moved, or Studio ")
+                                    + "may have stopped part way. Check "
+                                    + target_words(layout.kind).the + " "
                                     "and the PC library before another change; "
                                     "recovery does not guess or write on its own.")})
     return out
@@ -1575,19 +1591,23 @@ def _commit_add(staged: Path, target: Path) -> None:
 
 
 def _check_fingerprint(layout: Layout, expected: dict | None) -> None:
+    _w = target_words(layout.kind)
+    _fp = ("card fingerprint" if layout.kind == "card"
+           else "folder fingerprint")
     if expected is None:
-        raise Refusal("This change has no card fingerprint, so Studio cannot "
-                      "tell it is the card that was previewed. Preview it "
+        raise Refusal(f"This change has no {_fp}, so Studio cannot "
+                      f"tell it is {_w.the} that was previewed. Preview it "
                       "again. Nothing was written.", code="wrong_card")
     try:
         current = card_fingerprint(layout)
     except OSError as exc:
-        raise Refusal(f"The card cannot be identified ({exc}). Nothing was "
-                      "written.", code="wrong_card")
+        raise Refusal(f"{_w.the_cap} cannot be identified ({exc}). Nothing "
+                      "was written.", code="wrong_card")
     if current != expected:
-        raise Refusal("This does not look like the card this change was made "
-                      "for, so Studio will not write to it. Put the right card "
-                      "back, or preview the change again for this one. "
+        raise Refusal(f"This does not look like {_w.the} this change was made "
+                      "for, so Studio will not write to it. Put the right "
+                      + ("card " if layout.kind == "card" else "folder ")
+                      + "back, or preview the change again for this one. "
                       "Nothing was written.", code="wrong_card")
 
 
@@ -1710,10 +1730,11 @@ def apply_missing_folder_repair(layout: Layout,
         if current.refusals or current.folders != plan.folders:
             raise DriftRefusal(
                 "The Encore folder no longer matches the repair "
-                "preview. Nothing was created. Look at the card, then "
+                f"preview. Nothing was created. Look at "
+                f"{target_words(layout.kind).the}, then "
                 "preview the repair again.")
         if _free(layout.switch_dir) <= 0:
-            raise Refusal("There is no free space on the card that "
+            raise Refusal(f"There is no free space {target_words(layout.kind).on_low} that "
                           "Studio can see. Nothing was created.",
                           code="no_space")
         for name in plan.folders:
@@ -1726,7 +1747,7 @@ def apply_missing_folder_repair(layout: Layout,
             made = layout.game_dir / name
             if made.is_symlink() or not made.is_dir():
                 raise Refusal(f"{name} did not come back as a plain "
-                              "folder, so check the card before staging "
+                              f"folder, so check {target_words(layout.kind).the} before staging "
                               "anything.")
     return plan.folders
 
@@ -1750,7 +1771,7 @@ def _save_copy_bytes(layout: Layout) -> int:
                     return MAX_SAVE_BYTES
         except OSError as exc:
             raise Refusal(
-                f"Studio could not read {path.name} on the card "
+                f"Studio could not read {path.name} {target_words(layout.kind).on_low} "
                 f"({exc.strerror or exc}), so it cannot tell what the "
                 "save copy before this change would need. Nothing was "
                 "written.", code="save_unreadable")
@@ -1769,7 +1790,7 @@ def _apply_space(layout, plan, card_free_bytes, library_free_bytes):
         plan.card_byte_cost, library_cost,
         _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
         _free(layout.library_dir) if library_free_bytes is None else library_free_bytes,
-        _same_volume(layout.switch_dir, layout.library_dir))
+        _same_volume(layout.switch_dir, layout.library_dir), layout.kind)
     if refusals:
         raise Refusal(" ".join(refusals), code="no_space")
 
@@ -1833,14 +1854,15 @@ def _check_plan_drift(layout: Layout, plan: Plan) -> None:
     if problems:
         raise DriftRefusal("Things no longer match the preview: " +
                            "; ".join(problems) + ". Nothing was written. "
-                           "Look at the card and the library, then preview "
+                           f"Look at {target_words(layout.kind).the} and "
+                           "the library, then preview "
                            "the change again.")
     if any(_in_tracks(layout, o.target) for o in plan.operations) and (
             layout.custom_tracks.is_symlink()
             or not layout.custom_tracks.is_dir()):
         raise Refusal("custom_tracks is not there as a plain folder, so "
                       "Studio will not create it behind a file change. "
-                      "Use the folder repair on the Card tab first. "
+                      "Use the folder repair on the Folder tab first. "
                       "Nothing was written.", code="missing_folder")
     if any(_in_mods(layout, o.target) for o in plan.operations) and (
             layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
@@ -2240,7 +2262,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
             or not layout.custom_tracks.is_dir()):
         raise Refusal("custom_tracks is not there as a plain folder, so "
                       "Studio will not create it behind an undo. Use the "
-                      "folder repair on the Card tab first. Nothing was "
+                      "folder repair on the Folder tab first. Nothing was "
                       "written.", code="missing_folder")
     if any(_in_mods(layout, t) for t in targets) and (
             layout.mods_dir.is_symlink() or not layout.mods_dir.is_dir()):
@@ -2275,7 +2297,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
         card_cost, library_cost,
         _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
         _free(layout.library_dir) if library_free_bytes is None else library_free_bytes,
-        _same_volume(layout.switch_dir, layout.library_dir))
+        _same_volume(layout.switch_dir, layout.library_dir), layout.kind)
     if refusals:
         raise Refusal("Undo stopped: " + " ".join(refusals), code="no_space")
     if any(op["volume"] == "card" for op in ops):
@@ -2715,12 +2737,13 @@ def save_backup_status(layout: Layout | None = None) -> dict:
     from .saves import list_save_copies, save_sources
     if layout is None:
         return {"state": "no_card", "available": False,
-                "detail": "Choose your card first. Studio copies your saves "
-                          "to this PC before every change it makes."}
+                "detail": "Choose your folder first. Studio copies your "
+                          "saves to this PC before every change it makes."}
     sources = save_sources(layout)
     copies = list_save_copies(layout)
+    _w = target_words(layout.kind)
     if not sources:
-        detail = ("No saves on this card yet. Encore keeps them in "
+        detail = (f"No saves {_w.on_low} yet. Encore keeps them in "
                   "save/TitleData, save/UserData and game/UDATA, with its "
                   "settings and options.txt beside them. Studio will copy "
                   "them to this PC before every change once they are there.")
@@ -2728,8 +2751,8 @@ def save_backup_status(layout: Layout | None = None) -> dict:
                 "copies": copies}
     detail = ("Studio copies your saves (save/TitleData, save/UserData and "
               "game/UDATA) with settings and options.txt to this PC before "
-              "every change it makes to the card, recovery included, and "
-              "reads each copy back. It never writes saves to the card.")
+              f"every change it makes {_w.to}, recovery included, and "
+              f"reads each copy back. It never writes saves {_w.to}.")
     return {"state": "ready", "available": True, "detail": detail,
             "copies": copies}
 
@@ -2764,7 +2787,8 @@ def _recovery_context(layout: Layout, txid: str, action: str):
         return None, None, [], [
             "Studio's change journal cannot be trusted: " + "; ".join(m for _i, m in problems)
             + ". Recovery will not act on a damaged journal; copy the "
-              "evidence and look at the PC library and the card."]
+              f"evidence and look at the PC library and "
+              f"{target_words(layout.kind).the}."]
     unclosed = [(p, r) for p, r in valid if r[-1]["event"] != "closed"]
     mine = [(p, r) for p, r in unclosed if r[0]["id"] == txid]
     if not mine:
@@ -3075,7 +3099,7 @@ def apply_recovery(layout: Layout, txid: str, action: str,
             card_cost, library_cost,
             _free(layout.switch_dir) if card_free_bytes is None else card_free_bytes,
             _free(layout.library_dir) if library_free_bytes is None else library_free_bytes,
-            _same_volume(layout.switch_dir, layout.library_dir))
+            _same_volume(layout.switch_dir, layout.library_dir), layout.kind)
         if space:
             raise Refusal(" ".join(space), code="no_space")
         if any(r["op"]["volume"] == "card" for r in rows):
@@ -3192,8 +3216,9 @@ def copy_recovery_evidence(layout: Layout, txid: str) -> Path:
                        "The evidence copy of the journal")
         note = {"id": txid, "copied_utc": stamp,
                 "assessment": assess_recovery(layout),
-                "note": ("Evidence only. The original journal, the card "
-                         "and the library were not changed by this copy.")}
+                "note": ("Evidence only. The original journal, "
+                         + target_words(layout.kind).the
+                         + " and the library were not changed by this copy.")}
         with open(dest / "assessment.json", "x", encoding="utf-8") as fh:
             fh.write(json.dumps(note, indent=2, sort_keys=True) + "\n")
             fh.flush()
@@ -3295,11 +3320,14 @@ def prepare_zip_track_import(layout: Layout, zip_path: str | Path,
         raise
     plan.description = f"Import {len(extracted)} track" + (
         "s" if len(extracted) != 1 else "") + f" from {p.name}" + (
-        " onto the card, with the master kept in the PC library"
+        (" onto the card, with the master kept in the PC library"
+         if layout.kind == "card" else
+         " into the install folder, with the master kept in the PC library")
         if destination == "active" else " into the PC library")
     plan.warnings.append("The zip is transport only and is never copied "
-                         "to the card. One refused track refuses the "
-                         "whole zip; there is no partial import.")
+                         f"{target_words(layout.kind).to}. One refused "
+                         "track refuses the whole zip; there is no "
+                         "partial import.")
     return ZipTrackImport(report, plan, Path(temp.name), extracted, temp)
 
 

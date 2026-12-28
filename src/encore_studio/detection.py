@@ -37,6 +37,68 @@ OLD_FOLDER_MESSAGE = (
 
 
 @dataclass(frozen=True)
+class TargetWords:
+    """How the UI names the chosen target, per kind. Every
+    target-dependent string in the app is built from these, so a
+    card reads exactly as it always has and an install folder is
+    never called a card. ``short`` is the one-word form used in
+    headings ("Card checklist", "Install checklist")."""
+    noun: str        # "SD card" / "install folder"
+    the: str         # "the card" / "the install folder"
+    the_cap: str     # "The card" / "The install folder"
+    this: str        # "this card" / "this install folder"
+    this_cap: str    # "This card" / "This install folder"
+    on_cap: str      # "On the card" / "In the install folder"
+    on_low: str      # "on the card" / "in the install folder"
+    to: str          # "to the card" / "into the install folder"
+    from_: str       # "from the card" / "from the install folder"
+    off: str         # "off the card" / "out of the install folder"
+    changed_cap: str  # "Changed on card" / "Changed in install"
+    copy_noun: str   # "card copy" / "install copy"
+    only_adj: str    # "card-only" / "install-only"
+    space_name: str  # "Card" / "Install folder"
+    short: str       # "Card" / "Install"
+    leave_title: str  # warn title while a write runs
+    not_touched_title: str  # warn title for PC-only work
+    checking: str    # "Studio is checking this card" / "... install folder"
+    records: str     # "this card's change records" / "this install's ..."
+
+
+_CARD_WORDS = TargetWords(
+    noun="SD card", the="the card", the_cap="The card",
+    this="this card", this_cap="This card",
+    on_cap="On the card", on_low="on the card",
+    to="to the card", from_="from the card", off="off the card",
+    changed_cap="Changed on card", copy_noun="card copy",
+    only_adj="card-only", space_name="Card", short="Card",
+    leave_title="Leave the card in",
+    not_touched_title="The card is not being touched",
+    checking="Studio is checking this card",
+    records="this card's change records")
+
+_INSTALL_WORDS = TargetWords(
+    noun="install folder", the="the install folder",
+    the_cap="The install folder",
+    this="this install folder", this_cap="This install folder",
+    on_cap="In the install folder", on_low="in the install folder",
+    to="into the install folder", from_="from the install folder",
+    off="out of the install folder",
+    changed_cap="Changed in install", copy_noun="install copy",
+    only_adj="install-only", space_name="Install folder",
+    short="Install",
+    leave_title="Leave the install folder as it is",
+    not_touched_title="The install folder is not being touched",
+    checking="Studio is checking this install folder",
+    records="this install's change records")
+
+
+def target_words(kind: str | None) -> TargetWords:
+    """The words for a layout kind; anything unknown reads as a card,
+    which is the layout every pre-install build ever produced."""
+    return _INSTALL_WORDS if kind == "install" else _CARD_WORDS
+
+
+@dataclass(frozen=True)
 class Layout:
     understood: str  # "sd_root", "switch", "game" or "install"
     understood_text: str
@@ -90,6 +152,13 @@ def _layout(understood: str, text: str, switch_dir: Path, game_dir: Path,
     # root the library legitimately lives under).
     root = switch_dir.parent if kind == "card" else game_dir
     if is_within(library, root) or is_within(root, library):
+        if kind == "install":
+            raise Refusal(
+                "The Studio library belongs on this PC, under Documents "
+                "by default, and that library folder overlaps the "
+                "install folder. Choose a library folder on the PC, "
+                "away from the install folder. Nothing has been "
+                "written.", code="library_on_card")
         raise Refusal(
             "The Studio library belongs on this PC, under Documents by "
             "default, and that library folder overlaps the SD card folder. "
@@ -142,14 +211,16 @@ def detect_layout(path: str | Path,
         raise Refusal(f"That folder does not exist: {p}", code="missing")
     if not p.is_dir():
         raise Refusal("That is a file, not a folder. Choose the SD card, "
-                      "its switch folder, or switch/jsrf-encore.", code="not_a_folder")
+                      "its switch folder, switch/jsrf-encore, or an Encore "
+                      "install folder.", code="not_a_folder")
     name = ascii_fold(p.name)
 
     if name == OLD_FOLDER:
         raise Refusal(OLD_FOLDER_MESSAGE, code="old_folder")
     if name == "custom_tracks":
         raise Refusal("That is the tracks folder inside Encore. Choose the "
-                      "SD card, its switch folder, or switch/jsrf-encore instead.",
+                      "SD card, its switch folder, switch/jsrf-encore, or an "
+                      "Encore install folder instead.",
                       code="too_deep")
     if name == GAME_FOLDER:
         return _layout("game", "This is the JSRF Encore folder itself.", p.parent, p,
@@ -222,9 +293,11 @@ def detect_layout(path: str | Path,
                        "This is a JSRF Encore install folder (game, "
                        "saves and settings in one folder).",
                        p, child, library_base, kind="install")
-    raise Refusal("This does not look like an SD card, a switch folder, or the "
-                  "JSRF Encore folder, so Studio will not create anything in it. "
-                  "Choose the card itself, its switch folder, or switch/jsrf-encore.",
+    raise Refusal("This does not look like an SD card, a switch folder, the "
+                  "JSRF Encore folder, or an Encore install folder, so Studio "
+                  "will not create anything in it. Choose the card itself, its "
+                  "switch folder, switch/jsrf-encore, or the install folder "
+                  "itself (game, save and settings in one folder).",
                   code="misclick")
 
 
