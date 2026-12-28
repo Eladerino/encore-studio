@@ -152,6 +152,8 @@ jobs:
           }
           $assets = Get-ChildItem $dist -Recurse -Filter "encore-icon.svg"
           if (-not $assets) { throw "the icon artwork did not travel with the build" }
+          $pins = Get-ChildItem $dist -Recurse -Filter "tool_pins.json"
+          if (-not $pins) { throw "the tool pins file did not travel with the build" }
 
       - name: Smoke-run the built app
         shell: pwsh
@@ -232,6 +234,7 @@ jobs:
             if [ ! -f "$dist/$f" ]; then echo "::error::missing from the folder: $f"; exit 1; fi
           done
           if ! find "$dist" -name "encore-icon.svg" | grep -q .; then echo "::error::the icon artwork did not travel with the build"; exit 1; fi
+          if ! find "$dist" -name "tool_pins.json" | grep -q .; then echo "::error::the tool pins file did not travel with the build"; exit 1; fi
 
       - name: Smoke-launch the built app
         env:

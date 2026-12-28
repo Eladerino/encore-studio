@@ -19,6 +19,14 @@ Shape fixed here, per docs/PACKAGING.md:
   qt_app.py looks (Path(__file__).parent / "assets"). Whether that path
   resolves the same way in the pinned PyInstaller version must be
   proven by running the extracted build, not assumed from this spec.
+- the tool pins file travels as data too, at encore_studio/tool_pins.json,
+  which is where tools.py looks for it (Path(__file__).with_name(
+  "tool_pins.json")). It sits at the package root, NOT inside the
+  assets tree, so the assets entry alone never collected it: every
+  packaged build through 0.1.3 shipped without it and the in-app tool
+  download was dead in the bundle (source runs were fine). The spec
+  now refuses to build without it, and tests/test_packaging_datas.py
+  pins the datas list against every data file the package holds.
 - nothing else is bundled: no FFmpeg, no looping encoder, no game
   data, no test fixtures, no checkpoints, no board files
 
@@ -50,6 +58,10 @@ for required in ("encore-icon.svg", "encore-banner.svg",
     if not os.path.isfile(os.path.join(ASSETS, required)):
         raise SystemExit("required asset or licence text missing: " + required)
 
+PINS = os.path.join(SRC, "encore_studio", "tool_pins.json")
+if not os.path.isfile(PINS):
+    raise SystemExit("tool pins file missing, refusing to build: " + PINS)
+
 if sys.platform == "darwin":
     ICON = os.path.join(SPEC_DIR, "encore-studio.icns")
     if not os.path.isfile(ICON):
@@ -77,8 +89,10 @@ a = Analysis(  # noqa: F821
     [os.path.join(SPEC_DIR, "encore_studio_entry.py")],
     pathex=[SRC],
     binaries=[],
-    # Whole assets tree, fonts and OFL texts included. Nothing else.
-    datas=[(ASSETS, "encore_studio/assets")],
+    # Whole assets tree, fonts and OFL texts included, plus the tool
+    # pins file at the package root, where tools.py looks for it.
+    # Nothing else.
+    datas=[(ASSETS, "encore_studio/assets"), (PINS, "encore_studio")],
     # qt_app.py imports QtCore, QtGui, QtSvg and QtWidgets directly, so
     # the PySide6 hooks should find them without help. If the pinned
     # PyInstaller misses a Qt plugin (platform, image format, SVG), the
