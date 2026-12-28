@@ -34,6 +34,7 @@ from encore_studio import (Refusal, apply_plan, checklist, detect_layout,
 
 try:
     from PySide6.QtWidgets import QApplication, QLabel
+    from encore_studio.qt_app import Strip
     HAVE_QT = True
 except Exception:
     HAVE_QT = False
@@ -203,7 +204,19 @@ def _wait_for(test, predicate, what, timeout=15.0):
 
 
 def _texts(widget):
-    return " ".join(w.text() for w in widget.findChildren(QLabel))
+    """All the text a page shows: QLabel texts plus the section
+    headings. Headings are painted Strip widgets, not QLabels, so
+    their text lives in the accessible name and a QLabel-only sweep
+    can never see it. That blind spot is what timed the install
+    tracks test out on CI: the test is ffmpeg-gated, so it was
+    silently skipped in Env A and on the VM (the two places it was
+    reported as passing) and only ever ran where ffmpeg exists,
+    where the wait condition could never become true no matter how
+    long it pumped events. The app renders the heading correctly;
+    the test was looking in the wrong channel."""
+    parts = [w.text() for w in widget.findChildren(QLabel)]
+    parts += [w.accessibleName() for w in widget.findChildren(Strip)]
+    return " ".join(parts)
 
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not available on this machine")
