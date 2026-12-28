@@ -35,6 +35,7 @@ embedded. A release build without it is a checklist failure, even
 though this spec will still build a desk test without one.
 """
 import os
+import sys
 
 SPEC_DIR = os.path.abspath(SPECPATH)  # noqa: F821  (provided by PyInstaller)
 ROOT = os.path.dirname(SPEC_DIR)
@@ -49,12 +50,21 @@ for required in ("encore-icon.svg", "encore-banner.svg",
     if not os.path.isfile(os.path.join(ASSETS, required)):
         raise SystemExit("required asset or licence text missing: " + required)
 
-ICON = os.path.join(SPEC_DIR, "encore-studio.ico")
-if not os.path.isfile(ICON):
-    print("WARNING: packaging/encore-studio.ico does not exist. Desk test "
-          "only; a release needs a real icon and the artwork licence gate "
-          "closed first (docs/PACKAGING.md).")
-    ICON = None
+if sys.platform == "darwin":
+    ICON = os.path.join(SPEC_DIR, "encore-studio.icns")
+    if not os.path.isfile(ICON):
+        print("WARNING: packaging/encore-studio.icns does not exist. "
+              "Desk test only; a release needs a real icon (python "
+              "packaging/make_icon.py --icns "
+              "packaging/encore-studio.icns).")
+        ICON = None
+else:
+    ICON = os.path.join(SPEC_DIR, "encore-studio.ico")
+    if not os.path.isfile(ICON):
+        print("WARNING: packaging/encore-studio.ico does not exist. Desk test "
+              "only; a release needs a real icon and the artwork licence gate "
+              "closed first (docs/PACKAGING.md).")
+        ICON = None
 
 VERSION_INFO = os.path.join(SPEC_DIR, "version_info.txt")
 if not os.path.isfile(VERSION_INFO):
@@ -120,3 +130,25 @@ coll = COLLECT(  # noqa: F821
     upx_exclude=[],
     name="EncoreStudio",
 )
+
+if sys.platform == "darwin":
+    # The macOS .app (Phase 6): the same onedir content, wrapped by
+    # BUNDLE. The version in the bundle metadata is read from the app
+    # itself, so it cannot drift from __version__. The app is
+    # unsigned; the release notes carry the Gatekeeper note.
+    import re
+
+    _init_text = open(os.path.join(SRC, "encore_studio", "__init__.py"),
+                      encoding="utf-8").read()
+    _app_version = re.search(r'^__version__\s*=\s*"([^"]+)"',
+                             _init_text, re.M).group(1)
+    app = BUNDLE(  # noqa: F821
+        coll,
+        name="EncoreStudio.app",
+        icon=ICON,
+        info_plist={
+            "CFBundleShortVersionString": _app_version,
+            "CFBundleVersion": _app_version,
+            "NSHighResolutionCapable": True,
+        },
+    )

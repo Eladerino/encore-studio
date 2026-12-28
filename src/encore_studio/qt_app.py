@@ -1765,6 +1765,64 @@ def frame_mode(high_contrast=False):
     return "native" if high_contrast else "frameless"
 
 
+# The frameless window's drop shadow (Phase 6, sheet rows 518/566).
+# A frameless window gets no OS shadow. On Windows the fix is DWM:
+# extending the frame into the client area by one pixel brings the
+# shadow back (and keeps Snap working) without bringing the frame
+# back. A painted margin on other platforms is deferred until a
+# second platform ships the frameless window, so elsewhere the
+# answer is 'none' for now. High contrast never reaches here: it
+# uses the native frame, shadow included.
+DWM_SHADOW_MARGIN = 1  # px of DWM frame that brings the shadow back
+
+
+def shadow_mode(platform=None, frameless=True):
+    """'dwm' where the DWM extension applies, else 'none'."""
+    if platform is None:
+        platform = sys.platform
+    return "dwm" if platform == "win32" and frameless else "none"
+
+
+def dwm_margins():
+    """(left, right, top, bottom) for the DWM frame extension."""
+    m = DWM_SHADOW_MARGIN
+    return (m, m, m, m)
+
+
+def extend_frame_for_shadow(window, platform=None, frameless=True):
+    """Ask DWM for the frame extension that restores the shadow.
+
+    Best effort by design: True when the call succeeded, False on
+    any other platform or on any failure, and never raises. A
+    missing shadow is a look, not a function.
+    """
+    if shadow_mode(platform, frameless) != "dwm":
+        return False
+    try:
+        import ctypes
+
+        class _Margins(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_int), ("right", ctypes.c_int),
+                        ("top", ctypes.c_int), ("bottom", ctypes.c_int)]
+
+        margins = _Margins(*dwm_margins())
+        hwnd = int(window.winId())
+        return ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(
+            hwnd, ctypes.byref(margins)) == 0
+    except Exception:
+        return False
+
+
+def smoke_requested(arguments):
+    """True when --smoke is among the arguments: start, show the
+    window, and close again on our own. The release workflow's
+    macOS job runs the built .app this way to prove it launches."""
+    return "--smoke" in arguments
+
+
+SMOKE_QUIT_MS = 2000
+
+
 def resize_edges(x, y, width, height, margin=RESIZE_MARGIN):
     """Edge names for a point in window coordinates, vertical first;
     empty when the point is interior. The band is narrower than the
@@ -2012,6 +2070,7 @@ class StudioWindow(QMainWindow):
         self.busy = False; self._work = {}; self._thread = None
         self._close_refused = False
         self._closing = False  # window going away; drop late callbacks
+        self._shadow_asked = False  # DWM shadow asked for, at first show
         self._about_return = "card"; self._bucket = None
         self._tools_remove_armed = None  # tool name armed for removal
         self._replace_choices = None  # Replace-a-song fields (M5)
@@ -2150,6 +2209,16 @@ class StudioWindow(QMainWindow):
                 else:
                     obj.setCursor(cursor)
         return super().eventFilter(obj, e)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        # First show: a frameless window on Windows asks DWM for the
+        # 1 px frame extension that restores its drop shadow (and
+        # keeps Snap). Asked once; a refusal changes nothing else.
+        if getattr(self, "_frameless", False) and \
+                not getattr(self, "_shadow_asked", False):
+            self._shadow_asked = True
+            extend_frame_for_shadow(self)
 
     def closeEvent(self, e):
         if self.busy:  # never kill a write halfway by closing the window
@@ -6399,6 +6468,20 @@ def _main_inner(argv=None) -> int:
         apply_high_contrast(app.palette(), app.font().family())
     args = [a for a in app.arguments()[1:] if not a.startswith("-")]
     window = StudioWindow(card_path=args[0] if args else None)
+    if smoke_requested(app.arguments()[1:]):
+        # Build smoke run: show the window and quit on our own.
+        # No excepthook and no first-launch tools prompt (Claude's
+        # Phase 6 rebase ruling, sheet row 642): a smoke run proves
+        # the built app launches, nothing more.
+        window.show()
+        # Close through the window, not app.quit: closeEvent joins
+        # every background job the first render started (the tool
+        # check, the scan and recovery checks), and
+        # quitOnLastWindowClosed then ends app.exec() on its own.
+        # app.quit would skip closeEvent and leave those jobs
+        # unjoined (Claude's Phase 6 review, sheet row 1697).
+        QTimer.singleShot(SMOKE_QUIT_MS, window.close)
+        return app.exec()
     _install_excepthook(window)
     window.show()
     # First-launch tools prompt, only after the window is up (plan
