@@ -1547,9 +1547,60 @@ def _folded_siblings(target: Path) -> list[Path]:
     return [e for e in target.parent.iterdir() if conflict_key(e.name) == key]
 
 
-def _just_before_mutation(target: Path, expected: str | None) -> None:
+def _verify_containment_now(layout: Layout, target: Path) -> None:
+    """Re-prove containment at the last moment, on the mutation path
+    itself (Dec 28, 2026 full review, Blocker 1).
+
+    Every symlink and allowed-root check used to run in
+    _check_plan_drift, before staging; staging (copying and hashing
+    every staged file and backup, plus the save copy) is a long
+    window in which another program can replace a target's parent
+    folder with a link into the save folder, and the mutation then
+    wrote through it into a path the dry run never named. So the
+    proof is repeated here, immediately before each mutation, for
+    every caller (apply, undo, recovery): the target must still sit
+    under one of the allowed roots by its plain path, no folder on
+    the way down from that root may be a link, and the target itself
+    may not be a link. Refusals are drift: the world no longer
+    matches what was previewed and checked."""
+    root, rel = None, None
+    for candidate in _allowed_roots(layout):
+        try:
+            rel = Path(target).relative_to(candidate)
+        except ValueError:
+            continue
+        root = candidate
+        break
+    if root is None:
+        raise DriftRefusal(
+            f"{target.name} is no longer inside a folder Studio is "
+            "allowed to change, so Studio stopped rather than write "
+            "outside the folders the preview named.")
+    node = root
+    if node.is_symlink():
+        raise DriftRefusal(
+            f"The folder holding {target.name} was replaced by a "
+            "link while the change was being staged, so Studio "
+            "stopped rather than write through it.")
+    for part in rel.parts[:-1]:
+        node = node / part
+        if node.is_symlink():
+            raise DriftRefusal(
+                f"The folder holding {target.name} was replaced by "
+                "a link while the change was being staged, so Studio "
+                "stopped rather than write through it.")
+    if target.is_symlink():
+        raise DriftRefusal(
+            f"{target.name} became a link while the change was "
+            "being staged, so Studio stopped rather than write "
+            "through it.")
+
+
+def _just_before_mutation(layout: Layout, target: Path,
+                          expected: str | None) -> None:
     """Last-moment recheck. It narrows the race to the mutation itself;
     no portable check can make it zero against another program."""
+    _verify_containment_now(layout, target)
     siblings = _folded_siblings(target)
     if expected is None:
         if siblings:
@@ -1565,13 +1616,13 @@ def _just_before_mutation(target: Path, expected: str | None) -> None:
             "stopped rather than destroy the newer contents.")
 
 
-def _commit_add(staged: Path, target: Path) -> None:
+def _commit_add(layout: Layout, staged: Path, target: Path) -> None:
     """No-replace commit. Windows rename refuses an existing target;
     POSIX hard link does the same atomically. Where links are refused
     (some card filesystems), an exclusive-create copy is the portable
     fallback: it cannot clobber, but a crash can leave a partial file,
     which recovery must treat as contradictory, not as done."""
-    _just_before_mutation(target, None)
+    _just_before_mutation(layout, target, None)
     try:
         if sys.platform.startswith("win"):
             os.rename(staged, target)
@@ -1987,6 +2038,10 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
         for op, data in zip(plan.operations, ops):
             if data["staged"] and op.content is not None:
                 staged_path = _from_ref(layout, data["staged"])
+                # The staged copy lands beside its target: prove the
+                # parent is still the plain folder the drift check
+                # saw before writing even the scratch copy (Blocker 1).
+                _verify_containment_now(layout, staged_path)
                 staged_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(staged_path, "wb") as fh:
                     fh.write(op.content)
@@ -1999,6 +2054,8 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
                         "change stopped. The journal on this PC says "
                         "how far it got.")
             elif data["staged"]:
+                _verify_containment_now(layout,
+                                        _from_ref(layout, data["staged"]))
                 _copy_verified(op.source, _from_ref(layout, data["staged"]),
                                op.source_sha256,
                                f"The staged copy of {op.target.name}")
@@ -2011,12 +2068,12 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
         for step, (op, data) in enumerate(zip(plan.operations, ops), 1):
             op.target.parent.mkdir(parents=True, exist_ok=True)
             if op.kind == "add":
-                _commit_add(_from_ref(layout, data["staged"]), op.target)
+                _commit_add(layout, _from_ref(layout, data["staged"]), op.target)
             elif op.kind == "replace":
-                _just_before_mutation(op.target, op.existing_sha256)
+                _just_before_mutation(layout, op.target, op.existing_sha256)
                 os.replace(_from_ref(layout, data["staged"]), op.target)
             elif op.kind == "remove":
-                _just_before_mutation(op.target, op.existing_sha256)
+                _just_before_mutation(layout, op.target, op.existing_sha256)
                 op.target.unlink()
             if op.kind != "remove" and sha256_file(op.target) != op.source_sha256:
                 raise Refusal(f"{op.target.name} did not read back with the expected hash after the copy.")
@@ -2350,6 +2407,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
             if op["kind"] in ("replace", "remove"):
                 staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
                 staged_paths.append(staged)
+                _verify_containment_now(layout, staged)
                 _copy_verified(_from_ref(layout, op["backup"]), staged,
                                op["existing_sha256"],
                                f"The restored copy of {target.name}")
@@ -2381,12 +2439,12 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
             target = _from_ref(layout, op["target"])
             staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
             if op["kind"] == "add":
-                _just_before_mutation(target, op["source_sha256"])
+                _just_before_mutation(layout, target, op["source_sha256"])
                 target.unlink()
             elif op["kind"] == "remove":
-                _commit_add(staged, target)  # restoring is an add: no clobber
+                _commit_add(layout, staged, target)  # restoring is an add: no clobber
             else:  # replace
-                _just_before_mutation(target, op["source_sha256"])
+                _just_before_mutation(layout, target, op["source_sha256"])
                 os.replace(staged, target)
             if op["kind"] in ("replace", "remove") \
                     and sha256_file(target) != op["existing_sha256"]:
@@ -3143,13 +3201,13 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if undo and action == "finish":
                     if op["kind"] == "add":
-                        _just_before_mutation(target, op["source_sha256"])
+                        _just_before_mutation(layout, target, op["source_sha256"])
                         target.unlink()
                     elif op["kind"] == "replace":
-                        _just_before_mutation(target, op["source_sha256"])
+                        _just_before_mutation(layout, target, op["source_sha256"])
                         os.replace(row["staged"], target)
                     else:  # remove: the staged restore goes back, no clobber
-                        _commit_add(row["staged"], target)
+                        _commit_add(layout, row["staged"], target)
                 elif undo:
                     if op["kind"] == "remove":
                         # The file the undo restored gets a safety
@@ -3158,42 +3216,45 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                             _copy_verified(target, row["rollback_safety"],
                                            op["existing_sha256"],
                                            f"The safety copy of {target.name}")
-                        _just_before_mutation(target, op["existing_sha256"])
+                        _just_before_mutation(layout, target, op["existing_sha256"])
                         target.unlink()
                     else:
                         if not row["rollback_temp"].exists():
+                            _verify_containment_now(layout,
+                                                    row["rollback_temp"])
                             _copy_verified(row["safety"], row["rollback_temp"],
                                            row["before"],
                                            f"The restored copy of {target.name}")
                         if state == "absent_replace" or op["kind"] == "add":
-                            _commit_add(row["rollback_temp"], target)
+                            _commit_add(layout, row["rollback_temp"], target)
                         else:
-                            _just_before_mutation(target, op["existing_sha256"])
+                            _just_before_mutation(layout, target, op["existing_sha256"])
                             os.replace(row["rollback_temp"], target)
                 elif action == "finish":
                     if op["kind"] == "add" or state == "absent_replace":
-                        _commit_add(row["staged"], target)
+                        _commit_add(layout, row["staged"], target)
                     elif op["kind"] == "replace":
-                        _just_before_mutation(target, op["existing_sha256"])
+                        _just_before_mutation(layout, target, op["existing_sha256"])
                         os.replace(row["staged"], target)
                     else:
-                        _just_before_mutation(target, op["existing_sha256"])
+                        _just_before_mutation(layout, target, op["existing_sha256"])
                         target.unlink()
                 elif op["kind"] == "add":
                     if not row["safety"].exists():
                         _copy_verified(target, row["safety"], op["source_sha256"],
                                        f"The safety copy of {target.name}")
-                    _just_before_mutation(target, op["source_sha256"])
+                    _just_before_mutation(layout, target, op["source_sha256"])
                     target.unlink()
                 else:
                     if not row["rollback_temp"].exists():
+                        _verify_containment_now(layout, row["rollback_temp"])
                         _copy_verified(row["backup"], row["rollback_temp"],
                                        op["existing_sha256"],
                                        f"The restored copy of {target.name}")
                     if state == "absent_replace" or op["kind"] == "remove":
-                        _commit_add(row["rollback_temp"], target)
+                        _commit_add(layout, row["rollback_temp"], target)
                     else:
-                        _just_before_mutation(target, op["source_sha256"])
+                        _just_before_mutation(layout, target, op["source_sha256"])
                         os.replace(row["rollback_temp"], target)
                 want = row["after"] if action == "finish" else row["before"]
                 if want is None:
