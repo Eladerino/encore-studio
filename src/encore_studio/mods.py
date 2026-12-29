@@ -190,7 +190,8 @@ class Pack:
         w = target_words(self.kind)
         return {"on": w.on_cap, "off": "On this PC only",
                 "changed": f"{w.on_cap}, but different from this PC",
-                "card_only": f"{w.on_cap} only"}[self.state]
+                "card_only": f"{w.on_cap} only"}.get(
+                    self.state, f"State: {self.state}")
 
 
 def _walk(root: Path) -> tuple[list[PackFile], list[str]]:
