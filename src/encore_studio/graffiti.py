@@ -29,8 +29,8 @@ from .transactions import (Operation, Plan, _existing_by_fold, _finish_plan,
 PREP_LABEL = (
     "Your graffiti shelves check your art and keep it on this PC. Nothing "
     "on a shelf shows up in game by itself. To use a design in game, make "
-    "it into graffiti for a stock slot under Mods; that needs an Encore "
-    "build with mod support, which has not been played on a Switch yet."
+    "it into graffiti for a stock slot on the Graffiti tab; that needs an "
+    "Encore build with mod support, which has not been played on a Switch yet."
 )
 SLOTS = ("ss", "s", "m", "l", "xl")
 SIGNATURE = b"\x89PNG\r\n\x1a\n"

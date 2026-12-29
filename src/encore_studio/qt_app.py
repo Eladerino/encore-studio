@@ -90,7 +90,8 @@ from .converter import (LOOP_UNTESTED_NOTE, MAX_JOINED_SECONDS,
 from .detection import checklist, detect_layout, target_words, unpack_note
 from .graffiti import (PREP_LABEL, SLOTS, GraffitiEntry, inspect_png,
                        list_graffiti_shelves, plan_graffiti_import)
-from .mods import (NO_GAME_NAMES, UNTESTED_NOTE, list_packs, make_graffiti,
+from .mods import (GRAFFITI_DIR, NO_GAME_NAMES, UNTESTED_NOTE, list_packs,
+                   make_graffiti,
                    make_song, pack_overlaps, pack_summary, plan_pack_off_card,
                    plan_pack_on_card, song_target, stock_graffiti, stock_songs,
                    clean_song_name, default_song_title, tape_unshown,
@@ -1045,11 +1046,11 @@ def panel(bg=PANEL, border=LINE):
 
 
 def _page_name(page):
-    """The tab name a page is shown under (the graffiti page is Mods,
-    and the target page is Folder: it holds an SD card or an install
-    folder, and calling it Card named only one of them)."""
-    return {"graffiti": "Mods", "card": "Folder"}.get(
-        page, str(page).title())
+    """The tab name a page is shown under (the target page is Folder:
+    it holds an SD card or an install folder, and calling it Card
+    named only one of them). Graffiti and Mods are separate tabs
+    since the Dec 28 split, so their keys title-case to their names."""
+    return {"card": "Folder"}.get(page, str(page).title())
 
 
 def section(title, right=None, right_widget=None):
@@ -2079,7 +2080,7 @@ class StudioWindow(QMainWindow):
         self.done_text = ""; self.error = ""
         self.jump = "All"; self.g_jump = "All"; self.preview = "Checker"
         self.shelf = "m"; self.sel_png = None; self.png_note = ""
-        self.mods_note = ""
+        self.mods_note = ""; self.graffiti_note = ""
         self.notice = ""  # a plain info line, shown once, cleared on go()
         self.convert_source = None; self.convert_name = ""
         self.convert_start = "0.0"; self.convert_end = ""
@@ -2166,7 +2167,7 @@ class StudioWindow(QMainWindow):
                 self.refusal = str(exc)
         # The footer keys, really bound: Tab moves (explicit order in
         # render), Enter selects (the button and row bases), Esc backs
-        # out, F1 opens help. Ctrl+1 to 4 jump between tabs, listed in
+        # out, F1 opens help. Ctrl+1 to 5 jump between tabs, listed in
         # About rather than crowding the footer.
         for keys, fn in (("F1", lambda: self.go("about")),
                          ("Escape", self._escape)):
@@ -2176,7 +2177,8 @@ class StudioWindow(QMainWindow):
             # shortcut Windows users reach for explicitly. closeEvent
             # still refuses mid-write, in words.
             QShortcut(QKeySequence("Alt+F4"), self, activated=self.close)
-        for i, page in enumerate(("card", "tracks", "graffiti", "backups"), 1):
+        for i, page in enumerate(("card", "tracks", "graffiti", "mods",
+                                  "backups"), 1):
             QShortcut(QKeySequence(f"Ctrl+{i}"), self,
                       activated=lambda pg=page: self.go(pg))
         self.render()
@@ -3267,6 +3269,7 @@ class StudioWindow(QMainWindow):
         w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
         active = {"card": "card", "tracks": "tracks", "convert": "tracks",
                   "convert_review": "tracks", "graffiti": "graffiti",
+                  "mods": "mods",
                   "join": "tracks",
                   "backups": "backups", "recovery": "backups",
                   "rename": "tracks",
@@ -3290,7 +3293,8 @@ class StudioWindow(QMainWindow):
             self._kick_tool_check()
         self._needs_attention = needs
         for key, text, mini in (("card", "Folder", None), ("tracks", "Tracks", None),
-                                ("graffiti", "Mods", "UNTESTED"),
+                                ("graffiti", "Graffiti", None),
+                                ("mods", "Mods", "UNTESTED"),
                                 ("backups", "Backups", None)):
             b.addWidget(TabBtn(text, active == key, mini,
                                att=needs and key == "backups",
@@ -3376,6 +3380,7 @@ class StudioWindow(QMainWindow):
                 "join": self._join,
                 "review": self._review, "working": self._working,
                 "done": self._done, "graffiti": self._graffiti,
+                "mods": self._mods,
                 "backups": self._backups, "recovery": self._recovery,
                 "rename": self._rename,
                 "about": self._about, "about_windows": self._about_windows,
@@ -5296,14 +5301,18 @@ class StudioWindow(QMainWindow):
         return f
 
     def _graffiti(self):
+        """The Graffiti tab (split from Mods, Dec 28): choose a design,
+        check it at its shelf size and preview, make it into graffiti,
+        and see the packs that made. Staging those packs lives on
+        Mods. The page reads in that order, one section per step."""
         sub = [self._jump(["All"] + [s.upper() for s in SLOTS], self.g_jump,
                           lambda i: (setattr(self, "g_jump", i), self.render())),
                ]
         holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
-        hb.addWidget(banner("y", "Mods are new and untested",
-                            UNTESTED_NOTE + " Your originals are never "
+        hb.addWidget(banner("y", "Graffiti is new and untested",
+                            UNTESTED_NOTE + " Your designs are never "
                             f"changed, and {self._tw.the} only changes "
-                            "behind Review."))
+                            "behind Review, from Mods."))
         sub.append(holder)
         tools = QWidget(); tb = hbox(tools, spacing=10); tb.setContentsMargins(0, 8, 0, 0)
         tb.addWidget(Btn("Import PNG…", icon="plus", on_click=self._import_png))
@@ -5319,15 +5328,6 @@ class StudioWindow(QMainWindow):
                                   on_click=lambda n=name: (setattr(self, "preview", n),
                                                            self.render()),
                                   focus_id=f"preview-on:{name}"))
-        rows = self._mods_rows() + [section("Graffiti shelves"), tools,
-                note("Shelves show relative size only, and you choose the "
-                     "shelf. Make graffiti turns a design into a pack for a "
-                     "stock slot at the canvas size the community graffiti "
-                     "tool documents for it, which hasn't been checked on a "
-                     "Switch yet. Studio doesn't show your design in a game "
-                     "scene.")]
-        if self.png_note:
-            rows.append(note(self.png_note, 13, DIM))
         if self.layout:
             shelves = [(sh.slot, sh.label, list(sh.entries), sh.note)
                        for sh in list_graffiti_shelves(self.layout)]
@@ -5355,6 +5355,17 @@ class StudioWindow(QMainWindow):
         total = sum(len(e) for _s, _l, e, _n in shelves)
         size = sum(x.size for _s, _l, e, _n in shelves for x in e)
         usable = sum(1 for _s, _l, e, _n in shelves for x in e if x.ok)
+        rows = [section("Choose a design"), tools,
+                note("Shelves show relative size only, and you choose the "
+                     "shelf. Make graffiti turns a design into a pack for a "
+                     "stock slot at the canvas size the community graffiti "
+                     "tool documents for it, which hasn't been checked on a "
+                     "Switch yet. Studio doesn't show your design in a game "
+                     "scene.")]
+        if self.png_note:
+            rows.append(note(self.png_note, 13, DIM))
+        if self.graffiti_note:
+            rows.append(note(self.graffiti_note, 13, DIM))
         for slot, label, files, shelf_note in shelves:
             if self.g_jump not in ("All", label):
                 continue
@@ -5395,6 +5406,24 @@ class StudioWindow(QMainWindow):
                 f"originals are never changed. A design reaches "
                 f"{self._tw.the} only once you make it into graffiti "
                 f"and put that pack {self._tw.on_low} under Mods."))
+        chosen = next((x for _s, _l, e, _n in shelves for x in e
+                       if str(x.path) == self.sel_png), None)
+        rows.append(section("Make it into graffiti"))
+        if chosen is not None and chosen.ok:
+            rows.append(note(
+                f"{chosen.name} is selected. Make graffiti asks which "
+                "stock slot it stands in for and writes the pack on "
+                "this PC; the design itself is never changed."))
+        elif chosen is not None:
+            rows.append(note(
+                f"{chosen.name} is selected, but it cannot be made: "
+                + chosen.reason + ". Pick a usable design above."))
+        else:
+            rows.append(note(
+                "Select a design above first. Make graffiti asks which "
+                "stock slot it stands in for; nothing is made until "
+                "you pick one."))
+        rows += self._made_pack_rows()
         send = Btn("Make graffiti…", "primary", icon="plus",
                    desc="Turns the selected design into graffiti for a stock "
                         "slot, in a pack on this PC. " + UNTESTED_NOTE,
@@ -5404,8 +5433,6 @@ class StudioWindow(QMainWindow):
                         f"{self._tw.the_cap} only changes when you put a "
                         "pack on it.",
                         send)
-        chosen = next((x for _s, _l, e, _n in shelves for x in e
-                       if str(x.path) == self.sel_png), None)
         # Only a design that is on a shelf now and usable can be made:
         # a selection left over from another card or library cannot.
         send.setEnabled(bool(self.layout and chosen is not None
@@ -5423,32 +5450,93 @@ class StudioWindow(QMainWindow):
             paras.append(PREP_LABEL)
             rail = help_rail(chosen.name, paras)
         else:
-            rail = help_rail("Mods", [
-                "<b>Make graffiti</b> turns a design into the game's "
-                "graffiti format for a stock slot you pick. <b>Replace a "
-                "song</b> converts your song to play in place of a stock "
-                "song. Both build a pack on this PC.",
-                f"<b>Put on card</b> copies a pack to the card's mods "
-                "folder behind Review, with backups and undo. <b>Take "
-                "off card</b> removes it, and the stock files come back."
-                if self._tw.short == "Card" else
-                f"<b>Put {self._tw.on_low}</b> copies a pack to "
-                f"{self._tw.the}'s mods folder behind Review, with "
-                f"backups and undo. <b>Take {self._tw.off}</b> removes "
-                "it, and the stock files come back.",
+            rail = help_rail("Graffiti", [
+                "<b>Shelves</b> hold your designs on this PC, one per "
+                "size they are made at. Your originals are kept exactly "
+                "as you imported them; Studio never edits them.",
+                "<b>Make graffiti</b> turns the selected design into "
+                "the game's graffiti format for a stock slot you pick, "
+                "as a pack on this PC. Staging that pack, taking it "
+                "off and undoing it all live on <b>Mods</b>.",
                 esc(UNTESTED_NOTE)])
         return sub, self._main(rows, bar), rail
 
+    def _made_pack_rows(self):
+        """The last Graffiti step: the graffiti packs already made on
+        this PC, read-only. It only answers "what have I made";
+        staging, taking off and undo live on Mods, so no buttons
+        come with the list."""
+        rows = [section("Made on this PC")]
+        if not self.layout:
+            rows.append(note("Choose your folder on Folder, and the "
+                             "packs you make appear here and under "
+                             "Mods.", 13, DIM))
+            return rows
+        state, value = self._scan_get("packs")
+        if state == "pending":
+            rows.append(note("Studio is checking the packs on this "
+                             "PC. The list appears here by itself when "
+                             "the check finishes.", 13, DIM))
+            return rows
+        if state == "error":
+            rows.append(note("Studio could not list packs: "
+                             + str(value), 13, DIM))
+            return rows
+        marker = "/".join(GRAFFITI_DIR).casefold() + "/"
+        made = [p for p in value
+                if any(f.rel.replace("\\", "/").casefold().startswith(marker)
+                       for f in (p.library_files or p.card_files))]
+        if not made:
+            rows.append(note("No graffiti packs yet. A pack you make "
+                             "appears here, and under Mods, where you "
+                             f"put it {self._tw.on_low}.", 13, DIM))
+            return rows
+        kinds = {"on": "ok", "off": "mute", "changed": "warn",
+                 "card_only": "info"}
+        for pack in made:
+            row = panel(PANEL, TBORD); rb = hbox(row, (12, 8, 12, 8), 10)
+            col = vbox(spacing=3)
+            col.addWidget(elide(pack.name, 14, W, 800))
+            col.addWidget(L(pack_summary(pack), 12, DIM2))
+            rb.addLayout(col, 1)
+            rb.addWidget(Chip(pack.state_text, kinds[pack.state]))
+            rows.append(row)
+        rows.append(note(f"Put a pack {self._tw.on_low}, or take it "
+                         f"{self._tw.off}, on the Mods tab.", 13, DIM))
+        return rows
+
+    def _mods(self):
+        """The Mods tab (split from Graffiti, Dec 28): the packs on
+        this PC and on the target, putting them on and taking them
+        off, and Replace a song. Graffiti packs are made on the
+        Graffiti tab."""
+        holder = QWidget(); hb = vbox(holder, (22, 10, 22, 0), 0)
+        hb.addWidget(banner("y", "Mods are new and untested",
+                            UNTESTED_NOTE + " Your originals are never "
+                            f"changed, and {self._tw.the} only changes "
+                            "behind Review."))
+        rail = help_rail("Mods", [
+            "<b>Replace a song</b> converts your song to play in place "
+            "of a stock song. Both it and graffiti, made on the "
+            "<b>Graffiti</b> tab, build a pack on this PC.",
+            f"<b>Put on card</b> copies a pack to the card's mods "
+            "folder behind Review, with backups and undo. <b>Take "
+            "off card</b> removes it, and the stock files come back."
+            if self._tw.short == "Card" else
+            f"<b>Put {self._tw.on_low}</b> copies a pack to "
+            f"{self._tw.the}'s mods folder behind Review, with "
+            f"backups and undo. <b>Take {self._tw.off}</b> removes "
+            "it, and the stock files come back.",
+            esc(UNTESTED_NOTE)])
+        return [holder], self._main(self._mods_rows()), rail
+
     def _mods_rows(self):
-        """The Mods half of the page: packs on this PC and on the card,
-        and the two ways to make one. Stock names come from the game
+        """The Mods page rows: packs on this PC and on the target,
+        and Replace a song, the pack made here. Graffiti packs are
+        made on the Graffiti tab. Stock names come from the game
         folder by name only."""
         rows = [section("Mod packs")]
         tools = QWidget(); tb = hbox(tools, spacing=10)
-        mk = Btn("Make graffiti…", icon="plus", on_click=self._make_graffiti,
-                 desc="Select a design on a shelf below first.")
-        mk.setEnabled(bool(self.layout and self.sel_png and not self.busy))
-        tb.addWidget(mk)
         ff_ok = self._ffmpeg_status().available
         song = Btn("Replace a song…", icon="plus", on_click=self._replace_song,
                    desc="Converts your song to stand in for a stock song."
@@ -5493,8 +5581,9 @@ class StudioWindow(QMainWindow):
         if not packs:
             rows.append(empty_box(
                 "No mod packs yet",
-                "Make graffiti from a design on a shelf, or replace a stock "
-                "song with your own. Packs are built on this PC first."))
+                "Replace a stock song with your own here, or make "
+                "graffiti from a design on the Graffiti tab. Packs are "
+                "built on this PC first."))
         kinds = {"on": "ok", "off": "mute", "changed": "warn", "card_only": "info"}
         for pack in packs:
             row = panel(PANEL, TBORD); rb = hbox(row, (12, 8, 12, 8), 10)
@@ -5529,10 +5618,10 @@ class StudioWindow(QMainWindow):
         return rows
 
     def _pack_on(self, name):
-        self._plan(lambda: plan_pack_on_card(self.layout, name), "graffiti")
+        self._plan(lambda: plan_pack_on_card(self.layout, name), "mods")
 
     def _pack_off(self, name):
-        self._plan(lambda: plan_pack_off_card(self.layout, name), "graffiti")
+        self._plan(lambda: plan_pack_off_card(self.layout, name), "mods")
 
     def _ask_replace(self, path, what):
         """Ask about replacing an existing pack entry, in words that
@@ -5566,7 +5655,7 @@ class StudioWindow(QMainWindow):
             return
         slots = stock_graffiti(self.layout)
         if not slots:
-            self.mods_note = NO_GAME_NAMES
+            self.graffiti_note = NO_GAME_NAMES
             return self.render()
         # label already carries the stem and canvas; a mismatched slot is
         # named here so the refusal is not a surprise after picking it.
@@ -5577,19 +5666,19 @@ class StudioWindow(QMainWindow):
             self, "Make graffiti", "Which stock graffiti should your design "
             "stand in for? (Cancel stops; nothing is made.)", labels, 0, False)
         if not ok:
-            self.mods_note = ("Make graffiti cancelled. No slot was "
-                              "picked and nothing was made.")
+            self.graffiti_note = ("Make graffiti cancelled. No slot was "
+                                  "picked and nothing was made.")
             return self.render()
         slot = slots[labels.index(picked)]
         overwrite = self._ask_replace(graffiti_target(self.layout, slot.stem), slot.stem)
         if overwrite == "another":
-            self.mods_note = ("Nothing was replaced. Pick a different "
-                              "design or slot and choose Make graffiti "
-                              "again.")
+            self.graffiti_note = ("Nothing was replaced. Pick a different "
+                                  "design or slot and choose Make graffiti "
+                                  "again.")
             return self.render()
         if overwrite is None:
-            self.mods_note = ("Make graffiti cancelled at the replace "
-                              "question. Nothing was made or replaced.")
+            self.graffiti_note = ("Make graffiti cancelled at the replace "
+                                  "question. Nothing was made or replaced.")
             return self.render()
         png = Path(self.sel_png)
 
@@ -5660,9 +5749,9 @@ class StudioWindow(QMainWindow):
                               f"your song pack on this PC. Put the pack "
                               f"{self._tw.on_low} under Mods. " + UNTESTED_NOTE)
             self.done_title = "SONG READY"; self.done_undo = False
-            self.plan_back = "graffiti"; self.go("done")
+            self.plan_back = "mods"; self.go("done")
 
-        self.plan_back = "graffiti"
+        self.plan_back = "mods"
         cancel = threading.Event()
         self._start_work(
             "Converting your song",
@@ -5670,7 +5759,7 @@ class StudioWindow(QMainWindow):
                                    progress_callback=emit, cancel_event=cancel,
                                    play_once=play_once,
                                    title=title, artist=artist),
-            on_ok, "graffiti", ["Song", "Working", "Done"],
+            on_ok, "mods", ["Song", "Working", "Done"],
             warn_title=self._tw.not_touched_title,
             warn="Conversion writes a checked scratch file beside the target "
                  "in your library, then keeps it. Your song is never changed.",
@@ -6486,8 +6575,9 @@ class StudioWindow(QMainWindow):
              "Card and PC space are checked separately, at the plan and "
              "again the moment you press the yellow button."),
             ("How do I get my graffiti or songs into the game?",
-             "Mods makes a pack on this PC: graffiti from a shelf PNG for "
-             "a stock slot, or your song in place of a stock song. Put on "
+             "Graffiti makes a pack on this PC from a shelf PNG, for a "
+             "stock slot. Mods makes a song pack the same way, your song "
+             "in place of a stock song, and stages every pack: Put on "
              "card copies the pack to the card's mods folder behind Review, "
              "with backups and undo, and Take off card removes it. "
              + UNTESTED_NOTE + " Studio lists stock names from your game "
@@ -6500,8 +6590,8 @@ class StudioWindow(QMainWindow):
             ("Can I use the keyboard?",
              "Tab and Shift+Tab move in visual order, Enter or Space "
              "selects, Up and Down move within a list of rows or designs, "
-             "Esc backs out, F1 opens this help, and Ctrl+1 to Ctrl+4 jump "
-             "between Folder, Tracks, Mods and Backups. The focus ring is "
+             "Esc backs out, F1 opens this help, and Ctrl+1 to Ctrl+5 jump "
+             "between Folder, Tracks, Graffiti, Mods and Backups. The focus ring is "
              "rectangular even where the paint is slanted; selection is the "
              "yellow bar. While a write is running, navigation waits."),
             ("Is my library synced or backed up?",

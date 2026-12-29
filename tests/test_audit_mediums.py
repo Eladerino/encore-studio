@@ -270,8 +270,9 @@ class MediumQtTests(unittest.TestCase):
                 mock.patch.object(qa.QInputDialog, "getItem",
                                   return_value=("", False)):
             win._make_graffiti()
-        self.assertIn("cancelled", win.mods_note)
-        self.assertIn("nothing was made", win.mods_note.lower())
+        self.assertIn("cancelled", win.graffiti_note)
+        self.assertIn("nothing was made", win.graffiti_note.lower())
+        self.assertEqual(win.mods_note, "")
 
     # M6 ------------------------------------------------------------
     def test_troubleshooting_claims_are_corrected(self):
