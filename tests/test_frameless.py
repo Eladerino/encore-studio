@@ -303,6 +303,34 @@ class CornerNotchTests(unittest.TestCase):
         finally:
             win.close()
 
+    def test_ground_paints_no_halftone_dots(self):
+        from encore_studio import qt_app as qa
+        from PySide6.QtGui import QColor
+        if qa.HC:
+            self.skipTest("high contrast is on in this process")
+        ground = qa.Ground()
+        try:
+            ground.resize(260, 260); ground.show()
+            self.app.processEvents()
+            img = ground.grab().toImage()
+            # The old halftone loop drew a #25262f ellipse centred on
+            # (6 + 13k, 6 + 13m), radius 1.5: at a centre the pixel
+            # read the halftone colour exactly. Brandon asked for the
+            # dots gone (Dec 28, 2026), like the dotted focus rect:
+            # a former centre now reads the plain gradient, the same
+            # as the ground a few pixels away from any centre.
+            for x, y in ((6, 6), (19, 19), (32, 6), (6, 32)):
+                self.assertNotEqual(QColor(img.pixel(x, y)),
+                                    QColor("#25262f"))
+            centre = QColor(img.pixel(6, 6))
+            beside = QColor(img.pixel(12, 12))
+            for got, near in ((centre.red(), beside.red()),
+                              (centre.green(), beside.green()),
+                              (centre.blue(), beside.blue())):
+                self.assertLessEqual(abs(got - near), 3)
+        finally:
+            ground.close()
+
     def test_high_contrast_footer_paints_its_full_rect(self):
         from encore_studio import qt_app as qa
         from PySide6.QtCore import QPoint
