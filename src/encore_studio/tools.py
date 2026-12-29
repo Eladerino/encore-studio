@@ -129,6 +129,17 @@ def load_pins(pins_path: Path | None = None) -> dict:
             raise Refusal(f"Studio's download list entry for "
                           f"{_LABELS[name]} is not an https address, "
                           "so it will not be used.", code="pins")
+        extras = entry.get("also_extract", [])
+        if not isinstance(extras, list) or \
+                any(not isinstance(m, str) or not m
+                    or _member_problem(m) is not None
+                    or m in (entry["exe"], entry["licence_file"])
+                    for m in extras) or \
+                len(set(extras)) != len(extras):
+            raise Refusal(f"Studio's download list entry for "
+                          f"{_LABELS[name]} has an unusable extra "
+                          "files list, so it cannot download it.",
+                          code="pins")
         pins[name] = entry
     return pins
 
@@ -480,10 +491,14 @@ def install(name: str, progress=None, cancel=None, opener=None,
             settings_file: Path | None = None) -> InstallResult:
     """Download, verify and install one pinned tool (plan section 4).
 
-    Hash checked before the zip is opened; only the pinned exe and
-    licence members are extracted; the extracted exe is probed; only
-    then is the version folder swapped in and recorded. Any failure
-    deletes the partial work and keeps nothing."""
+    Hash checked before the zip is opened; only the members the pin
+    names are extracted: the exe, the licence file, and the pin's
+    also_extract list (the library files the exe needs beside it to
+    start at all: vgmstream-cli ships as an exe plus DLLs, and an exe
+    extracted without them cannot run, so its probe can never pass).
+    The extracted exe is probed; only then is the version folder
+    swapped in and recorded. Any failure deletes the partial work
+    and keeps nothing."""
     label = _LABELS[name]
     pin = (pins if pins is not None else load_pins())[name]
     base = Path(root) if root is not None else _settings.tools_root()
@@ -512,7 +527,9 @@ def install(name: str, progress=None, cancel=None, opener=None,
                                       f"{problem}, so Studio deleted "
                                       "it and won't use it.",
                                       code="zip_member")
-                for wanted in (pin["exe"], pin["licence_file"]):
+                wanted_members = (pin["exe"], pin["licence_file"],
+                                  *pin.get("also_extract", []))
+                for wanted in wanted_members:
                     if wanted not in names:
                         raise Refusal("The downloaded zip does not "
                                       f"hold the {label} file Studio "
