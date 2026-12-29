@@ -1227,11 +1227,6 @@ class Ground(QWidget):
         p.setBrush(grad(0, 0, self.width(), self.height(),
                         QColor("#1a1b23"), QColor("#0b0b10")))
         p.drawRect(self.rect())
-        p.setBrush(QColor("#25262f"))  # halftone, margin only (frame covers rest)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for y in range(6, self.height(), 13):
-            for x in range(6, self.width(), 13):
-                p.drawEllipse(QPointF(x, y), 1.5, 1.5)
 
 
 FRAME_CUT = 22  # the board's frame cut: a 22px leg off the top-right
