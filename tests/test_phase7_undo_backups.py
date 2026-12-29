@@ -161,11 +161,11 @@ class UndoRecovery(Base):
         real = tx._just_before_mutation
         calls = {"n": 0}
 
-        def flaky(target, expected):
+        def flaky(layout, target, expected):
             calls["n"] += 1
             if calls["n"] == 2:
                 raise DriftRefusal("synthetic pass-2 stop")
-            return real(target, expected)
+            return real(layout, target, expected)
 
         with mock.patch.object(tx, "_just_before_mutation",
                                side_effect=flaky):
@@ -216,11 +216,11 @@ class UndoRecovery(Base):
         real = tx._just_before_mutation
         calls = {"n": 0}
 
-        def flaky(target, expected):
+        def flaky(layout, target, expected):
             calls["n"] += 1
             if calls["n"] == 2:
                 raise DriftRefusal("synthetic pass-2 stop")
-            return real(target, expected)
+            return real(layout, target, expected)
 
         with mock.patch.object(tx, "_just_before_mutation",
                                side_effect=flaky):

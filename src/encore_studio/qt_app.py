@@ -112,8 +112,8 @@ from .transactions import (apply_missing_folder_repair, apply_plan,
                            plan_remove_library_tracks, plan_rename_track,
                            plan_track_changes, plan_undo_last, titles_scan,
                            prepare_zip_track_import, recovery_options,
-                           save_backup_status, source_problem,
-                           transaction_history)
+                           save_backup_status, set_aside_orphaned_journal,
+                           source_problem, transaction_history)
 from . import __version__
 
 # ------------------------------------------------------------------ tokens
@@ -2786,6 +2786,77 @@ class StudioWindow(QMainWindow):
 
     # ------------------------------------------------------------- shell
     def render(self):
+        """Paint the current page, and never raise doing it.
+
+        A page builder that raises used to trap the whole window:
+        go() had already flipped the page, render() died before
+        setCentralWidget, the old page stayed on screen, and the
+        packaged excepthook scheduled the same failing render
+        forever (Dec 28, 2026 full review, Blocker 2). Now a builder
+        failure substitutes a plain error page built from primitives
+        (see _page_failure), and any other failure in the paint is
+        caught here: one guarded retry on the static error page,
+        then whatever is on screen stays. render() returning without
+        raising is also what breaks the excepthook cycle: its one
+        scheduled re-render now lands on the error page instead of
+        raising back into the hook."""
+        try:
+            self._render_inner()
+        except Exception as exc:
+            _log_line(f"render failed: {type(exc).__name__}: {exc}")
+            self._render_faults = getattr(self, "_render_faults", 0) + 1
+            if self._render_faults <= 1:
+                try:
+                    self._render_error_page(exc)
+                except Exception:
+                    pass  # leave the previous page; never raise
+            return
+        self._render_faults = 0
+        self._hook_strikes = 0
+
+    def _page_failure(self, exc):
+        """The substitute page when a page builder raises. Built
+        only from primitives that cannot raise (labels, notes, a
+        section heading): it reads no layout, no snapshot and no
+        filesystem, so it cannot fail the way the builder did. The
+        shell around it (header, tabs, footer) still paints, so
+        every tab stays reachable."""
+        self.error = (f"Studio could not draw that screen "
+                      f"({type(exc).__name__}). Nothing was written "
+                      "by drawing it. Choose the folder again on the "
+                      "Folder tab, or restart Studio.")
+        main = self._main([
+            section("That screen could not be drawn"),
+            L("Something in that page failed while Studio was "
+              "drawing it, so you are seeing this plain page "
+              "instead. The failure is written in Studio's log.",
+              13.5, DIM, wrap=True),
+            note("Your files were not changed by a screen that "
+                 "failed to draw. Switch tabs freely; if the same "
+                 "page fails again, restart Studio and choose the "
+                 "folder again.")])
+        return [], main, None
+
+    def _render_error_page(self, exc):
+        """The static last-resort page, painted directly when even
+        the guarded render failed once. Primitives only, and the
+        caller swallows any failure here too: a window that cannot
+        paint this keeps its previous page rather than dying."""
+        ground = Ground()
+        ground.setProperty("frame_surface", True)
+        gb = vbox(ground, (16, 14, 16, 14), 0)
+        frame = Frame(); gb.addWidget(frame)
+        b = vbox(frame, (22, 18, 22, 18), 10)
+        b.addWidget(L("Studio stopped there", 20, W, 800))
+        b.addWidget(L(
+            f"Something went wrong while Studio was drawing the "
+            f"window ({type(exc).__name__}: {exc}). Nothing more "
+            "was done. Restart Studio; if the folder was removed "
+            "or changed, choose it again.", 13.5, DIM, wrap=True))
+        b.addStretch(1)
+        self.setCentralWidget(ground)
+
+    def _render_inner(self):
         self._bucket = self._bucket_now()
         focused = QApplication.focusWidget()
         focus_id = focused.property("focus_id") if focused else None
@@ -2806,7 +2877,15 @@ class StudioWindow(QMainWindow):
         rule = QWidget(); rb = vbox(rule, (22, 2, 22, 0), 0); rb.addWidget(DripRule())
         b.addWidget(rule)
         b.addWidget(self._tabs())
-        sub, main, rail = self._page()
+        try:
+            sub, main, rail = self._page()
+        except Exception as exc:
+            # A builder failure must not reach setCentralWidget's
+            # caller as a raise with the old page still up (Blocker
+            # 2): substitute the primitive error page and let the
+            # shell finish painting around it.
+            _log_line(f"page builder failed: {type(exc).__name__}: {exc}")
+            sub, main, rail = self._page_failure(exc)
         for w in sub:
             b.addWidget(w)
         if self.error:
@@ -3221,6 +3300,7 @@ class StudioWindow(QMainWindow):
                     ("tracks", lambda: list_tracks(layout)),
                     ("titles", lambda: titles_scan(layout)),
                     ("packs", lambda: list_packs(layout)),
+                    ("shelves", lambda: list_graffiti_shelves(layout)),
                     ("overlaps", lambda: pack_overlaps(layout)),
                     ("history", history_scan)):
                 try:
@@ -3566,7 +3646,8 @@ class StudioWindow(QMainWindow):
                       name=titles.get(line.id, line.title),
                       desc=f"{line.status}. {line.detail}")
             chip = {"pass": Chip("Found", "ok"), "warning": Chip("Unknown", "warn"),
-                    "fail": Chip("Not found", "bad")}[line.status]
+                    "fail": Chip("Not found", "bad")}.get(
+                        line.status, Chip("Unknown", "warn"))
             chip.setFixedWidth(104); row.box.addWidget(chip)
             col = vbox(spacing=1)
             col.addWidget(L(titles.get(line.id, line.title), 14,
@@ -3612,14 +3693,18 @@ class StudioWindow(QMainWindow):
             chip = {"matched": Chip("Matches", "ok"),
                     "differences": Chip("Unknown", "warn"),
                     "missing": Chip("Unknown", "warn"),
-                    "invalid": Chip("Can't read", "bad")}[summary.state]
+                    "invalid": Chip("Can't read", "bad")}.get(
+                        summary.state, Chip("Unknown", "warn"))
             head = QWidget(); hb = hbox(head, spacing=12)
             hb.addWidget(chip)
             col = vbox(spacing=2)
             title = {"matched": "Every listed file matches its package",
                      "differences": "Some files differ from the package list",
                      "missing": "No package list to check against",
-                     "invalid": "The package list can't be believed"}[summary.state]
+                     "invalid": "The package list can't be believed"}.get(
+                         summary.state,
+                         "The package list is in a state Studio does "
+                         "not recognise")
             col.addWidget(L(title + (f"  ·  {summary.version}"
                                      if summary.version else ""),
                             14, W, 700, wrap=True))
@@ -3789,7 +3874,9 @@ class StudioWindow(QMainWindow):
                                     "mute", "card"),
                      "disabled": Chip("Only on this PC", "mute", "pc"),
                      "unmanaged": Chip("Not from this PC", "pink", "info"),
-                     "drift": Chip(f"{_wn} + PC differ", "warn", "card")}[entry.state]
+                     "drift": Chip(f"{_wn} + PC differ", "warn", "card")}.get(
+                         entry.state,
+                         Chip(f"State: {entry.state}", "warn", "info"))
             row.box.addWidget(where)
             s = L(human_bytes(entry.size), 13, INK if sel else DIM2,
                   700 if sel else 500, align=Qt.AlignmentFlag.AlignRight)
@@ -4198,7 +4285,12 @@ class StudioWindow(QMainWindow):
                  "unmanaged": f"{self._tw.on_cap} only: it stays "
                               f"{self._tw.only_adj}.",
                  "drift": f"{self._tw.changed_cap}: the core will refuse "
-                          "until the two copies are sorted out by hand."}[entry.state]
+                          "until the two copies are sorted out by hand."}.get(
+                              entry.state,
+                              "Studio does not recognise this track's "
+                              f"state ({entry.state}), so it will not "
+                              "guess what a rename would move. The core "
+                              "checks the track again at Review.")
         rows = [section("Rename a track"),
                 L(entry.name, 14.5, W, 700, wrap=True),
                 L(where + " New copies are written and checked first, then "
@@ -5370,9 +5462,23 @@ class StudioWindow(QMainWindow):
                                   on_click=lambda n=name: (setattr(self, "preview", n),
                                                            self.render()),
                                   focus_id=f"preview-on:{name}"))
+        shelves_ready = True
+        shelves_problem = None
         if self.layout:
-            shelves = [(sh.slot, sh.label, list(sh.entries), sh.note)
-                       for sh in list_graffiti_shelves(self.layout)]
+            # The shelves ride the scan snapshot like every other
+            # per-layout read (Dec 28, 2026 review, S10): the builder
+            # used to list and stat the library itself on the GUI
+            # thread on every render, and a design deleted mid-read
+            # raised straight out of the page.
+            _sstate, _svalue = self._scan_get("shelves")
+            if _sstate == "ready":
+                shelves = [(sh.slot, sh.label, list(sh.entries), sh.note)
+                           for sh in _svalue]
+            else:
+                shelves = []
+                shelves_ready = False
+                if _sstate == "error":
+                    shelves_problem = _svalue
         else:
             # No folder chosen: the core shelf reader needs a Layout, so
             # this lists the same PC library plainly and writes nothing.
@@ -5390,8 +5496,17 @@ class StudioWindow(QMainWindow):
                                 "core shelf check"))
                         else:
                             r = inspect_png(path)
+                            try:
+                                size = path.stat().st_size
+                            except OSError:
+                                found.append(GraffitiEntry(
+                                    path.name, path, 0, False,
+                                    "the file went away while Studio "
+                                    "was reading the shelf; check "
+                                    "again"))
+                                continue
                             found.append(GraffitiEntry(
-                                path.name, path, path.stat().st_size, r.ok,
+                                path.name, path, size, r.ok,
                                 r.reason, r.info))
                 shelves.append((slot, slot.upper(), found, ""))
         total = sum(len(e) for _s, _l, e, _n in shelves)
@@ -5404,6 +5519,18 @@ class StudioWindow(QMainWindow):
                      "tool documents for it, which hasn't been checked on a "
                      "Switch yet. Studio doesn't show your design in a game "
                      "scene.")]
+        if not shelves_ready:
+            if shelves_problem is not None:
+                rows.append(banner(
+                    "red", "Studio could not read the shelves",
+                    "The designs on this PC could not be listed: "
+                    + str(shelves_problem) + ". Nothing was changed. "
+                    "Press Check again on the Folder tab to retry."))
+            else:
+                rows.append(note(
+                    "Studio is reading the shelves in the background. "
+                    "The designs appear here by themselves when the "
+                    "check finishes. Nothing has been changed.", 13, DIM))
         if self.png_note:
             rows.append(note(self.png_note, 13, DIM))
         if self.graffiti_note:
@@ -5441,7 +5568,7 @@ class StudioWindow(QMainWindow):
             rows.append(note(shelves[0][3] + " Individual PNGs only: no pack "
                              "import or export, and stray files are shown "
                              "with their reason, never hidden or removed."))
-        if total == 0:
+        if total == 0 and shelves_ready:
             rows.append(empty_box(
                 "No designs yet",
                 "Import PNG pictures and choose a shelf for each. Your "
@@ -5541,7 +5668,7 @@ class StudioWindow(QMainWindow):
             col.addWidget(elide(pack.name, 14, W, 800))
             col.addWidget(L(pack_summary(pack), 12, DIM2))
             rb.addLayout(col, 1)
-            rb.addWidget(Chip(pack.state_text, kinds[pack.state]))
+            rb.addWidget(Chip(pack.state_text, kinds.get(pack.state, "warn")))
             rows.append(row)
         rows.append(note(f"Put a pack {self._tw.on_low}, or take it "
                          f"{self._tw.off}, on the Mods tab.", 13, DIM))
@@ -5635,7 +5762,7 @@ class StudioWindow(QMainWindow):
             for problem in pack.problems[:3]:
                 col.addWidget(L(problem, 11.5, DIM2, wrap=True))
             rb.addLayout(col, 1)
-            rb.addWidget(Chip(pack.state_text, kinds[pack.state]))
+            rb.addWidget(Chip(pack.state_text, kinds.get(pack.state, "warn")))
             if pack.library is not None and pack.state != "on":
                 put = Btn(f"Put {self._tw.on_low}", on_click=lambda n=pack.name: self._pack_on(n),
                           desc=f"Copies {pack.name} {self._tw.to} behind Review.")
@@ -6020,10 +6147,25 @@ class StudioWindow(QMainWindow):
                          f"{self._tw.the} and the library are untouched, "
                          "and nothing is set aside or deleted.",
                     on_click=lambda t=txid: self._copy_evidence(t)))
-            rows.append(note("There is no set-aside that moves originals, no "
-                             "pruning, and no automatic finish or rollback. "
-                             "If a recovery stops part way it can resume in "
-                             "the same direction, never switch."))
+            set_aside = options.get("set_aside") or {}
+            if set_aside.get("available"):
+                rows.append(Btn(
+                    "Set this record aside…", icon="copy", small=True,
+                    focus_id=f"btn:set-aside:{txid}",
+                    desc="Only for a record Studio can prove never "
+                         "started: its journal was never created, or "
+                         "holds only its first line, and nothing was "
+                         "staged or backed up. The record's own "
+                         "bookkeeping moves into a set-aside folder "
+                         "on this PC, with a note; no target file, "
+                         "save or other record changes.",
+                    on_click=lambda t=txid: self._set_aside(t)))
+            rows.append(note("The only set-aside is the one above, for a "
+                             "record that never started; it moves no "
+                             "originals. There is no pruning, and no "
+                             "automatic finish or rollback. If a recovery "
+                             "stops part way it can resume in the same "
+                             "direction, never switch."))
         return rows
 
     def _backups(self):
@@ -6313,6 +6455,30 @@ class StudioWindow(QMainWindow):
                          warn_title=self._tw.not_touched_title,
                          warn="Only the journal bytes and their assessment "
                               "are copied, into a new folder on this PC.")
+
+    def _set_aside(self, txid):
+        layout = self.layout
+
+        def on_ok(dest):
+            self.done_text = (f"The record was set aside to {dest}. It "
+                              "named a change that never started, so no "
+                              f"target file, save or other record changed, "
+                              "and Studio can write again. The set-aside "
+                              "folder stays on this PC; nothing was "
+                              "deleted.")
+            self.done_title = "SET ASIDE"; self.done_undo = False
+            self.plan_back = "backups"; self.go("done")
+
+        self.plan_back = "backups"
+        self._start_work("Setting the record aside",
+                         lambda _emit: set_aside_orphaned_journal(
+                             layout, txid),
+                         on_ok, "backups",
+                         ["Choose", "Review", "Working", "Done"],
+                         warn_title=self._tw.not_touched_title,
+                         warn="Only the record's own bookkeeping moves, "
+                              "into a set-aside folder on this PC, after "
+                              "Studio proves the change never started.")
 
 
     # ------------------------------------------------------------- about
@@ -6751,7 +6917,22 @@ def _install_excepthook(window):
             window.error = (f"Something went wrong: {value or etype.__name__}. "
                             "Nothing more was done. If the folder was "
                             "removed or changed, choose it again.")
-            QTimer.singleShot(0, window.render)
+            # One guarded retry at most (Dec 28, 2026 full review,
+            # Blocker 2): render() no longer raises, so a scheduled
+            # re-render lands on the error page; but if errors keep
+            # arriving with no successful render between them, stop
+            # scheduling and paint the static error page directly
+            # instead of feeding the same failure back forever. A
+            # successful render resets the strike count.
+            strikes = getattr(window, "_hook_strikes", 0) + 1
+            window._hook_strikes = strikes
+            if strikes > 1:
+                try:
+                    window._render_error_page(value)
+                except Exception:
+                    pass  # even the static page failed; stay alive
+            else:
+                QTimer.singleShot(0, window.render)
         except RuntimeError:
             pass  # the window is already gone
 

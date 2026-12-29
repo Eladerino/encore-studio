@@ -1105,7 +1105,7 @@ def plan_rename_track(layout: Layout, name: str, new_name: str,
 
 # ---------------------------------------------------------------- journal
 
-def card_fingerprint(layout: Layout) -> dict:
+def card_fingerprint(layout: Layout) -> dict | None:
     """Portable card identity from non-game metadata only.
 
     Directory inode or file index (not device or drive letter, which
@@ -1118,14 +1118,29 @@ def card_fingerprint(layout: Layout) -> dict:
     or a folder copy is a different card here, and a clone that
     preserves every value would still look the same. It catches the
     ordinary wrong-card case on the systems tested, no more.
+
+    A degenerate inode set is no fingerprint at all: when the
+    filesystem reports inode 0 for all three folders (a documented
+    FAT/exFAT behaviour, on the very filesystems cards use), the
+    fingerprint would collapse to the volume size alone and two
+    different cards of the same size would compare identical, so
+    the wrong-card guard would fail OPEN (Dec 28, 2026 full review,
+    S5). Returning None here fails closed, exactly like a card that
+    cannot be stat-ed: no change is planned or applied against an
+    identity Studio cannot tell apart from any other same-size card.
     """
     def ident(path: Path) -> list:
         st = path.stat()
         return st.st_ino
+    root = ident(layout.sd_root)
+    switch = ident(layout.switch_dir)
+    encore = ident(layout.game_dir)
+    if root == switch == encore == 0:
+        return None
     return {"version": 1,
-            "root": ident(layout.sd_root),
-            "switch": ident(layout.switch_dir),
-            "encore": ident(layout.game_dir),
+            "root": root,
+            "switch": switch,
+            "encore": encore,
             "volume_bytes": shutil.disk_usage(layout.switch_dir).total}
 
 
@@ -1234,8 +1249,14 @@ def _index_path(layout: Layout) -> Path:
 
 
 def _register_journal(layout: Layout, txid: str) -> None:
-    """Record the id before the journal exists, so a missing journal
-    where one is expected fails closed instead of looking clean."""
+    """Record the id in the index. The journal file is created
+    first (Dec 28, 2026 full review, S3): a crash between the two
+    steps leaves one of two orphan shapes — an index entry whose
+    journal was never created (older Studio order), or a journal
+    holding only its begin record that the index never learned —
+    and both fail closed in _journal_states until a person sets
+    the orphan aside with set_aside_orphaned_journal, which is
+    the in-app remedy. Neither shape is ever silently cleaned up."""
     path = _index_path(layout)
     ids = []
     if path.is_file():
@@ -1248,6 +1269,144 @@ def _register_journal(layout: Layout, txid: str) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _unregister_journal(layout: Layout, txid: str) -> None:
+    """Remove one id from the index, with the same checksummed
+    atomic rewrite _register_journal uses. Only the set-aside calls
+    this, after proving the id names a change that never started."""
+    path = _index_path(layout)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (data.get("format") != 1 or not isinstance(data.get("ids"), list)
+            or data.get("checksum") != _checksum(data)):
+        raise Refusal("The journal index is damaged, so Studio will "
+                      "not rewrite it. Nothing was changed.",
+                      code="damaged_journal")
+    out = {"format": 1, "ids": [i for i in data["ids"] if i != txid]}
+    out["checksum"] = _checksum(out)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(out, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _set_aside_problem(layout: Layout, txid: str) -> str | None:
+    """Why the orphaned-record set-aside is not offered for txid, or
+    None when it is (Dec 28, 2026 full review, S3).
+
+    The set-aside exists for exactly the two shapes a crash at
+    journal creation can leave, and only when the change they name
+    provably never started — nothing staged, nothing backed up:
+
+    A. the id is in the index but its journal file was never
+       created (the pre-fix register-before-create window), or
+    B. the journal file exists holding only its begin record, but
+       the id never reached the index (the create-before-register
+       window).
+
+    Anything else — a journal with records beyond begin, backup
+    copies on disk, a damaged index — is a change that may have
+    started, and stays a person's hand work, not a button."""
+    if (not txid or "/" in txid or chr(92) in txid or txid in (".", "..")
+            or any(ord(c) < 32 for c in txid)):
+        return "That is not a journal id."
+    index = _index_path(layout)
+    ids = None
+    if index.is_file():
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+            if (data.get("format") != 1
+                    or not isinstance(data.get("ids"), list)
+                    or data.get("checksum") != _checksum(data)):
+                return ("The journal index is damaged, so Studio "
+                        "will not rewrite it.")
+            ids = data["ids"]
+        except (OSError, ValueError, AttributeError):
+            return "The journal index cannot be read."
+    journal = _journal_dir(layout) / f"{txid}.jsonl"
+    if journal.is_symlink():
+        return "That journal is a link, so Studio will not move it."
+    backups = layout.library_dir / "backups" / txid
+    staged_anything = (backups.is_dir()
+                       and any(p.is_file() for p in backups.rglob("*")))
+    if ids is not None and txid in ids:
+        if journal.is_file():
+            return ("That change has its journal, so it is not an "
+                    "orphaned record. Finish it, put it back, or "
+                    "copy it as evidence instead.")
+        if staged_anything:
+            return ("Copies from that change are still in the PC "
+                    "backups, so it may have started; Studio will "
+                    "not set it aside.")
+        return None
+    if journal.is_file():
+        if staged_anything:
+            return ("Copies from that change are still in the PC "
+                    "backups, so it may have started; Studio will "
+                    "not set it aside.")
+        try:
+            records = _read_journal(journal)
+        except _Damaged:
+            return ("That journal cannot be read, so Studio will "
+                    "not move it.")
+        if len(records) != 1 or records[0].get("event") != "begin":
+            return ("That journal holds more than its first record, "
+                    "so the change it names may have started; Studio "
+                    "will not set it aside.")
+        return None
+    return "There is no orphaned record with that id."
+
+
+def set_aside_orphaned_journal(layout: Layout, txid: str) -> Path:
+    """Set aside one orphaned journal record, at the user's choice,
+    so a crash at journal creation can never again write-lock the
+    app with only a hand-edit of journal-index.json as the exit
+    (Dec 28, 2026 full review, S3).
+
+    For shape A the id leaves the index; for shape B the begin-only
+    journal file moves into the set-aside folder. Either way a note
+    in the set-aside folder says what was set aside and why, the
+    checks are repeated under the writer lock, and nothing else —
+    no target, no save, no other journal — is touched. The record
+    is quarantined, never silently dropped: the folder stays in
+    the PC library under journal-set-asides."""
+    problem = _set_aside_problem(layout, txid)
+    if problem:
+        raise Refusal(problem + " Nothing was changed.",
+                      code="not_orphaned")
+    with _writer_lock(layout):
+        problem = _set_aside_problem(layout, txid)
+        if problem:
+            raise Refusal(problem + " Nothing was changed.",
+                          code="not_orphaned")
+        journal = _journal_dir(layout) / f"{txid}.jsonl"
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        dest = (layout.library_dir / "journal-set-asides" /
+                f"{txid}-{stamp}-{uuid.uuid4().hex[:8]}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.mkdir()  # exclusive: a race refuses, never clobbers
+        moved = journal.is_file()
+        note = {"id": txid, "set_aside_utc": stamp,
+                "shape": ("journal_without_index" if moved
+                          else "index_without_journal"),
+                "journal_moved": journal.name if moved else None,
+                "note": ("Set aside by the user's choice from the "
+                         "Backups tab. Studio proved this record "
+                         "names a change that never started (nothing "
+                         "staged, nothing backed up) before moving "
+                         "its bookkeeping here. No target file, save "
+                         "or other journal was changed.")}
+        with open(dest / "note.json", "x", encoding="utf-8") as fh:
+            fh.write(json.dumps(note, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if moved:
+            os.replace(journal, dest / journal.name)
+        else:
+            _unregister_journal(layout, txid)
+        return dest
 
 
 class _Damaged(Exception):
@@ -1547,9 +1706,60 @@ def _folded_siblings(target: Path) -> list[Path]:
     return [e for e in target.parent.iterdir() if conflict_key(e.name) == key]
 
 
-def _just_before_mutation(target: Path, expected: str | None) -> None:
+def _verify_containment_now(layout: Layout, target: Path) -> None:
+    """Re-prove containment at the last moment, on the mutation path
+    itself (Dec 28, 2026 full review, Blocker 1).
+
+    Every symlink and allowed-root check used to run in
+    _check_plan_drift, before staging; staging (copying and hashing
+    every staged file and backup, plus the save copy) is a long
+    window in which another program can replace a target's parent
+    folder with a link into the save folder, and the mutation then
+    wrote through it into a path the dry run never named. So the
+    proof is repeated here, immediately before each mutation, for
+    every caller (apply, undo, recovery): the target must still sit
+    under one of the allowed roots by its plain path, no folder on
+    the way down from that root may be a link, and the target itself
+    may not be a link. Refusals are drift: the world no longer
+    matches what was previewed and checked."""
+    root, rel = None, None
+    for candidate in _allowed_roots(layout):
+        try:
+            rel = Path(target).relative_to(candidate)
+        except ValueError:
+            continue
+        root = candidate
+        break
+    if root is None:
+        raise DriftRefusal(
+            f"{target.name} is no longer inside a folder Studio is "
+            "allowed to change, so Studio stopped rather than write "
+            "outside the folders the preview named.")
+    node = root
+    if node.is_symlink():
+        raise DriftRefusal(
+            f"The folder holding {target.name} was replaced by a "
+            "link while the change was being staged, so Studio "
+            "stopped rather than write through it.")
+    for part in rel.parts[:-1]:
+        node = node / part
+        if node.is_symlink():
+            raise DriftRefusal(
+                f"The folder holding {target.name} was replaced by "
+                "a link while the change was being staged, so Studio "
+                "stopped rather than write through it.")
+    if target.is_symlink():
+        raise DriftRefusal(
+            f"{target.name} became a link while the change was "
+            "being staged, so Studio stopped rather than write "
+            "through it.")
+
+
+def _just_before_mutation(layout: Layout, target: Path,
+                          expected: str | None) -> None:
     """Last-moment recheck. It narrows the race to the mutation itself;
     no portable check can make it zero against another program."""
+    _verify_containment_now(layout, target)
     siblings = _folded_siblings(target)
     if expected is None:
         if siblings:
@@ -1565,13 +1775,13 @@ def _just_before_mutation(target: Path, expected: str | None) -> None:
             "stopped rather than destroy the newer contents.")
 
 
-def _commit_add(staged: Path, target: Path) -> None:
+def _commit_add(layout: Layout, staged: Path, target: Path) -> None:
     """No-replace commit. Windows rename refuses an existing target;
     POSIX hard link does the same atomically. Where links are refused
     (some card filesystems), an exclusive-create copy is the portable
     fallback: it cannot clobber, but a crash can leave a partial file,
     which recovery must treat as contradictory, not as done."""
-    _just_before_mutation(target, None)
+    _just_before_mutation(layout, target, None)
     try:
         if sys.platform.startswith("win"):
             os.rename(staged, target)
@@ -1974,12 +2184,12 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
     ops = [_serialize_op(layout, op, i, txid)
            for i, op in enumerate(plan.operations)]
     journal = _journal_dir(layout) / f"{txid}.jsonl"
-    _register_journal(layout, txid)
     _create_journal(journal, {"event": "begin", "id": txid, "kind": "change",
                               "card_fingerprint": plan.card_fingerprint,
                               "description": plan.description,
                               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "operations": ops})
+    _register_journal(layout, txid)
     try:
         # Every staged copy and backup first, read back by hash, before targets
         # changes. A card copy is removed only in the second pass, when
@@ -1987,6 +2197,11 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
         for op, data in zip(plan.operations, ops):
             if data["staged"] and op.content is not None:
                 staged_path = _from_ref(layout, data["staged"])
+                # The staged copy lands beside its target: prove
+                # the target's folder is still the plain folder the
+                # drift check saw before writing even the scratch
+                # copy (Blocker 1).
+                _verify_containment_now(layout, op.target)
                 staged_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(staged_path, "wb") as fh:
                     fh.write(op.content)
@@ -1999,6 +2214,7 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
                         "change stopped. The journal on this PC says "
                         "how far it got.")
             elif data["staged"]:
+                _verify_containment_now(layout, op.target)
                 _copy_verified(op.source, _from_ref(layout, data["staged"]),
                                op.source_sha256,
                                f"The staged copy of {op.target.name}")
@@ -2011,12 +2227,12 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
         for step, (op, data) in enumerate(zip(plan.operations, ops), 1):
             op.target.parent.mkdir(parents=True, exist_ok=True)
             if op.kind == "add":
-                _commit_add(_from_ref(layout, data["staged"]), op.target)
+                _commit_add(layout, _from_ref(layout, data["staged"]), op.target)
             elif op.kind == "replace":
-                _just_before_mutation(op.target, op.existing_sha256)
+                _just_before_mutation(layout, op.target, op.existing_sha256)
                 os.replace(_from_ref(layout, data["staged"]), op.target)
             elif op.kind == "remove":
-                _just_before_mutation(op.target, op.existing_sha256)
+                _just_before_mutation(layout, op.target, op.existing_sha256)
                 op.target.unlink()
             if op.kind != "remove" and sha256_file(op.target) != op.source_sha256:
                 raise Refusal(f"{op.target.name} did not read back with the expected hash after the copy.")
@@ -2329,12 +2545,12 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
         d.mkdir(parents=True, exist_ok=True)
     journal = _journal_dir(layout) / f"{txid}.jsonl"
     description = f"Undo: {begin['description']}"
-    _register_journal(layout, txid)
     _create_journal(journal, {"event": "begin", "id": txid, "kind": "undo",
                               "card_fingerprint": begin.get("card_fingerprint"),
                               "undoes": begin["id"], "description": description,
                               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "operations": ops})
+    _register_journal(layout, txid)
     staged_paths: list[Path] = []
     try:
         # Pass 1: every safety copy and every staged restore first,
@@ -2350,6 +2566,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
             if op["kind"] in ("replace", "remove"):
                 staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
                 staged_paths.append(staged)
+                _verify_containment_now(layout, target)
                 _copy_verified(_from_ref(layout, op["backup"]), staged,
                                op["existing_sha256"],
                                f"The restored copy of {target.name}")
@@ -2381,12 +2598,12 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
             target = _from_ref(layout, op["target"])
             staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
             if op["kind"] == "add":
-                _just_before_mutation(target, op["source_sha256"])
+                _just_before_mutation(layout, target, op["source_sha256"])
                 target.unlink()
             elif op["kind"] == "remove":
-                _commit_add(staged, target)  # restoring is an add: no clobber
+                _commit_add(layout, staged, target)  # restoring is an add: no clobber
             else:  # replace
-                _just_before_mutation(target, op["source_sha256"])
+                _just_before_mutation(layout, target, op["source_sha256"])
                 os.replace(staged, target)
             if op["kind"] in ("replace", "remove") \
                     and sha256_file(target) != op["existing_sha256"]:
@@ -3041,6 +3258,14 @@ def recovery_options(layout: Layout, txid: str) -> dict:
     out["evidence_copy"] = {"available":
                             bool(txid) and "/" not in txid and chr(92) not in txid
                             and not journal.is_symlink() and journal.is_file()}
+    # The set-aside is offered only for the two orphan shapes a
+    # crash at journal creation can leave, and only when the change
+    # provably never started (S3): it is the in-app remedy for a
+    # record that would otherwise write-lock Studio until a person
+    # hand-edited the journal index.
+    problem = _set_aside_problem(layout, txid)
+    out["set_aside"] = {"available": problem is None,
+                        "refusals": () if problem is None else (problem,)}
     return out
 
 
@@ -3143,13 +3368,13 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if undo and action == "finish":
                     if op["kind"] == "add":
-                        _just_before_mutation(target, op["source_sha256"])
+                        _just_before_mutation(layout, target, op["source_sha256"])
                         target.unlink()
                     elif op["kind"] == "replace":
-                        _just_before_mutation(target, op["source_sha256"])
+                        _just_before_mutation(layout, target, op["source_sha256"])
                         os.replace(row["staged"], target)
                     else:  # remove: the staged restore goes back, no clobber
-                        _commit_add(row["staged"], target)
+                        _commit_add(layout, row["staged"], target)
                 elif undo:
                     if op["kind"] == "remove":
                         # The file the undo restored gets a safety
@@ -3158,42 +3383,44 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                             _copy_verified(target, row["rollback_safety"],
                                            op["existing_sha256"],
                                            f"The safety copy of {target.name}")
-                        _just_before_mutation(target, op["existing_sha256"])
+                        _just_before_mutation(layout, target, op["existing_sha256"])
                         target.unlink()
                     else:
                         if not row["rollback_temp"].exists():
+                            _verify_containment_now(layout, target)
                             _copy_verified(row["safety"], row["rollback_temp"],
                                            row["before"],
                                            f"The restored copy of {target.name}")
                         if state == "absent_replace" or op["kind"] == "add":
-                            _commit_add(row["rollback_temp"], target)
+                            _commit_add(layout, row["rollback_temp"], target)
                         else:
-                            _just_before_mutation(target, op["existing_sha256"])
+                            _just_before_mutation(layout, target, op["existing_sha256"])
                             os.replace(row["rollback_temp"], target)
                 elif action == "finish":
                     if op["kind"] == "add" or state == "absent_replace":
-                        _commit_add(row["staged"], target)
+                        _commit_add(layout, row["staged"], target)
                     elif op["kind"] == "replace":
-                        _just_before_mutation(target, op["existing_sha256"])
+                        _just_before_mutation(layout, target, op["existing_sha256"])
                         os.replace(row["staged"], target)
                     else:
-                        _just_before_mutation(target, op["existing_sha256"])
+                        _just_before_mutation(layout, target, op["existing_sha256"])
                         target.unlink()
                 elif op["kind"] == "add":
                     if not row["safety"].exists():
                         _copy_verified(target, row["safety"], op["source_sha256"],
                                        f"The safety copy of {target.name}")
-                    _just_before_mutation(target, op["source_sha256"])
+                    _just_before_mutation(layout, target, op["source_sha256"])
                     target.unlink()
                 else:
                     if not row["rollback_temp"].exists():
+                        _verify_containment_now(layout, target)
                         _copy_verified(row["backup"], row["rollback_temp"],
                                        op["existing_sha256"],
                                        f"The restored copy of {target.name}")
                     if state == "absent_replace" or op["kind"] == "remove":
-                        _commit_add(row["rollback_temp"], target)
+                        _commit_add(layout, row["rollback_temp"], target)
                     else:
-                        _just_before_mutation(target, op["source_sha256"])
+                        _just_before_mutation(layout, target, op["source_sha256"])
                         os.replace(row["rollback_temp"], target)
                 want = row["after"] if action == "finish" else row["before"]
                 if want is None:

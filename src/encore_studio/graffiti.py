@@ -221,6 +221,16 @@ class GraffitiShelf:
     note: str
 
 
+def _shelf_size(path: Path) -> int:
+    """Size for a shelf entry, 0 when the file went away between the
+    listing and the stat: a shelf read must never raise over a file
+    another program removed mid-read."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def list_graffiti_shelves(layout: Layout) -> tuple[GraffitiShelf, ...]:
     """The PC-library shelves, SS to XL, for the prep screen.
 
@@ -247,12 +257,24 @@ def list_graffiti_shelves(layout: Layout) -> tuple[GraffitiShelf, ...]:
                         "not a plain file; shelves hold individual PNGs flat"))
                 elif not path.name.casefold().endswith(".png"):
                     entries.append(GraffitiEntry(
-                        path.name, path, path.stat().st_size, False,
+                        path.name, path, _shelf_size(path), False,
                         "not a PNG; graffiti prep keeps individual PNGs"))
                 else:
                     result = inspect_png(path)
+                    try:
+                        size = path.stat().st_size
+                    except OSError:
+                        # Deleted (or made unreadable) between the
+                        # listing, the inspection and this stat: a
+                        # shelf entry that says so, never a raise out
+                        # of a page builder (Dec 28, 2026 review, S10).
+                        entries.append(GraffitiEntry(
+                            path.name, path, 0, False,
+                            "the file went away while Studio was "
+                            "reading the shelf; check again"))
+                        continue
                     entries.append(GraffitiEntry(
-                        path.name, path, path.stat().st_size, result.ok,
+                        path.name, path, size, result.ok,
                         result.reason, result.info))
         shelves.append(GraffitiShelf(
             slot, SHELF_LABELS[slot], directory, tuple(entries),
