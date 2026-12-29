@@ -112,8 +112,8 @@ from .transactions import (apply_missing_folder_repair, apply_plan,
                            plan_remove_library_tracks, plan_rename_track,
                            plan_track_changes, plan_undo_last, titles_scan,
                            prepare_zip_track_import, recovery_options,
-                           save_backup_status, source_problem,
-                           transaction_history)
+                           save_backup_status, set_aside_orphaned_journal,
+                           source_problem, transaction_history)
 from . import __version__
 
 # ------------------------------------------------------------------ tokens
@@ -6147,10 +6147,25 @@ class StudioWindow(QMainWindow):
                          f"{self._tw.the} and the library are untouched, "
                          "and nothing is set aside or deleted.",
                     on_click=lambda t=txid: self._copy_evidence(t)))
-            rows.append(note("There is no set-aside that moves originals, no "
-                             "pruning, and no automatic finish or rollback. "
-                             "If a recovery stops part way it can resume in "
-                             "the same direction, never switch."))
+            set_aside = options.get("set_aside") or {}
+            if set_aside.get("available"):
+                rows.append(Btn(
+                    "Set this record aside…", icon="copy", small=True,
+                    focus_id=f"btn:set-aside:{txid}",
+                    desc="Only for a record Studio can prove never "
+                         "started: its journal was never created, or "
+                         "holds only its first line, and nothing was "
+                         "staged or backed up. The record's own "
+                         "bookkeeping moves into a set-aside folder "
+                         "on this PC, with a note; no target file, "
+                         "save or other record changes.",
+                    on_click=lambda t=txid: self._set_aside(t)))
+            rows.append(note("The only set-aside is the one above, for a "
+                             "record that never started; it moves no "
+                             "originals. There is no pruning, and no "
+                             "automatic finish or rollback. If a recovery "
+                             "stops part way it can resume in the same "
+                             "direction, never switch."))
         return rows
 
     def _backups(self):
@@ -6440,6 +6455,30 @@ class StudioWindow(QMainWindow):
                          warn_title=self._tw.not_touched_title,
                          warn="Only the journal bytes and their assessment "
                               "are copied, into a new folder on this PC.")
+
+    def _set_aside(self, txid):
+        layout = self.layout
+
+        def on_ok(dest):
+            self.done_text = (f"The record was set aside to {dest}. It "
+                              "named a change that never started, so no "
+                              f"target file, save or other record changed, "
+                              "and Studio can write again. The set-aside "
+                              "folder stays on this PC; nothing was "
+                              "deleted.")
+            self.done_title = "SET ASIDE"; self.done_undo = False
+            self.plan_back = "backups"; self.go("done")
+
+        self.plan_back = "backups"
+        self._start_work("Setting the record aside",
+                         lambda _emit: set_aside_orphaned_journal(
+                             layout, txid),
+                         on_ok, "backups",
+                         ["Choose", "Review", "Working", "Done"],
+                         warn_title=self._tw.not_touched_title,
+                         warn="Only the record's own bookkeeping moves, "
+                              "into a set-aside folder on this PC, after "
+                              "Studio proves the change never started.")
 
 
     # ------------------------------------------------------------- about

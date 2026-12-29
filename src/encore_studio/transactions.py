@@ -1249,8 +1249,14 @@ def _index_path(layout: Layout) -> Path:
 
 
 def _register_journal(layout: Layout, txid: str) -> None:
-    """Record the id before the journal exists, so a missing journal
-    where one is expected fails closed instead of looking clean."""
+    """Record the id in the index. The journal file is created
+    first (Dec 28, 2026 full review, S3): a crash between the two
+    steps leaves one of two orphan shapes — an index entry whose
+    journal was never created (older Studio order), or a journal
+    holding only its begin record that the index never learned —
+    and both fail closed in _journal_states until a person sets
+    the orphan aside with set_aside_orphaned_journal, which is
+    the in-app remedy. Neither shape is ever silently cleaned up."""
     path = _index_path(layout)
     ids = []
     if path.is_file():
@@ -1263,6 +1269,144 @@ def _register_journal(layout: Layout, txid: str) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+def _unregister_journal(layout: Layout, txid: str) -> None:
+    """Remove one id from the index, with the same checksummed
+    atomic rewrite _register_journal uses. Only the set-aside calls
+    this, after proving the id names a change that never started."""
+    path = _index_path(layout)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if (data.get("format") != 1 or not isinstance(data.get("ids"), list)
+            or data.get("checksum") != _checksum(data)):
+        raise Refusal("The journal index is damaged, so Studio will "
+                      "not rewrite it. Nothing was changed.",
+                      code="damaged_journal")
+    out = {"format": 1, "ids": [i for i in data["ids"] if i != txid]}
+    out["checksum"] = _checksum(out)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(out, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _set_aside_problem(layout: Layout, txid: str) -> str | None:
+    """Why the orphaned-record set-aside is not offered for txid, or
+    None when it is (Dec 28, 2026 full review, S3).
+
+    The set-aside exists for exactly the two shapes a crash at
+    journal creation can leave, and only when the change they name
+    provably never started — nothing staged, nothing backed up:
+
+    A. the id is in the index but its journal file was never
+       created (the pre-fix register-before-create window), or
+    B. the journal file exists holding only its begin record, but
+       the id never reached the index (the create-before-register
+       window).
+
+    Anything else — a journal with records beyond begin, backup
+    copies on disk, a damaged index — is a change that may have
+    started, and stays a person's hand work, not a button."""
+    if (not txid or "/" in txid or chr(92) in txid or txid in (".", "..")
+            or any(ord(c) < 32 for c in txid)):
+        return "That is not a journal id."
+    index = _index_path(layout)
+    ids = None
+    if index.is_file():
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+            if (data.get("format") != 1
+                    or not isinstance(data.get("ids"), list)
+                    or data.get("checksum") != _checksum(data)):
+                return ("The journal index is damaged, so Studio "
+                        "will not rewrite it.")
+            ids = data["ids"]
+        except (OSError, ValueError, AttributeError):
+            return "The journal index cannot be read."
+    journal = _journal_dir(layout) / f"{txid}.jsonl"
+    if journal.is_symlink():
+        return "That journal is a link, so Studio will not move it."
+    backups = layout.library_dir / "backups" / txid
+    staged_anything = (backups.is_dir()
+                       and any(p.is_file() for p in backups.rglob("*")))
+    if ids is not None and txid in ids:
+        if journal.is_file():
+            return ("That change has its journal, so it is not an "
+                    "orphaned record. Finish it, put it back, or "
+                    "copy it as evidence instead.")
+        if staged_anything:
+            return ("Copies from that change are still in the PC "
+                    "backups, so it may have started; Studio will "
+                    "not set it aside.")
+        return None
+    if journal.is_file():
+        if staged_anything:
+            return ("Copies from that change are still in the PC "
+                    "backups, so it may have started; Studio will "
+                    "not set it aside.")
+        try:
+            records = _read_journal(journal)
+        except _Damaged:
+            return ("That journal cannot be read, so Studio will "
+                    "not move it.")
+        if len(records) != 1 or records[0].get("event") != "begin":
+            return ("That journal holds more than its first record, "
+                    "so the change it names may have started; Studio "
+                    "will not set it aside.")
+        return None
+    return "There is no orphaned record with that id."
+
+
+def set_aside_orphaned_journal(layout: Layout, txid: str) -> Path:
+    """Set aside one orphaned journal record, at the user's choice,
+    so a crash at journal creation can never again write-lock the
+    app with only a hand-edit of journal-index.json as the exit
+    (Dec 28, 2026 full review, S3).
+
+    For shape A the id leaves the index; for shape B the begin-only
+    journal file moves into the set-aside folder. Either way a note
+    in the set-aside folder says what was set aside and why, the
+    checks are repeated under the writer lock, and nothing else —
+    no target, no save, no other journal — is touched. The record
+    is quarantined, never silently dropped: the folder stays in
+    the PC library under journal-set-asides."""
+    problem = _set_aside_problem(layout, txid)
+    if problem:
+        raise Refusal(problem + " Nothing was changed.",
+                      code="not_orphaned")
+    with _writer_lock(layout):
+        problem = _set_aside_problem(layout, txid)
+        if problem:
+            raise Refusal(problem + " Nothing was changed.",
+                          code="not_orphaned")
+        journal = _journal_dir(layout) / f"{txid}.jsonl"
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        dest = (layout.library_dir / "journal-set-asides" /
+                f"{txid}-{stamp}-{uuid.uuid4().hex[:8]}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.mkdir()  # exclusive: a race refuses, never clobbers
+        moved = journal.is_file()
+        note = {"id": txid, "set_aside_utc": stamp,
+                "shape": ("journal_without_index" if moved
+                          else "index_without_journal"),
+                "journal_moved": journal.name if moved else None,
+                "note": ("Set aside by the user's choice from the "
+                         "Backups tab. Studio proved this record "
+                         "names a change that never started (nothing "
+                         "staged, nothing backed up) before moving "
+                         "its bookkeeping here. No target file, save "
+                         "or other journal was changed.")}
+        with open(dest / "note.json", "x", encoding="utf-8") as fh:
+            fh.write(json.dumps(note, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if moved:
+            os.replace(journal, dest / journal.name)
+        else:
+            _unregister_journal(layout, txid)
+        return dest
 
 
 class _Damaged(Exception):
@@ -2040,12 +2184,12 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
     ops = [_serialize_op(layout, op, i, txid)
            for i, op in enumerate(plan.operations)]
     journal = _journal_dir(layout) / f"{txid}.jsonl"
-    _register_journal(layout, txid)
     _create_journal(journal, {"event": "begin", "id": txid, "kind": "change",
                               "card_fingerprint": plan.card_fingerprint,
                               "description": plan.description,
                               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "operations": ops})
+    _register_journal(layout, txid)
     try:
         # Every staged copy and backup first, read back by hash, before targets
         # changes. A card copy is removed only in the second pass, when
@@ -2401,12 +2545,12 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
         d.mkdir(parents=True, exist_ok=True)
     journal = _journal_dir(layout) / f"{txid}.jsonl"
     description = f"Undo: {begin['description']}"
-    _register_journal(layout, txid)
     _create_journal(journal, {"event": "begin", "id": txid, "kind": "undo",
                               "card_fingerprint": begin.get("card_fingerprint"),
                               "undoes": begin["id"], "description": description,
                               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "operations": ops})
+    _register_journal(layout, txid)
     staged_paths: list[Path] = []
     try:
         # Pass 1: every safety copy and every staged restore first,
@@ -3114,6 +3258,14 @@ def recovery_options(layout: Layout, txid: str) -> dict:
     out["evidence_copy"] = {"available":
                             bool(txid) and "/" not in txid and chr(92) not in txid
                             and not journal.is_symlink() and journal.is_file()}
+    # The set-aside is offered only for the two orphan shapes a
+    # crash at journal creation can leave, and only when the change
+    # provably never started (S3): it is the in-app remedy for a
+    # record that would otherwise write-lock Studio until a person
+    # hand-edited the journal index.
+    problem = _set_aside_problem(layout, txid)
+    out["set_aside"] = {"available": problem is None,
+                        "refusals": () if problem is None else (problem,)}
     return out
 
 
