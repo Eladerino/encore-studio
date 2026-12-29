@@ -2197,10 +2197,11 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
         for op, data in zip(plan.operations, ops):
             if data["staged"] and op.content is not None:
                 staged_path = _from_ref(layout, data["staged"])
-                # The staged copy lands beside its target: prove the
-                # parent is still the plain folder the drift check
-                # saw before writing even the scratch copy (Blocker 1).
-                _verify_containment_now(layout, staged_path)
+                # The staged copy lands beside its target: prove
+                # the target's folder is still the plain folder the
+                # drift check saw before writing even the scratch
+                # copy (Blocker 1).
+                _verify_containment_now(layout, op.target)
                 staged_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(staged_path, "wb") as fh:
                     fh.write(op.content)
@@ -2213,8 +2214,7 @@ def _apply_plan_locked(layout, plan, card_free_bytes=None, library_free_bytes=No
                         "change stopped. The journal on this PC says "
                         "how far it got.")
             elif data["staged"]:
-                _verify_containment_now(layout,
-                                        _from_ref(layout, data["staged"]))
+                _verify_containment_now(layout, op.target)
                 _copy_verified(op.source, _from_ref(layout, data["staged"]),
                                op.source_sha256,
                                f"The staged copy of {op.target.name}")
@@ -2566,7 +2566,7 @@ def _undo_last_locked(layout, card_free_bytes=None, library_free_bytes=None,
             if op["kind"] in ("replace", "remove"):
                 staged = target.parent / f".encore-studio-{txid}-{op['index']:03d}.tmp"
                 staged_paths.append(staged)
-                _verify_containment_now(layout, staged)
+                _verify_containment_now(layout, target)
                 _copy_verified(_from_ref(layout, op["backup"]), staged,
                                op["existing_sha256"],
                                f"The restored copy of {target.name}")
@@ -3387,8 +3387,7 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                         target.unlink()
                     else:
                         if not row["rollback_temp"].exists():
-                            _verify_containment_now(layout,
-                                                    row["rollback_temp"])
+                            _verify_containment_now(layout, target)
                             _copy_verified(row["safety"], row["rollback_temp"],
                                            row["before"],
                                            f"The restored copy of {target.name}")
@@ -3414,7 +3413,7 @@ def apply_recovery(layout: Layout, txid: str, action: str,
                     target.unlink()
                 else:
                     if not row["rollback_temp"].exists():
-                        _verify_containment_now(layout, row["rollback_temp"])
+                        _verify_containment_now(layout, target)
                         _copy_verified(row["backup"], row["rollback_temp"],
                                        op["existing_sha256"],
                                        f"The restored copy of {target.name}")
