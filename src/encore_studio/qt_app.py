@@ -465,6 +465,15 @@ class _Focusable(QWidget):
         self._hover = False
         super().leaveEvent(e); self.update()
 
+    def mouseMoveEvent(self, e):
+        # While armed, show_pressed() reads the live pointer position,
+        # so a drag off the widget has to repaint or the pressed look
+        # sticks until something else happens to paint (Claude, row
+        # 1879: 0 repaints on drag-out before this).
+        if self._armed:
+            self.update()
+        super().mouseMoveEvent(e)
+
     def show_hover(self):
         return self._hover and self.isEnabled() and self._clickable()
 

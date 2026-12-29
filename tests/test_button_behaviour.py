@@ -37,7 +37,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QColor, QEnterEvent, QKeyEvent
+    from PySide6.QtGui import QColor, QEnterEvent, QKeyEvent, QMouseEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
     HAVE_QT = True
@@ -153,6 +153,42 @@ class PressReleaseTests(unittest.TestCase):
                            pos=QPoint(-8, -8))
         self.app.processEvents()
         self.assertEqual(seen, [])
+        self.assertFalse(row._armed)
+
+    def test_row_drag_off_while_held_repaints(self):
+        from encore_studio import qt_app as qa
+
+        class CountingRow(qa.Row):
+            paints = 0
+
+            def paintEvent(self, e):
+                self.paints += 1
+                super().paintEvent(e)
+
+        seen = []
+        row = CountingRow(on_click=lambda: seen.append(1))
+        row.setFixedSize(300, 54)
+        self._host(row)
+        QTest.mousePress(row, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertTrue(row._armed)
+        before = row.paints
+        # Drag off the row with the button still held. show_pressed()
+        # reads the live pointer position, so the move has to repaint
+        # or the pressed look sticks until something else paints
+        # (Claude's row 1879 finding: 0 repaints on drag-out before
+        # the _Focusable.mouseMoveEvent fix).
+        move = QMouseEvent(QEvent.Type.MouseMove, QPointF(-20, -20),
+                           QPointF(-20, -20), Qt.MouseButton.NoButton,
+                           Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(row, move)
+        self.app.processEvents()
+        self.assertGreater(row.paints, before)
+        QTest.mouseRelease(row, Qt.MouseButton.LeftButton,
+                           pos=QPoint(-20, -20))
+        self.app.processEvents()
+        self.assertEqual(seen, [])  # the drag-out still cancels
         self.assertFalse(row._armed)
 
     def test_row_right_press_never_fires(self):
