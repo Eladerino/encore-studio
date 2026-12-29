@@ -1105,7 +1105,7 @@ def plan_rename_track(layout: Layout, name: str, new_name: str,
 
 # ---------------------------------------------------------------- journal
 
-def card_fingerprint(layout: Layout) -> dict:
+def card_fingerprint(layout: Layout) -> dict | None:
     """Portable card identity from non-game metadata only.
 
     Directory inode or file index (not device or drive letter, which
@@ -1118,14 +1118,29 @@ def card_fingerprint(layout: Layout) -> dict:
     or a folder copy is a different card here, and a clone that
     preserves every value would still look the same. It catches the
     ordinary wrong-card case on the systems tested, no more.
+
+    A degenerate inode set is no fingerprint at all: when the
+    filesystem reports inode 0 for all three folders (a documented
+    FAT/exFAT behaviour, on the very filesystems cards use), the
+    fingerprint would collapse to the volume size alone and two
+    different cards of the same size would compare identical, so
+    the wrong-card guard would fail OPEN (Dec 28, 2026 full review,
+    S5). Returning None here fails closed, exactly like a card that
+    cannot be stat-ed: no change is planned or applied against an
+    identity Studio cannot tell apart from any other same-size card.
     """
     def ident(path: Path) -> list:
         st = path.stat()
         return st.st_ino
+    root = ident(layout.sd_root)
+    switch = ident(layout.switch_dir)
+    encore = ident(layout.game_dir)
+    if root == switch == encore == 0:
+        return None
     return {"version": 1,
-            "root": ident(layout.sd_root),
-            "switch": ident(layout.switch_dir),
-            "encore": ident(layout.game_dir),
+            "root": root,
+            "switch": switch,
+            "encore": encore,
             "volume_bytes": shutil.disk_usage(layout.switch_dir).total}
 
 
