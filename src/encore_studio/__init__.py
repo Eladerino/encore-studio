@@ -65,7 +65,8 @@ from .manifest import (
 from .titles import (
     MASTER_NAME as TITLES_MASTER_NAME,
     STAGED_NAME as TITLES_STAGED_NAME,
-    TitleEntry, TitlesTable, banner_preview, find_orphans, load_master,
+    TitleEntry, TitlesTable, banner_preview, find_orphans,
+    guess_title_artist, load_master,
     parse_titles_bytes, parse_titles_file, render_titles, save_master,
     set_entry as set_title_entry, stale_sha_warnings,
 )

@@ -37,24 +37,30 @@ MAX_ENTRIES = 64
 MAX_TITLE_BYTES = 191
 MAX_ARTIST_BYTES = 95
 
-# Spec 3.4 honesty wording, shown wherever a title is entered. It
-# names the dependency (an Encore update), never a version promise.
+# Wording shown wherever a title is entered. The spec 3.4 honesty
+# wording denied in-game display until an Encore update read the
+# table; Brandon ruled Dec 28, 2026 that the condition is met:
+# Encore reads the titles file and shows the name in game, artist
+# included (his Android build does today). The wording now says
+# what Encore does, and still says what a track with no entered
+# name shows.
 HONESTY_ENTRY = (
-    "Studio shows this name. In game, the track still shows its "
-    "file name until the Encore update that reads the titles table "
-    "is installed.")
+    "Studio shows this name. In game, Encore reads the titles file "
+    "Studio writes and shows this name; a track with no entered "
+    "name shows its file name.")
 
-# The Tracks page line, word for word as settled with Claude
-# (programme coordination record, Phase 4 ruling 2). Remove it only
-# when a released Encore reads the file.
+# The Tracks page line. Its earlier form said no released Encore
+# reads the file yet; that removal condition is met on Brandon's
+# Dec 28, 2026 ruling (see above), so the line now says Encore
+# reads the file, and stays a plain statement of where titles live.
 TRACKS_PAGE_LINE = (
-    "Studio saves your track titles for Encore to show. No released "
-    "version of Encore reads them yet, so they won't appear in game "
-    "until one does.")
+    "Studio saves your track titles for Encore to show. Encore "
+    "reads them from the titles file Studio writes and shows "
+    "them in game.")
 
 ARTIST_NOTE = (
-    "Stored for later. Encore shows the title only for now, so this "
-    "is kept with the title and not shown in game yet.")
+    "Encore shows the artist with the title in game, as "
+    "Artist - Title, from the same titles file.")
 
 FALLBACK_FONT_NOTE = "shows in the standard font, not the graffiti lettering"
 
@@ -341,16 +347,43 @@ def save_master(library_dir: str | Path, table: TitlesTable) -> Path | None:
     return write_titles_file(table, p)
 
 
-def banner_preview(leaf: str, title: str) -> tuple[str, bool]:
+def guess_title_artist(leaf: str) -> tuple[str, str]:
+    """The (title, artist) a file name suggests, for prefill only.
+
+    A leaf in "Title - Artist" form splits at the FIRST " - ",
+    both sides trimmed: "A - B - C" gives title "A", artist
+    "B - C". Any other leaf gives its whole stem as the title and
+    no artist. The split is a guess the user can edit; a stored
+    table entry for the file always wins over it (the import
+    dialog checks the master first). The extension never takes
+    part: the stem is taken first, whatever its case.
+    """
+    stem = Path(leaf).stem
+    left, sep, right = stem.partition(" - ")
+    if sep and left.strip() and right.strip():
+        return left.strip(), right.strip()
+    return stem, ""
+
+
+def banner_preview(leaf: str, title: str, artist: str = "") -> tuple[str, bool]:
     """The exact string the banner will show, and whether it takes
     the fallback-font path.
 
-    The entered title if one exists, else the full filename verbatim,
-    including .adx and underscores (the spec section 5 rule). A
-    non-ASCII string shows in the standard font, not the graffiti
-    lettering; the second return value says so.
+    The entered name if one exists, composed the way Encore
+    publishes it: "Artist - Title" when an artist is entered, the
+    title alone when none is. With no entered title, the full
+    filename verbatim, including .adx and underscores (the spec
+    section 5 rule); an artist with no title is not stored (the
+    table requires a title), so it never reaches the banner
+    either. A non-ASCII string shows in the standard font, not
+    the graffiti lettering; the second return value says so.
     """
-    text = (title or "").strip() or leaf
+    title = (title or "").strip()
+    artist = (artist or "").strip()
+    if title and artist:
+        text = f"{artist} - {title}"
+    else:
+        text = title or leaf
     return text, any(ord(c) > 127 for c in text)
 
 
