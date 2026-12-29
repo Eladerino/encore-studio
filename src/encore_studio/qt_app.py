@@ -3777,7 +3777,12 @@ class StudioWindow(QMainWindow):
         if self.width() >= 1050:
             # Below the breakpoint the section heading and help rail carry
             # where/size; keeping both columns clips the whole list.
-            _wn = {"card": "Card", "install": "Install"}[self._tw.short]
+            # _tw.short IS the display word ("Card" / "Install"); a
+            # kind-keyed dict indexed by it raised KeyError for both
+            # kinds here, which killed the whole Tracks render at
+            # this width and trapped the flow's Done step (Dec 28,
+            # 2026: Brandon's dead DONE button).
+            _wn = self._tw.short
             where = {"active": Chip(f"{self._tw.on_cap} · on this PC"
                                     if self._tw.short == "Install"
                                     else "On card · on this PC",
