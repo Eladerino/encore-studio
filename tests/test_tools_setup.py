@@ -456,5 +456,125 @@ class ConverterPickPersistenceTests(unittest.TestCase):
         self.assertIsNone(ffmpeg_override())
 
 
+# The pinned vgmstream r2168 zip's real member list (captured from the
+# release asset itself, Dec 28, 2026): a flat zip whose exe cannot
+# start without the nine DLLs beside it. Brandon's packaged install
+# failed its probe on exactly this: the installer used to extract
+# only the exe and the licence file, so the exe had no DLLs in reach
+# and died with Windows error 0xC0000135 (DLL not found) before
+# printing anything.
+VGM_DLLS = ["avcodec-vgmstream-63.dll", "avformat-vgmstream-63.dll",
+            "avutil-vgmstream-61.dll", "libcelt-0061.dll",
+            "libcelt-0110.dll", "libmpg123-0.dll", "libspeex-1.dll",
+            "libvorbis.dll", "swresample-vgmstream-7.dll"]
+
+
+def loader_probe(name, path, timeout=None, deadline=None):
+    """fake_probe plus a stand-in for the Windows loader: the
+    vgmstream exe only answers when every DLL it ships with sits
+    beside it, the way the real exe refuses to start without them."""
+    p = Path(path)
+    if name == "vgmstream" and \
+            any(not (p.parent / dll).is_file() for dll in VGM_DLLS):
+        return None
+    return fake_probe(name, path)
+
+
+class VgmstreamDllInstallTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        base = Path(self.td.name)
+        self.settings_file = base / "settings.json"
+        self.root = base / "tools"
+        patcher = mock.patch.object(tools, "_probe", loader_probe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        members = {"vgmstream-cli.exe": b"FAKE vgmstream bytes",
+                   "COPYING": b"test licence",
+                   "README.md": b"not extracted",
+                   "USAGE.md": b"not extracted"}
+        members.update({dll: b"fake dll" for dll in VGM_DLLS})
+        self.zip = make_zip(members)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def pins(self, with_extras=True):
+        pins = pin_for("vgmstream", self.zip, "vgmstream-cli.exe",
+                       "COPYING", version="r2168")
+        if with_extras:
+            pins["vgmstream"]["also_extract"] = list(VGM_DLLS)
+        return pins
+
+    def install(self, pins):
+        return tools.install(
+            "vgmstream", opener=opener_for(self.zip), pins=pins,
+            root=self.root, settings_file=self.settings_file)
+
+    def test_install_extracts_the_dlls_the_exe_needs(self):
+        result = self.install(self.pins())
+        folder = self.root / "vgmstream" / "r2168"
+        self.assertEqual(result.exe_path,
+                         folder / "vgmstream-cli.exe")
+        for dll in VGM_DLLS:
+            self.assertTrue((folder / dll).is_file(), dll)
+        self.assertTrue((folder / "COPYING").is_file())
+        # The pin names exactly what is extracted: the zip's docs
+        # stay in the zip.
+        self.assertFalse((folder / "README.md").exists())
+        self.assertFalse((folder / "USAGE.md").exists())
+
+    def test_without_also_extract_the_probe_cannot_pass(self):
+        # The pre-fix behaviour, kept as the regression witness: same
+        # zip, a pin that names no DLLs, and the exe never starts.
+        with self.assertRaises(Refusal) as cm:
+            self.install(self.pins(with_extras=False))
+        self.assertEqual(cm.exception.code, "probe_failed")
+        self.assertFalse((self.root / "vgmstream").exists())
+
+    def test_a_listed_dll_missing_from_the_zip_is_refused(self):
+        pins = self.pins()
+        pins["vgmstream"]["also_extract"] = list(VGM_DLLS) + \
+            ["libmissing-0.dll"]
+        with self.assertRaises(Refusal) as cm:
+            self.install(pins)
+        self.assertEqual(cm.exception.code, "zip_member")
+        self.assertFalse((self.root / "vgmstream").exists())
+
+
+class PinsExtrasValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.path = Path(self.td.name) / "pins.json"
+        self.good = tools.load_pins()
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def load_with(self, extras):
+        raw = json.loads(json.dumps(self.good))
+        raw["vgmstream"]["also_extract"] = extras
+        self.path.write_text(json.dumps(raw), encoding="utf-8")
+        return tools.load_pins(self.path)
+
+    def test_shipped_vgmstream_pin_names_its_dlls(self):
+        self.assertEqual(self.good["vgmstream"]["also_extract"],
+                         VGM_DLLS)
+        self.assertNotIn("also_extract", self.good["ffmpeg"])
+
+    def test_good_extras_validate(self):
+        pins = self.load_with(["some.dll"])
+        self.assertEqual(pins["vgmstream"]["also_extract"],
+                         ["some.dll"])
+
+    def test_bad_extras_refused(self):
+        for bad in ("libvorbis.dll", ["../evil.dll"], [""],
+                    ["vgmstream-cli.exe"], ["libvorbis.dll",
+                                             "libvorbis.dll"]):
+            with self.assertRaises(Refusal) as cm:
+                self.load_with(bad)
+            self.assertEqual(cm.exception.code, "pins", repr(bad))
+
+
 if __name__ == "__main__":
     unittest.main()
