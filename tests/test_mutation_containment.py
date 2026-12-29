@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from helpers import make_card, tone_adx_bytes
+from helpers import has_ffmpeg, make_card, tone_adx_bytes
 
 from encore_studio import (Refusal, apply_plan, detect_layout,
                            plan_install_tracks, undo_last)
@@ -43,6 +43,7 @@ def _save_tree(encore: Path) -> dict:
             for p in sorted(save.rglob("*")) if p.is_file()}
 
 
+@unittest.skipUnless(has_ffmpeg(), "ffmpeg needed for synthetic ADX")
 class MutationContainmentTests(unittest.TestCase):
     def _card(self):
         base = Path(tempfile.mkdtemp())

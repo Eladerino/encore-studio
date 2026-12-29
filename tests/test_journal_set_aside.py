@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from helpers import make_card, tone_adx_bytes
+from helpers import has_ffmpeg, make_card, tone_adx_bytes
 
 from encore_studio import (Refusal, apply_plan, detect_layout,
                            find_unclosed_journals, plan_install_tracks,
@@ -41,6 +41,7 @@ from encore_studio import (Refusal, apply_plan, detect_layout,
 import encore_studio.transactions as tx
 
 
+@unittest.skipUnless(has_ffmpeg(), "ffmpeg needed for synthetic ADX")
 class JournalSetAsideTests(unittest.TestCase):
     def _card(self):
         base = Path(tempfile.mkdtemp())
