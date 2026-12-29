@@ -68,7 +68,8 @@ from .common import (JOINED_TRACKS_GATED, DriftRefusal, Refusal, ascii_fold,
                      normalize_new_name, sha256_file)
 from .archive import (ArchiveRefusal, ArchiveReport, extract_zip_safely,
                       inspect_zip)
-from .detection import NRO_NAME, Layout, active_track_files, target_words
+from .detection import (NRO_NAME, Layout, _looks_like_install,
+                        active_track_files, target_words)
 from .titles import (MASTER_NAME, STAGED_NAME, TitlesTable, TitleEntry,
                      artist_problem, find_orphans, load_master,
                      render_titles, title_problem)
@@ -1647,32 +1648,52 @@ class FolderRepairPlan:
 def plan_missing_folder_repair(layout: Layout) -> FolderRepairPlan:
     """Preview only; writes nothing.
 
-    Requires the Encore folder to already exist, in place, with its
-    NRO, so an empty or invented folder cannot become an install by
-    the back door. A file or a case/Unicode variant where the folder
-    belongs is a refusal, never something to remove or rename.
+    Requires the Encore folder to already exist, in place, proven the
+    way its kind is proven: on a card, the jsrf-encore folder inside
+    its switch folder, with its NRO; in an install folder, the
+    game/save/settings signature detection admitted it on. So an
+    empty or invented folder cannot become an install by the back
+    door. A file or a case/Unicode variant where the folder belongs
+    is a refusal, never something to remove or rename.
     """
     def refuse(text: str) -> FolderRepairPlan:
         return FolderRepairPlan(refusals=(text,))
     if layout.staging_refusal:
         return refuse(layout.staging_refusal)
     game = layout.game_dir
-    if (conflict_key(game.name) != conflict_key("jsrf-encore")
-            or game.resolve(strict=False).parent
-            != layout.switch_dir.resolve(strict=False)):
-        return refuse("That is not the JSRF Encore folder in a switch "
-                      "folder, so Studio will not create anything in it.")
-    if game.is_symlink() or not game.is_dir():
-        return refuse("The JSRF Encore folder is not there. Studio does "
-                      "not do a fresh install in this version; install "
-                      "JSRF Encore first, then come back. Nothing was "
-                      "created.")
-    nro = find_child(game, NRO_NAME)
-    if nro is None or not nro.is_file():
-        return refuse(f"{NRO_NAME} was not found in the Encore folder, "
-                      "so this does not look like an existing install. "
-                      "Studio does not do a fresh install in this "
-                      "version and will not create folders here.")
+    if layout.kind == "install":
+        # An install folder has no switch folder around it and no
+        # NRO in it: the folder IS the Encore folder, under whatever
+        # name the player gave it. Its existence proof is the same
+        # signature detect_layout admitted it on, re-proved here so
+        # a folder that stopped looking like an install (or never
+        # was one) is refused in install words, not card words.
+        if game.is_symlink() or not game.is_dir():
+            return refuse("The JSRF Encore install folder is not "
+                          "there. Studio does not do a fresh install "
+                          "in this version; install JSRF Encore first, "
+                          "then come back. Nothing was created.")
+        if not _looks_like_install(game):
+            return refuse("That is not a JSRF Encore install folder "
+                          "(game, save and settings in one folder), so "
+                          "Studio will not create anything in it.")
+    else:
+        if (conflict_key(game.name) != conflict_key("jsrf-encore")
+                or game.resolve(strict=False).parent
+                != layout.switch_dir.resolve(strict=False)):
+            return refuse("That is not the JSRF Encore folder in a switch "
+                          "folder, so Studio will not create anything in it.")
+        if game.is_symlink() or not game.is_dir():
+            return refuse("The JSRF Encore folder is not there. Studio does "
+                          "not do a fresh install in this version; install "
+                          "JSRF Encore first, then come back. Nothing was "
+                          "created.")
+        nro = find_child(game, NRO_NAME)
+        if nro is None or not nro.is_file():
+            return refuse(f"{NRO_NAME} was not found in the Encore folder, "
+                          "so this does not look like an existing install. "
+                          "Studio does not do a fresh install in this "
+                          "version and will not create folders here.")
     folders = []
     for name in REPAIRABLE_FOLDERS:
         siblings = [e for e in game.iterdir()

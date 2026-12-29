@@ -4302,7 +4302,10 @@ class StudioWindow(QMainWindow):
         head.setTextFormat(Qt.TextFormat.RichText)
         if self.repair is not None:
             plan = self.repair
-            items = [("+", C1, f"switch/jsrf-encore/{n}",
+            items = [("+", C1, f"switch/jsrf-encore/{n}"
+                      if getattr(self.layout, "kind", "card") == "card"
+                      else display_path(self.layout,
+                                        self.layout.game_dir / n),
                       "Created empty inside your existing Encore folder. "
                       "No file is written, so there is no backup and no undo.",
                       "-") for n in plan.folders]
