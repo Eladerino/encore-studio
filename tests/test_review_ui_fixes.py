@@ -121,6 +121,89 @@ class ReviewUiTests(unittest.TestCase):
         self.assertIn("card gone", win.error)
         self.assertTrue(any("card gone" in ln for ln in lines))
 
+    def test_import_titles_dialog_splits_title_artist_names(self):
+        qa, win = self._window()
+        names = ["AGUA - Bx'treme.adx",
+                 "Hair Dun Nails Dun - Color Plus.adx",
+                 "Last Hoorah - KiloWatts.adx",
+                 "Operator - GRRL.adx",
+                 "Plain.adx"]
+        dlg = qa._ImportTitlesDialog(win, names)
+        self.addCleanup(dlg.deleteLater)
+        got = {name: (t.text(), a.text()) for name, t, a in dlg._rows}
+        self.assertEqual(got["AGUA - Bx'treme.adx"],
+                         ("AGUA", "Bx'treme"))
+        self.assertEqual(got["Hair Dun Nails Dun - Color Plus.adx"],
+                         ("Hair Dun Nails Dun", "Color Plus"))
+        self.assertEqual(got["Last Hoorah - KiloWatts.adx"],
+                         ("Last Hoorah", "KiloWatts"))
+        self.assertEqual(got["Operator - GRRL.adx"],
+                         ("Operator", "GRRL"))
+        self.assertEqual(got["Plain.adx"], ("Plain", ""))
+
+    def test_import_titles_dialog_stored_entry_wins_over_guess(self):
+        qa, win = self._window()
+        from encore_studio.titles import TitleEntry
+        stored = {"Song - Artist.adx": TitleEntry(
+            "Song - Artist.adx", "Entered Title", "Entered Artist")}
+        dlg = qa._ImportTitlesDialog(win, ["Song - Artist.adx"],
+                                     stored=stored)
+        self.addCleanup(dlg.deleteLater)
+        name, title, artist = dlg._rows[0]
+        self.assertEqual((title.text(), artist.text()),
+                         ("Entered Title", "Entered Artist"))
+
+    def test_import_adx_passes_stored_entries_to_the_dialog(self):
+        qa, win = self._window()
+        from encore_studio.titles import TitlesTable, save_master, \
+            set_entry
+        table = TitlesTable()
+        set_entry(table, "Song - Artist.adx", "Entered Title",
+                  "Entered Artist")
+        save_master(win.library_dir, table)
+        seen = {}
+
+        class FakeDialog:
+            def __init__(self, window, names, stored=None):
+                seen["names"] = names
+                seen["stored"] = stored
+
+            def exec(self):
+                return qa.QDialog.DialogCode.Rejected
+
+        with mock.patch.object(qa.QFileDialog, "getOpenFileNames",
+                               return_value=(["/x/Song - Artist.adx",
+                                              "/x/New - Act.adx"], "")), \
+                mock.patch.object(qa, "_ImportTitlesDialog", FakeDialog):
+            win._import_adx()
+        self.assertEqual(seen["names"],
+                         ["Song - Artist.adx", "New - Act.adx"])
+        entry = seen["stored"]["Song - Artist.adx"]
+        self.assertEqual((entry.title, entry.artist),
+                         ("Entered Title", "Entered Artist"))
+        self.assertNotIn("New - Act.adx", seen["stored"])
+
+    def test_import_titles_preview_includes_typed_artist(self):
+        qa, win = self._window()
+        dlg = qa._ImportTitlesDialog(win, ["Plain.adx"])
+        self.addCleanup(dlg.deleteLater)
+        name, title, artist = dlg._rows[0]
+        title.setText("My Song")
+
+        def preview_text():
+            for lab in dlg.findChildren(QLabel):
+                if lab.text().startswith("In game it will show:"):
+                    return lab.text()
+            return ""
+
+        self.assertEqual(preview_text(),
+                         "In game it will show: My Song.")
+        artist.setText("The Band")
+        self.assertEqual(preview_text(),
+                         "In game it will show: The Band - My Song.")
+        self.assertEqual(dlg.titles(),
+                         {"Plain.adx": ("My Song", "The Band")})
+
     def test_import_titles_dialog_scrolls_with_buttons_outside(self):
         qa, win = self._window()
         names = [f"track{i:02d}.adx" for i in range(12)]

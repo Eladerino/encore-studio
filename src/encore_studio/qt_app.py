@@ -98,8 +98,8 @@ from .mods import (NO_GAME_NAMES, UNTESTED_NOTE, list_packs, make_graffiti,
 from .library import default_library_dir, nearest_existing
 from .titles import (ARTIST_NOTE, FALLBACK_FONT_NOTE, HONESTY_ENTRY,
                      TRACKS_PAGE_LINE, artist_problem, banner_preview,
-                     load_master, save_master, set_entry as set_title_entry,
-                     title_problem)
+                     guess_title_artist, load_master, save_master,
+                     set_entry as set_title_entry, title_problem)
 
 from .saves import copy_saves, put_back_steps
 from .manifest import manifest_summary
@@ -1718,11 +1718,15 @@ class _ReplaceSongDialog(QDialog):
 
 class _ImportTitlesDialog(QDialog):
     """Titles for imported ADX files (spec 3.1): one Title and Artist
-    per file, each prefilled from the file's leaf stem. The preview
-    under each title shows the exact string the banner will show.
+    per file. Prefill, per file: the stored master entry when the
+    library already holds one for that leaf (entered names are the
+    record, keyed by leaf); otherwise the name the file name itself
+    suggests, split at the first " - " into Title and Artist
+    (titles.guess_title_artist). The preview under each title shows
+    the exact string the banner will show, artist included.
     Cancelling imports nothing."""
 
-    def __init__(self, window, names):
+    def __init__(self, window, names, stored=None):
         super().__init__(window)
         self.setWindowTitle("Titles for the imported tracks")
         self.setModal(True)
@@ -1750,16 +1754,23 @@ class _ImportTitlesDialog(QDialog):
         outer.addWidget(scroll, 1)
         for name in names:
             lay.addWidget(L(name, 13.5, W, 700))
-            title = QLineEdit(Path(name).stem, holder)
-            artist = QLineEdit("", holder)
+            entry = (stored or {}).get(name)
+            if entry is not None:
+                title_text, artist_text = entry.title, entry.artist
+            else:
+                title_text, artist_text = guess_title_artist(name)
+            title = QLineEdit(title_text, holder)
+            artist = QLineEdit(artist_text, holder)
             preview = L("", 12.5, DIM2, wrap=True)
 
-            def _refresh(_text="", t=title, leaf=name, pv=preview):
-                text, fallback = banner_preview(leaf, t.text())
+            def _refresh(_text="", t=title, a=artist, leaf=name,
+                         pv=preview):
+                text, fallback = banner_preview(leaf, t.text(), a.text())
                 pv.setText("In game it will show: " + text
                            + (". It " + FALLBACK_FONT_NOTE + "."
                               if fallback else "."))
             title.textChanged.connect(_refresh)
+            artist.textChanged.connect(_refresh)
             _refresh()
             lay.addWidget(title)
             lay.addWidget(preview)
@@ -4154,12 +4165,14 @@ class StudioWindow(QMainWindow):
         self._rename_preview = note("")
         def _refresh_preview(_text=""):
             leaf = self._f_rename.text().strip() or entry.name
-            text, fallback = banner_preview(leaf, self._f_title.text())
+            text, fallback = banner_preview(leaf, self._f_title.text(),
+                                            self._f_artist.text())
             self._rename_preview.setText(
                 "In game it will show: " + text
                 + (". It " + FALLBACK_FONT_NOTE + "."
                    if fallback else "."))
         self._f_title.textChanged.connect(_refresh_preview)
+        self._f_artist.textChanged.connect(_refresh_preview)
         count = note("")
         def recount(text):
             count.setText(f"{len(text.encode())} of 95 bytes, including .adx. "
@@ -4220,7 +4233,21 @@ class StudioWindow(QMainWindow):
             self, "Choose finished ADX tracks", "", "ADX tracks (*.adx)")
         if not picked:
             return
-        dialog = _ImportTitlesDialog(self, [Path(p).name for p in picked])
+        # Stored entries prefill ahead of the file-name guess, the
+        # same precedence the Rename page uses: a name the user
+        # already entered for a leaf is the record for that leaf.
+        stored = {}
+        try:
+            master = load_master(self.library_dir)
+        except Exception:
+            master = None
+        if master is not None:
+            for p in picked:
+                entry = master.get(Path(p).name)
+                if entry is not None:
+                    stored[Path(p).name] = entry
+        dialog = _ImportTitlesDialog(self, [Path(p).name for p in picked],
+                                     stored=stored)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         entered = dialog.titles()
@@ -4692,11 +4719,14 @@ class StudioWindow(QMainWindow):
         if picked:
             self.convert_source = Path(picked)
             self.convert_name = self.convert_source.stem
-            # Title prefill: the source file's name. (The probe proves
-            # name, size and duration only, so no tag value is
-            # invented for the prefill.)
-            self.convert_title = self.convert_source.stem
-            self.convert_artist = ""
+            # Title/Artist prefill: the same "Title - Artist" split
+            # the import dialog uses, so a source named that way
+            # fills both fields. (The probe proves name, size and
+            # duration only, so no tag value is invented for the
+            # prefill.) The produced file's name above keeps the
+            # whole stem either way.
+            self.convert_title, self.convert_artist = \
+                guess_title_artist(self.convert_source.name)
             self.convert_ack = False  # the silence choice is per song
             self.convert_loop = False; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
@@ -4791,8 +4821,10 @@ class StudioWindow(QMainWindow):
         self._convert_preview = note("")
         def _refresh_convert_preview(_text=""):
             leaf = (self._f_name.text().strip() or "your-song") + ".adx"
+            artist_w = getattr(self, "_f_convert_artist", None)
             text, fallback = banner_preview(
-                leaf, self._f_convert_title.text())
+                leaf, self._f_convert_title.text(),
+                artist_w.text() if artist_w is not None else "")
             self._convert_preview.setText(
                 "In game it will show: " + text
                 + (". It " + FALLBACK_FONT_NOTE + "."
@@ -4804,6 +4836,8 @@ class StudioWindow(QMainWindow):
         lb.addWidget(lbl("Artist"))
         self._f_convert_artist = field(self.convert_artist, name="Artist")
         self._bind_field(self._f_convert_artist, "convert_artist")
+        self._f_convert_artist.textChanged.connect(_refresh_convert_preview)
+        _refresh_convert_preview()
         lb.addWidget(self._f_convert_artist)
         lb.addWidget(note(ARTIST_NOTE))
         lb.addWidget(note(HONESTY_ENTRY))

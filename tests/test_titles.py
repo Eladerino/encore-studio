@@ -22,7 +22,8 @@ from helpers import has_ffmpeg, make_card, tone_adx_bytes
 from encore_studio import Refusal
 from encore_studio import titles
 from encore_studio.titles import (
-    MASTER_NAME, STAGED_NAME, TitlesTable, banner_preview, find_orphans,
+    ARTIST_NOTE, HONESTY_ENTRY, MASTER_NAME, STAGED_NAME, TRACKS_PAGE_LINE,
+    TitlesTable, banner_preview, find_orphans, guess_title_artist,
     load_master, parse_titles_bytes, render_titles, save_master,
     set_entry, stale_sha_warnings, title_problem)
 
@@ -158,6 +159,63 @@ class FormatTests(unittest.TestCase):
         text, fallback = banner_preview("a.adx", "Café")
         self.assertEqual(text, "Café")
         self.assertTrue(fallback)
+
+    def test_preview_composes_artist_dash_title(self):
+        # The banner composition is "Artist - Title" (the game's own
+        # publish form); an artist typed beside a title is part of
+        # the shown name, never dropped from the preview.
+        self.assertEqual(
+            banner_preview("x.adx", "Test Song", "Test Artist"),
+            ("Test Artist - Test Song", False))
+        self.assertEqual(banner_preview("x.adx", "Test Song", ""),
+                         ("Test Song", False))
+        # An artist with no title is not stored (the table requires
+        # a title), so the preview stays the filename fallback.
+        self.assertEqual(banner_preview("x.adx", "", "Test Artist"),
+                         ("x.adx", False))
+        text, fallback = banner_preview("x.adx", "Song", "Björk")
+        self.assertEqual(text, "Björk - Song")
+        self.assertTrue(fallback)
+
+    def test_guess_title_artist_splits_at_first_delimiter(self):
+        # Brandon's four import names, Dec 28, 2026: every one is
+        # "Title - Artist" form and every one splits.
+        cases = {
+            "AGUA - Bx'treme.adx": ("AGUA", "Bx'treme"),
+            "Hair Dun Nails Dun - Color Plus.adx":
+                ("Hair Dun Nails Dun", "Color Plus"),
+            "Last Hoorah - KiloWatts.adx": ("Last Hoorah", "KiloWatts"),
+            "Operator - GRRL.adx": ("Operator", "GRRL"),
+            # First delimiter only: the rest belongs to the artist.
+            "A - B - C.adx": ("A", "B - C"),
+            # The extension never takes part, whatever its case.
+            "Song - Artist.ADX": ("Song", "Artist"),
+        }
+        for leaf, expected in cases.items():
+            with self.subTest(leaf=leaf):
+                self.assertEqual(guess_title_artist(leaf), expected)
+
+    def test_guess_title_artist_no_delimiter_no_split(self):
+        self.assertEqual(guess_title_artist("Plain.adx"), ("Plain", ""))
+        self.assertEqual(guess_title_artist("midnight_run.adx"),
+                         ("midnight_run", ""))
+        # A delimiter with an empty side is not a split.
+        self.assertEqual(guess_title_artist("Song -.adx"), ("Song -", ""))
+        self.assertEqual(guess_title_artist("- Artist.adx"),
+                         ("- Artist", ""))
+
+    def test_titles_copy_no_longer_denies_in_game_display(self):
+        # Brandon, Dec 28, 2026: Encore reads the titles file and
+        # shows title and artist in game (Android build). No Studio
+        # surface may keep claiming the opposite.
+        for copy in (HONESTY_ENTRY, ARTIST_NOTE, TRACKS_PAGE_LINE):
+            with self.subTest(copy=copy[:30]):
+                self.assertNotIn("title only", copy)
+                self.assertNotIn("not shown in game", copy)
+                self.assertNotIn("No released version", copy)
+                self.assertNotIn("until the Encore update", copy)
+                self.assertNotIn("won't appear in game", copy)
+        self.assertIn("Artist - Title", ARTIST_NOTE)
 
     def test_stale_sha_warns_never_refuses(self):
         table = table_with(("a.adx", "A Title", "", "0" * 64))
