@@ -30,6 +30,7 @@ Nothing here has been played on a Switch yet; the UI says so.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import struct
@@ -408,38 +409,86 @@ def _pack_path(layout: Layout, pack: str, parts: tuple[str, ...], leaf: str) -> 
     return target
 
 
+def _case_twin(path: Path) -> Path:
+    """The file already on disk under another case, if there is one."""
+    for sibling in (path.parent.iterdir() if path.parent.is_dir() else ()):
+        if conflict_key(sibling.name) == conflict_key(path.name) and sibling.name != path.name:
+            return sibling
+    return path
+
+
+def _commit_one(scratch: Path, path: Path, overwrite: bool) -> None:
+    """Put a checked scratch file in place: a no-clobber link for a new
+    file, a replace when overwrite was chosen."""
+    if overwrite:
+        os.replace(scratch, path)
+        return
+    try:
+        os.link(scratch, path)
+    except FileExistsError:
+        raise Refusal(f"{path.name} appeared while Studio was writing it.")
+    except OSError:
+        with open(scratch, "rb") as src, open(path, "xb") as out:
+            out.write(src.read())
+
+
+def _write_files(items: list[tuple[Path, bytes]], overwrite: bool) -> None:
+    """Write files that belong together, all of them or none.
+
+    Every file is written to a scratch beside its target and read back
+    before any target changes. Then the targets are committed one by
+    one; a file being replaced is first moved aside, not deleted. If
+    any commit fails, the ones already made are taken out and the moved
+    files put back, so a pair (a graffiti .prs and its .grf) is never
+    left half new."""
+    items = [(_case_twin(path), data) for path, data in items]
+    for path, _data in items:
+        if path.exists() and not overwrite:
+            raise Refusal(f"{path.name} is already in this pack. Choose to replace it, "
+                          "or use another pack.", code="exists")
+    scratches: list[Path] = []
+    asides: list[tuple[Path, Path]] = []
+    committed: list[Path] = []
+    try:
+        for path, data in items:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            scratch = path.parent / f".encore-studio-{uuid.uuid4().hex}.tmp"
+            scratches.append(scratch)
+            with open(scratch, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if scratch.read_bytes() != data:
+                raise Refusal(f"{path.name} did not read back as written. Nothing was kept.")
+        try:
+            for (path, _data), scratch in zip(items, scratches):
+                if overwrite and path.exists():
+                    aside = path.parent / f".encore-studio-{uuid.uuid4().hex}.old"
+                    os.replace(path, aside)
+                    asides.append((aside, path))
+                _commit_one(scratch, path, overwrite)
+                committed.append(path)
+        except BaseException:
+            for path in committed:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            for aside, path in asides:
+                with contextlib.suppress(OSError):
+                    os.replace(aside, path)
+            raise
+        for aside, _path in asides:
+            with contextlib.suppress(OSError):
+                aside.unlink()
+    finally:
+        for scratch in scratches:
+            if scratch.exists():
+                scratch.unlink()
+
+
 def _write_new(path: Path, data: bytes, overwrite: bool) -> None:
     """Scratch beside the target, read back, then a no-clobber commit
     unless overwrite was chosen."""
-    for sibling in (path.parent.iterdir() if path.parent.is_dir() else ()):
-        if conflict_key(sibling.name) == conflict_key(path.name) and sibling.name != path.name:
-            path = sibling
-    if path.exists() and not overwrite:
-        raise Refusal(f"{path.name} is already in this pack. Choose to replace it, "
-                      "or use another pack.", code="exists")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    scratch = path.parent / f".encore-studio-{uuid.uuid4().hex}.tmp"
-    try:
-        with open(scratch, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if scratch.read_bytes() != data:
-            raise Refusal(f"{path.name} did not read back as written. Nothing was kept.")
-        if overwrite:
-            os.replace(scratch, path)
-        else:
-            try:
-                os.link(scratch, path)
-            except FileExistsError:
-                raise Refusal(f"{path.name} appeared while Studio was writing it.")
-            except OSError:
-                with open(scratch, "rb") as src, open(path, "xb") as out:
-                    out.write(src.read())
-            scratch.unlink()
-    finally:
-        if scratch.exists():
-            scratch.unlink()
+    _write_files([(path, data)], overwrite)
 
 
 @dataclass(frozen=True)
@@ -486,8 +535,9 @@ def make_graffiti(layout: Layout, png: str | Path, slot: StockGraffiti,
     if not overwrite and (texture.exists() or preview.exists()):
         raise Refusal(f"{slot.stem} is already in {pack}. Choose to replace it, "
                       "or use another pack.", code="exists")
-    _write_new(texture, encode_dxt3(cw, ch, rgba), overwrite)
-    _write_new(preview, encode_tga(cw, ch, rgba), overwrite)
+    # The two files are one graffiti: written together or not at all.
+    _write_files([(texture, encode_dxt3(cw, ch, rgba)),
+                  (preview, encode_tga(cw, ch, rgba))], overwrite)
     return GraffitiResult(texture.parents[3].name, texture, preview, (cw, ch),
                           fitted, tuple(notes))
 
