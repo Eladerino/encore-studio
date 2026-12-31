@@ -195,6 +195,10 @@ class RacesLockSpaceCard(Base):
         plan.card_fingerprint = dict(plan.card_fingerprint, volume_bytes=1)
         with self.assertRaises(Refusal) as cm:
             apply_plan(self.layout, plan)
+        self.assertEqual(cm.exception.code, "plan_edited")
+        tx._seal_plan(plan)  # past the seal, the fingerprint still holds
+        with self.assertRaises(Refusal) as cm:
+            apply_plan(self.layout, plan)
         self.assertEqual(cm.exception.code, "wrong_card")
 
 

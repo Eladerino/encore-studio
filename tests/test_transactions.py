@@ -11,7 +11,7 @@ from encore_studio import (
     plan_adopt_unmanaged, plan_remove_library_tracks, startup_status,
     undo_last,
 )
-from encore_studio.transactions import Operation, Plan
+from encore_studio.transactions import Operation, Plan, _seal_plan
 
 
 @unittest.skipUnless(has_ffmpeg(), "ffmpeg needed for synthetic ADX")
@@ -196,6 +196,12 @@ class TransactionTests(unittest.TestCase):
             plan = Plan("hostile", operations=[Operation(
                 "remove", target, None, None, 0, "0" * 64, 1)])
             plan.card_free_bytes = plan.library_free_bytes = 10**9
+            with self.assertRaises(Refusal) as cm:
+                apply_plan(self.layout, plan)
+            self.assertEqual(cm.exception.code, "plan_edited")
+            # Sealed as if a planner had made it, it still cannot
+            # reach a forbidden target.
+            _seal_plan(plan)
             with self.assertRaises(Refusal) as cm:
                 apply_plan(self.layout, plan)
             self.assertEqual(cm.exception.code, "forbidden_target")

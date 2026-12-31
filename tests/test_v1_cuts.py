@@ -22,7 +22,7 @@ from encore_studio import (
     plan_enable_tracks, plan_install_tracks, plan_missing_folder_repair,
     render_mix_no_loop,
 )
-from encore_studio.transactions import Operation, Plan
+from encore_studio.transactions import Operation, Plan, _seal_plan
 
 
 def adx_bytes(fill=1):
@@ -86,6 +86,12 @@ class CutSurfaceTests(Base):
             plan = Plan("hostile", operations=[Operation(
                 "remove", target, None, None, 0, "0" * 64, 1)])
             plan.card_free_bytes = plan.library_free_bytes = 10**9
+            with self.assertRaises(Refusal) as cm:
+                apply_plan(layout, plan)
+            self.assertEqual(cm.exception.code, "plan_edited")
+            # Sealed as if a planner had made it, it still cannot
+            # reach a forbidden target.
+            _seal_plan(plan)
             with self.assertRaises(Refusal) as cm:
                 apply_plan(layout, plan)
             self.assertEqual(cm.exception.code, "forbidden_target", target)

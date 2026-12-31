@@ -576,5 +576,73 @@ class PinsExtrasValidationTests(unittest.TestCase):
             self.assertEqual(cm.exception.code, "pins", repr(bad))
 
 
+class PinPathEscapeTests(unittest.TestCase):
+    """A pin's asset, version, exe and licence path become paths under
+    Studio's tools folder. None may climb out of it (row 1879 a)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.base = Path(self.td.name)
+        self.root = self.base / "studio" / "tools"
+        self.settings_file = self.base / "settings.json"
+        patcher = mock.patch.object(tools, "_probe", fake_probe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.zip = make_zip({"ffmpeg.exe": b"FAKE ffmpeg bytes",
+                             "LICENSE.txt": b"test licence"})
+        self.path = self.base / "pins.json"
+        self.good = tools.load_pins()
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def outside_root(self):
+        return sorted(str(p.relative_to(self.base))
+                      for p in self.base.rglob("*")
+                      if not str(p).startswith(str(self.root))
+                      and p.name not in ("studio", "pins.json"))
+
+    def install(self, pins):
+        return tools.install("ffmpeg", opener=opener_for(self.zip),
+                             pins=pins, root=self.root,
+                             settings_file=self.settings_file)
+
+    def test_climbing_version_is_refused_and_writes_nothing_outside(self):
+        pins = pin_for("ffmpeg", self.zip, "ffmpeg.exe", "LICENSE.txt",
+                       version="../../escaped")
+        with self.assertRaises(Refusal) as cm:
+            self.install(pins)
+        self.assertEqual(cm.exception.code, "pins")
+        self.assertEqual(self.outside_root(), [])
+
+    def test_climbing_asset_is_refused_and_writes_nothing_outside(self):
+        pins = pin_for("ffmpeg", self.zip, "ffmpeg.exe", "LICENSE.txt")
+        pins["ffmpeg"]["asset"] = "../../../dropped.zip"
+        with self.assertRaises(Refusal) as cm:
+            self.install(pins)
+        self.assertEqual(cm.exception.code, "pins")
+        self.assertEqual(self.outside_root(), [])
+
+    def test_load_pins_refuses_unsafe_paths(self):
+        cases = [("version", "../x"), ("version", ".."),
+                 ("version", "a/b"), ("version", "C:x"),
+                 ("asset", "../x.zip"), ("asset", "dir/x.zip"),
+                 ("asset", "..\\x.zip"), ("asset", "/abs.zip"),
+                 ("exe", "../ffmpeg.exe"), ("exe", "/bin/ffmpeg.exe"),
+                 ("exe", "C:/ffmpeg.exe"), ("exe", "a/./b.exe"),
+                 ("licence_file", "../LICENSE"),
+                 ("licence_file", "a\\LICENSE")]
+        for key, value in cases:
+            raw = json.loads(json.dumps(self.good))
+            raw["ffmpeg"][key] = value
+            self.path.write_text(json.dumps(raw), encoding="utf-8")
+            with self.assertRaises(Refusal, msg=f"{key}={value!r}") as cm:
+                tools.load_pins(self.path)
+            self.assertEqual(cm.exception.code, "pins", f"{key}={value!r}")
+
+    def test_shipped_pins_still_load(self):
+        self.assertIn("ffmpeg", tools.load_pins())
+
+
 if __name__ == "__main__":
     unittest.main()

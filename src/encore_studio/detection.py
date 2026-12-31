@@ -36,6 +36,14 @@ OLD_FOLDER_MESSAGE = (
 )
 
 
+LOOSE_ENCORE_MESSAGE = (
+    "This jsrf-encore folder is not inside a switch folder, so Encore on "
+    "the Switch does not read it, and it is not an Encore install folder "
+    "either (game, save and settings in one folder). Studio will not "
+    "change it. Choose the SD card, its switch folder, switch/jsrf-encore, "
+    "or the install folder itself.")
+
+
 @dataclass(frozen=True)
 class TargetWords:
     """How the UI names the chosen target, per kind. Every
@@ -191,9 +199,23 @@ def _looks_like_install(folder: Path) -> bool:
     save = find_child(folder, "save")
     if save is None or not save.is_dir():
         return False
-    if find_child(folder, "options.txt") is not None:
+    if find_child(folder, "options.txt") is None and \
+            find_child(folder, "settings") is None:
+        return False
+    # game/, save/ and a settings file are common names, so on their
+    # own they would admit plenty of folders that are not Encore. One
+    # sign of Encore itself is needed as well: the Windows engine, the
+    # custom_tracks folder Encore reads, or the player's own JSRF in
+    # game/ (default.xbe or a disc image), which is what Encore runs.
+    engine = find_child(folder, "engine")
+    if engine is not None and engine.is_dir():
+        exe = find_child(engine, "jsrf_recomp.exe")
+        if exe is not None and exe.is_file():
+            return True
+    tracks = find_child(folder, "custom_tracks")
+    if tracks is not None and tracks.is_dir():
         return True
-    return find_child(folder, "settings") is not None
+    return classify_own_game(game).state != "missing"
 
 
 def detect_layout(path: str | Path,
@@ -223,8 +245,19 @@ def detect_layout(path: str | Path,
                       "Encore install folder instead.",
                       code="too_deep")
     if name == GAME_FOLDER:
-        return _layout("game", "This is the JSRF Encore folder itself.", p.parent, p,
-                       library_base)
+        # The name alone is not enough: Encore on the Switch reads
+        # switch/jsrf-encore and no other, so a jsrf-encore folder
+        # anywhere else (a download, a backup copy, a source tree) is
+        # only Encore if it is an install folder in its own right.
+        if ascii_fold(p.parent.name) == "switch":
+            return _layout("game", "This is the JSRF Encore folder itself.",
+                           p.parent, p, library_base)
+        if _looks_like_install(p):
+            return _layout("install",
+                           "This is a JSRF Encore install folder (game, "
+                           "saves and settings in one folder).",
+                           p.parent, p, library_base, kind="install")
+        raise Refusal(LOOSE_ENCORE_MESSAGE, code="loose_encore_folder")
 
     # A switch folder has jsrf-encore directly inside it; an SD root
     # has switch/jsrf-encore. A folder holding both (the inner folder
@@ -245,6 +278,15 @@ def detect_layout(path: str | Path,
                       f"{switch.name}/{nested.name}. Move or remove the other "
                       "one, or choose the switch folder itself, so Studio "
                       "changes the right one.", code="two_encore_folders")
+    if direct is not None and nested is None and \
+            ascii_fold(p.name) != "switch":
+        # A jsrf-encore folder inside something that is not a switch
+        # folder is not where Encore on the Switch looks. Only an
+        # install folder of that name (checked below with the other
+        # install shapes) is Encore here.
+        if not _looks_like_install(direct):
+            raise Refusal(LOOSE_ENCORE_MESSAGE, code="loose_encore_folder")
+        direct = None
     if direct is not None:
         return _layout("switch", "This looks like the switch folder on your SD card.", p, direct,
                        library_base)

@@ -6,6 +6,7 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest import mock
 from pathlib import Path
 
 from helpers import has_ffmpeg, make_card, tone_wav, tree_snapshot
@@ -202,6 +203,73 @@ class GraffitiPackTests(Base):
         with self.assertRaises(Refusal):
             mods.make_graffiti(self.layout, self.art, slot)
         mods.make_graffiti(self.layout, self.art, slot, overwrite=True)
+
+    def _pack_tex(self):
+        return self.library / "mods" / "My graffiti" / "Media" / "Mark" / "TEX"
+
+    def _leftovers(self):
+        tex = self._pack_tex()
+        return sorted(p.name for p in tex.iterdir()
+                      if p.name.startswith(".encore-studio-")) \
+            if tex.is_dir() else []
+
+    def test_a_failed_preview_leaves_no_half_pair(self):
+        # Row 1879 d: the .prs was written before the .grf was made.
+        slot = mods.stock_graffiti(self.layout)[0]
+        with mock.patch.object(mods, "encode_tga",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                mods.make_graffiti(self.layout, self.art, slot)
+        tex = self._pack_tex()
+        self.assertFalse((tex / "grf_0_1.prs").exists())
+        self.assertFalse((tex / "grf_0_1.grf").exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_a_failed_second_commit_takes_the_first_back(self):
+        slot = mods.stock_graffiti(self.layout)[0]
+        real = mods._commit_one
+        calls = []
+
+        def flaky(scratch, path, overwrite):
+            calls.append(path.name)
+            if len(calls) == 2:
+                raise OSError("card pulled")
+            real(scratch, path, overwrite)
+
+        with mock.patch.object(mods, "_commit_one", flaky):
+            with self.assertRaises(OSError):
+                mods.make_graffiti(self.layout, self.art, slot)
+        tex = self._pack_tex()
+        self.assertEqual(calls, ["grf_0_1.prs", "grf_0_1.grf"])
+        self.assertFalse((tex / "grf_0_1.prs").exists())
+        self.assertFalse((tex / "grf_0_1.grf").exists())
+        self.assertEqual(self._leftovers(), [])
+
+    def test_a_failed_replace_puts_the_old_pair_back(self):
+        slot = mods.stock_graffiti(self.layout)[0]
+        first = mods.make_graffiti(self.layout, self.art, slot)
+        old = (first.texture.read_bytes(), first.preview.read_bytes())
+        other = self.base / "other.png"
+        other.write_bytes(png(64, 64, art(64, 64)))
+        real = mods._commit_one
+        calls = []
+
+        def flaky(scratch, path, overwrite):
+            calls.append(path.name)
+            if len(calls) == 2:
+                raise OSError("card pulled")
+            real(scratch, path, overwrite)
+
+        with mock.patch.object(mods, "_commit_one", flaky):
+            with self.assertRaises(OSError):
+                mods.make_graffiti(self.layout, other, slot, overwrite=True)
+        self.assertEqual((first.texture.read_bytes(),
+                          first.preview.read_bytes()), old)
+        self.assertEqual(self._leftovers(), [])
+        # And a replace that works changes both.
+        second = mods.make_graffiti(self.layout, other, slot, overwrite=True)
+        self.assertNotEqual(second.preview.read_bytes(), old[1])
+        self.assertEqual(self._leftovers(), [])
 
     def test_other_sizes_are_fitted_and_said(self):
         slot = [s for s in mods.stock_graffiti(self.layout) if s.size == 2][0]

@@ -2273,6 +2273,11 @@ class StudioWindow(QMainWindow):
         self.recovery_id = ""; self.recovery_action = ""
         self.convert_ack = False; self.convert_probe = None
         self.convert_probe_note = ""
+        # The song check runs FFmpeg, which can take up to its 30 s
+        # timeout, so it runs in a worker (row 1879 f). The generation
+        # drops a result for a song that is no longer the chosen one.
+        self._audio_probe_gen = 0
+        self._audio_probe_pending = False
         self.convert_loop = False; self.convert_loop_start = "0.0"
         self.join_picks = []; self.join_name = "My Joined Track"
         self.join_fade = "4.0"; self.join_loop = False  # play once by default, as Convert (row 91 gate)
@@ -4561,8 +4566,8 @@ class StudioWindow(QMainWindow):
                  human_bytes(plan.card_byte_cost),
                  human_bytes(max(0, plan.card_free_bytes - plan.card_byte_cost))),
                 ("This PC", human_bytes(plan.library_free_bytes),
-                 human_bytes(plan.library_byte_cost),
-                 human_bytes(max(0, plan.library_free_bytes - plan.library_byte_cost)))]
+                 human_bytes(plan.library_peak_bytes),
+                 human_bytes(max(0, plan.library_free_bytes - plan.library_peak_bytes)))]
         for i, cells in enumerate(rows):
             w = QWidget()
             if i == 0:
@@ -4972,12 +4977,38 @@ class StudioWindow(QMainWindow):
         # snapshot so the page stops showing the old status.
         self._invalidate_tools()
         if self.convert_source and self.convert_probe is None:
-            try:
-                self.convert_probe = probe_audio(self.convert_source)
-                self.convert_probe_note = ""
-            except Exception as exc:
-                self.convert_probe_note = str(exc)
+            self._kick_audio_probe()
         self.render()
+
+    def _kick_audio_probe(self):
+        """Read the chosen song's length with FFmpeg in a worker, so a
+        slow or stuck FFmpeg never freezes the window. The result is
+        kept only if the same song is still chosen when it lands."""
+        source = self.convert_source
+        if source is None or self._closing:
+            return
+        self._audio_probe_gen += 1
+        gen = self._audio_probe_gen
+        self.convert_probe = None
+        self.convert_probe_note = ""
+        self._audio_probe_pending = True
+
+        def settle(probe, problem):
+            if self._closing or not _still_alive(self):
+                return
+            if gen != self._audio_probe_gen or source != self.convert_source:
+                return  # another song was chosen meanwhile
+            self._audio_probe_pending = False
+            self.convert_probe = probe
+            self.convert_probe_note = problem
+            if self.busy:
+                return
+            if not isinstance(QApplication.focusWidget(), QLineEdit):
+                self.render()
+
+        self._run_job(lambda _emit: probe_audio(source),
+                      lambda probe: settle(probe, ""),
+                      lambda message: settle(None, str(message)))
 
     def _pick_song(self):
         picked, _ = QFileDialog.getOpenFileName(
@@ -5001,11 +5032,10 @@ class StudioWindow(QMainWindow):
             self.convert_ack = False  # the silence choice is per song
             self.convert_loop = False; self.convert_loop_start = "0.0"
             self.convert_probe = None; self.convert_probe_note = ""
+            self._audio_probe_gen += 1  # drop a check of the last song
+            self._audio_probe_pending = False
             if self._ffmpeg_status().available:
-                try:
-                    self.convert_probe = probe_audio(self.convert_source)
-                except Exception as exc:
-                    self.convert_probe_note = str(exc)
+                self._kick_audio_probe()
             self.render()
 
     def _radio(self, title, body, on=False, locked=False, on_click=None):
@@ -5062,6 +5092,9 @@ class StudioWindow(QMainWindow):
         elif self.convert_probe_note:
             lb.addWidget(banner("y", "FFmpeg could not read that song",
                                 self.convert_probe_note))
+        elif self._audio_probe_pending and src is not None:
+            lb.addWidget(note("FFmpeg is reading the song's length. You can "
+                              "carry on choosing the settings meanwhile."))
         lb.addWidget(lbl("Audio stream"))
         lb.addWidget(note("The first audio stream is used. Studio does not "
                           "list streams in this version."))
