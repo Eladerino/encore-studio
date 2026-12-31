@@ -271,6 +271,50 @@ class GraffitiPackTests(Base):
         self.assertNotEqual(second.preview.read_bytes(), old[1])
         self.assertEqual(self._leftovers(), [])
 
+    def test_a_failed_copy_without_hard_links_leaves_no_partial_file(self):
+        # Sudo's review of the pair fix: where hard links are refused,
+        # a copy failing half way left a truncated .grf behind.
+        slot = mods.stock_graffiti(self.layout)[0]
+        real_open = open
+
+        class HalfWriter:
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.fh.close()
+                return False
+
+            def write(self, data):
+                self.fh.write(data[:len(data) // 2])
+                self.fh.flush()
+                raise OSError("card pulled")
+
+            def flush(self):
+                self.fh.flush()
+
+            def fileno(self):
+                return self.fh.fileno()
+
+        def fake_open(path, mode="r", *a, **k):
+            fh = real_open(path, mode, *a, **k)
+            if mode == "xb" and str(path).endswith(".grf"):
+                return HalfWriter(fh)
+            return fh
+
+        with mock.patch.object(mods.os, "link",
+                               side_effect=PermissionError("no links")), \
+                mock.patch("builtins.open", fake_open):
+            with self.assertRaises(OSError):
+                mods.make_graffiti(self.layout, self.art, slot)
+        tex = self._pack_tex()
+        self.assertFalse((tex / "grf_0_1.prs").exists())
+        self.assertFalse((tex / "grf_0_1.grf").exists())
+        self.assertEqual(self._leftovers(), [])
+
     def test_other_sizes_are_fitted_and_said(self):
         slot = [s for s in mods.stock_graffiti(self.layout) if s.size == 2][0]
         result = mods.make_graffiti(self.layout, self.art, slot)

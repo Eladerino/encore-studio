@@ -428,8 +428,20 @@ def _commit_one(scratch: Path, path: Path, overwrite: bool) -> None:
     except FileExistsError:
         raise Refusal(f"{path.name} appeared while Studio was writing it.")
     except OSError:
-        with open(scratch, "rb") as src, open(path, "xb") as out:
-            out.write(src.read())
+        # No hard links here (FAT/exFAT, some shares): an exclusive
+        # copy instead. If the copy fails part way, the partial file is
+        # removed here, because the caller only rolls back targets that
+        # were committed whole (Sudo's review of row 2038, d).
+        out = open(path, "xb")
+        try:
+            with out, open(scratch, "rb") as src:
+                out.write(src.read())
+                out.flush()
+                os.fsync(out.fileno())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                path.unlink()
+            raise
 
 
 def _write_files(items: list[tuple[Path, bytes]], overwrite: bool) -> None:
