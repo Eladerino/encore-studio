@@ -218,6 +218,45 @@ class SnapshotTests(unittest.TestCase):
                       "the tool snapshot to recompute")
             self.assertEqual(len(calls), 4)
 
+    def test_song_check_runs_off_the_window_thread(self):
+        # Row 1879 f: choosing a song ran FFmpeg on the window's own
+        # thread, so a slow FFmpeg froze the window for up to 30 s.
+        from encore_studio import qt_app as qa
+        from encore_studio.converter import AudioProbe, FfmpegStatus
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        first = Path(tmp.name) / "First Song.wav"
+        second = Path(tmp.name) / "Second Song.wav"
+        for song in (first, second):
+            song.write_bytes(b"RIFF" + bytes(40))
+        release = threading.Event()
+        self.addCleanup(release.set)
+        on_gui_thread = []
+
+        def slow_probe(path):
+            on_gui_thread.append(
+                threading.current_thread() is threading.main_thread())
+            release.wait(5)
+            return AudioProbe(Path(path), Path(path).name, 44, 12.5)
+
+        picks = iter([(str(first), ""), (str(second), "")])
+        with mock.patch.object(qa, "probe_audio", slow_probe), \
+                mock.patch.object(qa.QFileDialog, "getOpenFileName",
+                                  side_effect=lambda *a, **k: next(picks)):
+            win = self._window_with_card(qa)
+            win._ffmpeg_status = lambda: FfmpegStatus(True, "ffmpeg", "ok")
+            started = time.monotonic()
+            win._pick_song()
+            win._pick_song()  # a second song before the first check ends
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertIsNone(win.convert_probe)
+            self.assertTrue(win._audio_probe_pending)
+            release.set()
+            _wait_for(self, lambda: not win._audio_probe_pending,
+                      "the song check")
+            self.assertEqual(on_gui_thread, [False, False])
+            self.assertEqual(win.convert_probe.name, second.name)
+
     def test_zip_preparation_goes_through_the_worker(self):
         from encore_studio import qt_app as qa
         from encore_studio.transactions import Plan
