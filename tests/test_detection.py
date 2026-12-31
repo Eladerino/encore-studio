@@ -164,6 +164,7 @@ class InstallTargetTests(unittest.TestCase):
         (second / "game").mkdir(parents=True)
         (second / "save").mkdir()
         (second / "options.txt").write_text("x")
+        (second / "custom_tracks").mkdir()  # a sign of Encore itself
         with self.assertRaises(Refusal) as cm:
             self.detect(both)
         self.assertEqual(cm.exception.code, "two_install_folders")
@@ -260,6 +261,87 @@ class OwnGameTests(unittest.TestCase):
         lines = {l.id: l for l in checklist(detect_layout(root, library_base=Path(self.td.name) / 'Documents' / 'Encore Studio'))}
         self.assertEqual(lines["media"].status, "warning")
         self.assertIn("Studio's own observation", lines["media"].detail)
+
+
+class LooseFolderTests(unittest.TestCase):
+    """Detection needs a sign of Encore, not just a folder name or the
+    common names game, save and options.txt (row 1879 b)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.base = Path(self.td.name)
+        self.library = self.base / "Documents" / "Encore Studio"
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def detect(self, path):
+        return detect_layout(path, library_base=self.library)
+
+    def test_any_folder_named_jsrf_encore_is_not_enough(self):
+        loose = self.base / "Downloads" / "jsrf-encore"
+        (loose / "src").mkdir(parents=True)
+        for chosen in (loose, loose.parent):
+            with self.assertRaises(Refusal) as cm:
+                self.detect(chosen)
+            self.assertEqual(cm.exception.code, "loose_encore_folder",
+                             str(chosen))
+
+    def test_a_copied_card_folder_off_the_card_is_not_enough(self):
+        # The Switch folder copied to the PC: Encore never reads it.
+        loose = self.base / "backup" / "jsrf-encore"
+        loose.mkdir(parents=True)
+        (loose / "jsrf-encore.nro").write_bytes(b"nro")
+        with self.assertRaises(Refusal) as cm:
+            self.detect(loose)
+        self.assertEqual(cm.exception.code, "loose_encore_folder")
+
+    def test_game_save_and_options_alone_are_not_an_install(self):
+        other = self.base / "Some Other Game"
+        (other / "game").mkdir(parents=True)
+        (other / "save").mkdir()
+        (other / "options.txt").write_text("volume=3\n")
+        for chosen in (other, self.base):
+            with self.assertRaises(Refusal) as cm:
+                self.detect(chosen)
+            self.assertEqual(cm.exception.code, "misclick", str(chosen))
+
+    def test_each_sign_of_encore_admits_an_install(self):
+        for sign in ("custom_tracks", "engine", "xbe", "iso"):
+            folder = self.base / f"install-{sign}"
+            (folder / "game").mkdir(parents=True)
+            (folder / "save").mkdir()
+            (folder / "options.txt").write_text("x")
+            if sign == "custom_tracks":
+                (folder / "custom_tracks").mkdir()
+            elif sign == "engine":
+                (folder / "engine").mkdir()
+                (folder / "engine" / "jsrf_recomp.exe").write_bytes(b"e")
+            elif sign == "xbe":
+                (folder / "game" / "default.xbe").write_bytes(b"x")
+            else:
+                (folder / "game" / "My Copy.iso").write_bytes(b"i")
+            self.assertEqual(self.detect(folder).kind, "install", sign)
+
+    def test_install_named_jsrf_encore_off_the_card_is_an_install(self):
+        install = self.base / "Games" / "jsrf-encore"
+        (install / "game").mkdir(parents=True)
+        (install / "save").mkdir()
+        (install / "options.txt").write_text("x")
+        (install / "custom_tracks").mkdir()
+        for chosen in (install, install.parent):
+            layout = self.detect(chosen)
+            self.assertEqual(layout.kind, "install", str(chosen))
+            self.assertEqual(layout.game_dir, install)
+
+    def test_switch_shapes_still_detected(self):
+        card = self.base / "SD"
+        (card / "switch" / "jsrf-encore").mkdir(parents=True)
+        for chosen in (card, card / "switch", card / "switch" / "jsrf-encore"):
+            self.assertEqual(self.detect(chosen).game_dir.name, "jsrf-encore")
+        upper = self.base / "SD2" / "Switch" / "jsrf-encore"
+        upper.mkdir(parents=True)
+        self.assertEqual(self.detect(upper.parent).game_dir, upper)
 
 
 if __name__ == "__main__":
