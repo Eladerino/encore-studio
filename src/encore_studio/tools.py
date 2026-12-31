@@ -92,6 +92,15 @@ class LoopCheck:
 
 # ------------------------------------------------------------------ pins
 
+_PLAIN_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+
+
+def _plain_part(text: str) -> bool:
+    """One plain file or folder name: letters, digits and . _ + -,
+    starting with a letter or digit, and never a .. climb."""
+    return bool(_PLAIN_PART.fullmatch(text)) and ".." not in text
+
+
 def load_pins(pins_path: Path | None = None) -> dict:
     """The shipped download pins, validated. A damaged pin file means
     no downloads, said plainly; lookup of tools already present is not
@@ -125,6 +134,25 @@ def load_pins(pins_path: Path | None = None) -> dict:
             raise Refusal(f"Studio's download list entry for "
                           f"{_LABELS[name]} has no usable checksum, "
                           "so it cannot download it.", code="pins")
+        # The asset and the version become path parts under Studio's
+        # tools folder (the download is saved as partial/<asset>, the
+        # install goes to tools/<tool>/<version>, and a replaced
+        # version is moved aside and deleted). Each must be one plain
+        # name, so no pin can steer a write, a replace or a delete
+        # outside that folder. The exe and licence paths are members
+        # inside the zip, held to the member rules.
+        for key in ("asset", "version"):
+            if not _plain_part(entry[key]):
+                raise Refusal(f"Studio's download list entry for "
+                              f"{_LABELS[name]} has an unusable {key}, "
+                              "so it cannot download it.", code="pins")
+        for key in ("exe", "licence_file"):
+            if _member_problem(entry[key]) is not None or \
+                    any(part in ("", ".") for part in entry[key].split("/")):
+                raise Refusal(f"Studio's download list entry for "
+                              f"{_LABELS[name]} has an unusable {key} "
+                              "path, so it cannot download it.",
+                              code="pins")
         if not entry["url"].startswith("https://"):
             raise Refusal(f"Studio's download list entry for "
                           f"{_LABELS[name]} is not an https address, "
@@ -506,6 +534,13 @@ def install(name: str, progress=None, cancel=None, opener=None,
     partial = base / f".partial-{uuid.uuid4().hex}"
     partial.mkdir()
     try:
+        # Checked again here, not only in load_pins: install() also
+        # takes a pins dict from its caller.
+        if not _plain_part(pin["asset"]) or not _plain_part(pin["version"]):
+            raise Refusal(f"Studio's download list entry for {label} "
+                          "names a file or folder outside its tools "
+                          "folder, so nothing was downloaded.",
+                          code="pins")
         archive = partial / pin["asset"]
         got = _download(pin["url"], archive, pin["size"], progress,
                         cancel, opener or _default_opener)
