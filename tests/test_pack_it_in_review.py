@@ -116,6 +116,10 @@ class ApplyRechecks(Base):
         plan.card_fingerprint = dict(plan.card_fingerprint, volume_bytes=1)
         with self.assertRaises(Refusal) as cm:
             apply_plan(self.layout, plan)
+        self.assertEqual(cm.exception.code, "plan_edited")
+        tx._seal_plan(plan)  # past the seal, the rechecks still hold
+        with self.assertRaises(Refusal) as cm:
+            apply_plan(self.layout, plan)
         self.assertEqual(cm.exception.code, "wrong_card")
         plan = plan_install_tracks(self.layout, [self.incoming("One.adx")])
         plan.operations[0].source_size = 0  # space-cost bypass attempt
