@@ -4561,8 +4561,8 @@ class StudioWindow(QMainWindow):
                  human_bytes(plan.card_byte_cost),
                  human_bytes(max(0, plan.card_free_bytes - plan.card_byte_cost))),
                 ("This PC", human_bytes(plan.library_free_bytes),
-                 human_bytes(plan.library_byte_cost),
-                 human_bytes(max(0, plan.library_free_bytes - plan.library_byte_cost)))]
+                 human_bytes(plan.library_peak_bytes),
+                 human_bytes(max(0, plan.library_free_bytes - plan.library_peak_bytes)))]
         for i, cells in enumerate(rows):
             w = QWidget()
             if i == 0:

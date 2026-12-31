@@ -6,6 +6,7 @@ import unittest
 
 from encore_studio import (Refusal, apply_plan, plan_install_tracks,
                            plan_undo_last)
+from encore_studio import transactions as tx
 from encore_studio.transactions import apply_undo_plan
 from test_pack_it_in import A, B, Base
 
@@ -63,6 +64,49 @@ class ArmedPlanTests(Base):
         self.assertEqual((self.tracks / "One.adx").read_bytes(), A)
         apply_undo_plan(self.layout, plan_undo_last(self.layout))
         self.assertFalse((self.tracks / "One.adx").exists())
+
+
+class ReviewCountsTheSaveCopy(Base):
+    """e. Review's space check counts the save copy, as apply does."""
+
+    def setUp(self):
+        super().setUp()
+        titled = self.encore / "save" / "TitleData"
+        titled.mkdir()
+        (titled / "big.bin").write_bytes(b"s" * 5000)
+        self.save_bytes = tx._save_copy_bytes(self.layout)
+        self.assertGreater(self.save_bytes, 5000)
+
+    def test_review_refuses_what_apply_would_refuse(self):
+        roomy = plan_install_tracks(self.layout, [self.incoming("One.adx")],
+                                    card_free_bytes=10**12,
+                                    library_free_bytes=10**12)
+        self.assertEqual(roomy.save_copy_bytes, self.save_bytes)
+        self.assertEqual(roomy.library_peak_bytes,
+                         roomy.library_byte_cost + self.save_bytes)
+        self.assertIn("copy of your saves", roomy.summary(self.layout))
+        # Room for the change but not for the save copy before it. The
+        # test folders share one volume, so both free numbers are the
+        # same and the check adds the card and PC costs together.
+        old_fit = roomy.card_byte_cost + roomy.library_byte_cost
+        tight = plan_install_tracks(self.layout, [self.incoming("One.adx")],
+                                    card_free_bytes=old_fit,
+                                    library_free_bytes=old_fit)
+        self.assertFalse(tight.ok)
+        self.assertTrue(any("free space" in r for r in tight.refusals),
+                        tight.refusals)
+        new_fit = roomy.card_byte_cost + roomy.library_peak_bytes
+        just = plan_install_tracks(self.layout, [self.incoming("One.adx")],
+                                   card_free_bytes=new_fit,
+                                   library_free_bytes=new_fit)
+        self.assertTrue(just.ok, just.refusals)
+
+    def test_a_library_only_change_takes_no_save_copy(self):
+        plan = plan_install_tracks(self.layout, [self.incoming("One.adx")],
+                                   destination="library")
+        self.assertEqual(plan.save_copy_bytes, 0)
+        self.assertEqual(plan.library_peak_bytes, plan.library_byte_cost)
+        self.assertNotIn("copy of your saves", plan.summary(self.layout))
 
 
 if __name__ == "__main__":

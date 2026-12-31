@@ -318,6 +318,10 @@ class Plan:
     # after that, so emptying refusals or swapping an operation cannot
     # arm a plan that was never reviewed as it stands.
     sealed: str | None = field(default=None, repr=False, compare=False)
+    # The save copy a card change writes into the PC library before
+    # its first card write, measured when the plan is finished, so
+    # Review's space check and its numbers match the one at apply.
+    save_copy_bytes: int = 0
 
     @property
     def new_bytes(self) -> int:
@@ -347,8 +351,14 @@ class Plan:
         return staged + self.backup_bytes + JOURNAL_ALLOWANCE
 
     @property
+    def library_peak_bytes(self) -> int:
+        """Everything this change needs on the PC at once: the library
+        cost above plus the save copy taken before a card change."""
+        return self.library_byte_cost + self.save_copy_bytes
+
+    @property
     def byte_cost(self) -> int:
-        return self.card_byte_cost + self.library_byte_cost
+        return self.card_byte_cost + self.library_peak_bytes
 
     @property
     def ok(self) -> bool:
@@ -365,9 +375,12 @@ class Plan:
         if self.touches_card:
             text += (f"It needs {human_bytes(self.card_byte_cost)} {target_words(layout.kind).on_low} "
                      f"({human_bytes(self.card_free_bytes)} free) and "
-                     f"{human_bytes(self.library_byte_cost)} on this PC "
+                     f"{human_bytes(self.library_peak_bytes)} on this PC "
                      f"({human_bytes(self.library_free_bytes)} free, including "
-                     f"{human_bytes(self.backup_bytes)} of backups). ")
+                     f"{human_bytes(self.backup_bytes)} of backups"
+                     + (f" and {human_bytes(self.save_copy_bytes)} for the "
+                        "copy of your saves taken first"
+                        if self.save_copy_bytes else "") + "). ")
         else:
             text += (f"It needs {human_bytes(self.library_byte_cost)} on this PC "
                      f"({human_bytes(self.library_free_bytes)} free, including "
@@ -438,11 +451,13 @@ def _space_refusals(card_cost: int, library_cost: int, card_free: int,
 
 def _plan_digest(plan: Plan) -> str:
     """What a plan will do and what refused it, as one hash."""
+    # The volume is left out: apply derives it from the target and
+    # never trusts the plan's (_check_plan_drift).
     def op(o: Operation) -> list:
         return [o.kind, str(o.target),
                 None if o.source is None else str(o.source),
                 o.source_sha256, o.source_size, o.existing_sha256,
-                o.existing_size, o.volume,
+                o.existing_size,
                 None if o.content is None
                 else hashlib.sha256(o.content).hexdigest()]
     body = json.dumps(
@@ -491,8 +506,18 @@ def _finish_plan(layout: Layout, plan: Plan, card_free_bytes: int | None = None,
             plan.card_fingerprint = card_fingerprint(layout)
         except OSError:
             plan.card_fingerprint = None
+    # A card change copies the saves into the library before it writes
+    # to the card, and apply counts that copy (_apply_space). Review
+    # counts it too, or Review could say a change fits that apply then
+    # refuses for space (row 1879 e).
+    plan.save_copy_bytes = 0
+    if any(o.volume == "card" for o in plan.operations):
+        try:
+            plan.save_copy_bytes = _save_copy_bytes(layout)
+        except Refusal as exc:
+            plan.refusals.append(exc.message)
     plan.refusals.extend(_space_refusals(
-        plan.card_byte_cost, plan.library_byte_cost, plan.card_free_bytes,
+        plan.card_byte_cost, plan.library_peak_bytes, plan.card_free_bytes,
         plan.library_free_bytes, plan.same_volume, layout.kind))
     return _seal_plan(plan)
 

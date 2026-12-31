@@ -134,11 +134,17 @@ class SaveCopyTests(Base):
     def test_failed_copy_stops_the_change(self):
         self.add_saves()
         link = self.encore / "game" / "UDATA" / "elsewhere"
+        # Planned before the link appears, so Review passed; the copy
+        # at apply time still stops the change.
+        plan = plan_install_tracks(self.layout, [self.incoming()])
+        self.assertTrue(plan.ok, plan.refusals)
         try:
             link.symlink_to(self.base)
         except OSError:
             self.skipTest("no symlinks here")
-        plan = plan_install_tracks(self.layout, [self.incoming()])
+        # Planned with the link there, Review itself refuses now.
+        self.assertFalse(plan_install_tracks(
+            self.layout, [self.incoming()]).ok)
         with self.assertRaises(Refusal) as cm:
             apply_plan(self.layout, plan)
         self.assertEqual(cm.exception.code, "save_link")
