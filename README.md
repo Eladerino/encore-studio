@@ -92,6 +92,7 @@ own music.
 | **Converter** | Turns your own audio into ADX through FFmpeg (on PATH, picked and checked in the app, or the pinned copy Studio downloads for you). Loops by default: Studio writes the loop points into the ADX header itself, from any point you pick back to the end. Play once is a labelled choice. When vgmstream-cli is available, every looped conversion is read back by it and refused if the loop points differ. | Built, synthetic tests; looping not yet played on a Switch |
 | **Join songs** | Crossfades 2 to 40 of your songs (or ADX tracks) into one looping or play-once track, up to 30 minutes, shown as one entry in Encore's menu. | Built, synthetic tests; long tracks not yet played on a Switch |
 | **Mods** | Builds mod packs on your PC: turns a PNG into the game's graffiti format for a stock slot you pick, or converts your song, looping or played once, to play in place of a stock song. Puts a pack on the card's `mods` folder and takes it off again behind Review, with backups and undo. Stock names come from your game folder by name and size only; Studio never opens or copies game files, and refuses a graffiti slot whose stock file size disagrees with the documented canvas. | Built, synthetic tests; needs the Encore build with mod support, not yet played on a Switch |
+| **Character stats** | Changes the numbers behind each character: stamina, cans, speeds, jump time, turning, what each kind of hit takes, and the finer ones for slopes, the air, half-pipes and walls. Writes changed copies of the character files into a pack on your PC; the game folder is only read. Ported from JSRF Blackbook. | Built, synthetic tests; needs an Encore build that lets packs change characters, not yet tried in the game |
 | **Graffiti shelves** | Checks your own PNG art and keeps it safe in the PC library, ready to make into graffiti. | Built, synthetic tests |
 | **Safety** | Dry-run preview, per-change backups of anything replaced or removed, a journal of every change, and undo that refuses when its checks fail. | Built, synthetic tests |
 | **Save backup** | Copies your saves (`game/UDATA`) and Encore's settings file to the PC before every change to the card and before every undo, reads every file back, and stops the change if the copy fails. A Copy my saves now button too. Putting a copy back is a few steps by hand, written out on the Backups page. | Built, synthetic tests |
@@ -101,7 +102,9 @@ own music.
 <img src="docs/readme/h-never.svg" alt="What it will never do" height="44">
 
 - Launch the game, inject anything, patch the program or run mod code. It is a stager, not a loader.
-- Supply, download, search for, unpack, copy, hash or change your game.
+- Supply, download, search for, unpack or change your game. It lists your game's files by name and
+  size. Only Character stats opens any, when you open that page: it reads your own character files and
+  puts changed copies in a pack for you. Those copies are still your game's files, so keep them.
 - Write to your saves. It reads them to copy them to your PC, and never writes them back to the card;
   putting a copy back is yours to do by hand. Track changes stay away from options and the program.
 - Phone home. There is no account and no telemetry. The only network use is downloading the two
@@ -226,6 +229,8 @@ encore-studio/
 │   ├── saves.py                save copies to the PC before every change
 │   ├── graffiti.py             graffiti shelf checks
 │   ├── mods.py                 mod packs: graffiti and song packs, put on and off the card
+│   ├── gamefiles.py            reading one of your game's files, and changed copies in a pack
+│   ├── stats.py                character stats (ported from JSRF Blackbook)
 │   ├── transactions.py         dry run, backups, journal, undo
 │   ├── archive.py              safe handling of zip archives
 │   └── assets/                 icon, banner and bundled fonts
@@ -277,5 +282,6 @@ Details and file hashes are in [`docs/NOTICES.md`](docs/NOTICES.md).
 - Python, PySide6 and Qt.
 - FFmpeg, supplied by the player for audio preparation.
 - Mod packs follow file formats and paths that the JSRF modding community worked out: neodoso's JSRF graffiti and texture tools (GPL-3.0) for the graffiti texture and preview layout and slot names, and chrisderwahre's JSRF music work (MIT) for where stock songs live. Studio's code is written fresh and copies no code from either.
+- **Character stats is ported from [JSRF Blackbook](https://github.com/Miggas/JSRF-Blackbook) by Miggas** (MIT): what each number means, its units and limits, and how it's found in the file. Blackbook does far more, on its own, for JSRF Rewired.
 
 Unofficial fan project, not affiliated with or endorsed by SEGA. No game data is included.

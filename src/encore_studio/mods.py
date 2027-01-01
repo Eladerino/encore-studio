@@ -22,9 +22,12 @@ the JSRF Graffiti Tool by neodoso (GPL-3.0) and the JSRF Song Mod Tool by
 chrisderwahre (MIT). No code from either is used here; this is Studio's
 own implementation of the documented formats.
 
-The player's game is never read. The stock slot and song names are listed
+Neither kind reads the player's game. The stock slot and song names are listed
 from the game folder by name only, the way the card check already lists
 it, so no name list ships with Studio.
+
+A third kind, character stats, starts from a file of the player's own game
+(see gamefiles.py and stats.py).
 
 Nothing here has been played on a Switch yet; the UI says so.
 """

@@ -237,6 +237,20 @@ format descriptions, and copies no code from these projects:
 The PNG reader, DXT3 encoder and TGA writer are new code under Studio's
 GPL-3.0-only licence.
 
+## JSRF Blackbook (code ported, MIT)
+
+`src/encore_studio/stats.py` is ported from JSRF Blackbook by Miggas
+(https://github.com/Miggas/JSRF-Blackbook, `src/jstats.c` at commit
+27d8203): the table of what each number in a character's file means, with
+its place, unit, limits and wording, and how the block is found, read and
+set. The characters' names are from its `src/main.c`.
+
+MIT licence, Copyright (c) 2026 Miggas. The full text is in
+`packaging/licences/JSRF-Blackbook-MIT.txt` and, in a release, in the
+`licences/` folder. Blackbook's own notes credit Jet2, the decompilation of
+the game, and neodoso's JSRF ModTool and blog for facts about the formats.
+No file of the game is in either project.
+
 ## ADX, CRI, and game data
 
 ADX is a CRI Middleware format and mark. Encore Studio writes ADX-format files

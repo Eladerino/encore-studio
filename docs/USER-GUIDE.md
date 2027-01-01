@@ -168,8 +168,32 @@ the next time Encore starts, not mid-game.
   undo like every other change. **Take off card** removes it the same way.
 
 Studio lists stock graffiti and songs from your game folder by file name
-and size only. It never opens, hashes or copies game files, and mod files never count
-toward the 64 custom tracks.
+and size only. Mod files never count toward the 64 custom tracks.
+
+## Character stats
+
+**Character stats**, on Mods, has the numbers behind each character: stamina
+and cans, speeds, jump time, how hard they fall, turning, how near a rail has
+to be, and what each kind of hit takes. **Advanced** has the finer ones:
+slopes, the air, half-pipes, walls, and moving with the invincible item.
+
+Type a number, or empty the box for the game's own. What you changed is
+yellow, with the game's number beside it. Numbers you have typed stay while
+you look at other pages, until you save them, drop them, choose another folder
+or close Studio. **All as in the game** puts one character back.
+
+**Save to my pack** reads the character's file in your game folder and writes
+a changed copy into the pack `My characters` on your PC. This is the only
+part of Studio that opens your game's files, and it never writes to the game
+folder. Put the pack on under Mods, like any other. The copies are files from
+your own game, so keep the pack for yourself.
+
+The height of a jump, and how long a boost or a wallride lasts, are in the
+game's program and the same for everyone, so they are not here.
+
+This needs an Encore build that lets mod packs change characters. Without it
+the game goes on reading its own stored copy of every character it has loaded
+before. It has not been tried in the game yet.
 
 ## Graffiti shelves
 

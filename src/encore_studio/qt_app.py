@@ -96,6 +96,9 @@ from .mods import (GRAFFITI_DIR, NO_GAME_NAMES, UNTESTED_NOTE, list_packs,
                    plan_pack_on_card, song_target, stock_graffiti, stock_songs,
                    clean_song_name, default_song_title, tape_unshown,
                    graffiti_target)
+from .stats import (ADVANCED_GROUPS, GROUPS, MAIN_GROUPS, STATS, STATS_NOTE,
+                    edited_block, get_stat, list_characters, parse_value,
+                    same_shown, save_characters, show)
 from .library import default_library_dir, nearest_existing
 from .titles import (ARTIST_NOTE, FALLBACK_FONT_NOTE, HONESTY_ENTRY,
                      TRACKS_PAGE_LINE, artist_problem, banner_preview,
@@ -2258,6 +2261,14 @@ class StudioWindow(QMainWindow):
         self.jump = "All"; self.g_jump = "All"; self.preview = "Checker"
         self.shelf = "m"; self.sel_png = None; self.png_note = ""
         self.mods_note = ""; self.graffiti_note = ""
+        # Character stats: what was read, for which layout, and what has
+        # been typed and not saved yet ({file: {place: text}}), which
+        # outlives the page and a cancelled visit but not the folder.
+        self._stats_for = None; self._stats_list = None
+        self._stats_error = ""; self._stats_thread = None
+        self._stats_gen = 0
+        self.stats_pick = ""; self.stats_part = "Main"; self.stats_edits = {}
+        self._stats_scroll = 0
         self.notice = ""  # a plain info line, shown once, cleared on go()
         self.convert_source = None; self.convert_name = ""
         self.convert_start = "0.0"; self.convert_end = ""
@@ -2827,7 +2838,7 @@ class StudioWindow(QMainWindow):
             return self.go(self._about_return)
         self.go({"review": self.plan_back, "convert": "tracks",
                  "convert_review": "convert", "rename": "tracks",
-                 "join": "tracks",
+                 "join": "tracks", "stats": "mods",
                  "recovery": "backups",
                  "done": self.plan_back}.get(self.page, "card"))
 
@@ -3531,7 +3542,7 @@ class StudioWindow(QMainWindow):
         w = QWidget(); b = hbox(w, (22, 6, 22, 0), 8)
         active = {"card": "card", "tracks": "tracks", "convert": "tracks",
                   "convert_review": "tracks", "graffiti": "graffiti",
-                  "mods": "mods",
+                  "mods": "mods", "stats": "mods",
                   "join": "tracks",
                   "backups": "backups", "recovery": "backups",
                   "rename": "tracks",
@@ -3642,7 +3653,7 @@ class StudioWindow(QMainWindow):
                 "join": self._join,
                 "review": self._review, "working": self._working,
                 "done": self._done, "graffiti": self._graffiti,
-                "mods": self._mods,
+                "mods": self._mods, "stats": self._stats,
                 "backups": self._backups, "recovery": self._recovery,
                 "rename": self._rename,
                 "about": self._about, "about_windows": self._about_windows,
@@ -3889,7 +3900,7 @@ class StudioWindow(QMainWindow):
                                 ("expected_changes", "expected changes"),
                                 ("extra", "extra"), ("refused", "refused")))
                     + ". Unknown is not broken: it can just mean a newer or "
-                      "older Encore. Studio never reads or hashes your game, "
+                      "older Encore. This check never reads or hashes your game, "
                       "and this proves integrity only, not where the package "
                       "came from."))
             hb.addLayout(col, 1); rows.append(head)
@@ -4903,6 +4914,10 @@ class StudioWindow(QMainWindow):
                 "SONG READY": "A checked song in a pack on this PC only. "
                               f"{self._tw.the_cap} was not touched until "
                               "you put the pack on it.",
+                "STATS SAVED": "Checked copies of the character files in "
+                               "a pack on this PC only. Your game folder "
+                               f"was only read, and {self._tw.the} was not "
+                               "touched until you put the pack on it.",
                 "JOINED": "A checked file in your PC library only. "
                           f"{self._tw.the_cap} was not touched.",
                 "SAVES COPIED": "A copy on this PC, read back file by file "
@@ -4924,7 +4939,7 @@ class StudioWindow(QMainWindow):
         # safe-removal note and the card-reader rail are for card writes.
         pc_only = self.done_title in ("TOOLS READY", "CONVERTED", "COPIED",
                                       "GRAFFITI MADE", "SONG READY",
-                                      "JOINED", "SAVES COPIED")
+                                      "STATS SAVED", "JOINED", "SAVES COPIED")
         rows = [head, L(self.done_text + ("" if tools_done else
                         " Studio did not write to your saves."),
                         14.5, W, wrap=True),
@@ -5885,8 +5900,9 @@ class StudioWindow(QMainWindow):
                             "behind Review."))
         rail = help_rail("Mods", [
             "<b>Replace a song</b> converts your song to play in place "
-            "of a stock song. Both it and graffiti, made on the "
-            "<b>Graffiti</b> tab, build a pack on this PC.",
+            "of a stock song. <b>Character stats</b> changes how each "
+            "character moves and what they can take. Both, and graffiti "
+            "made on the <b>Graffiti</b> tab, build a pack on this PC.",
             f"<b>Put on card</b> copies a pack to the card's mods "
             "folder behind Review, with backups and undo. <b>Take "
             "off card</b> removes it, and the stock files come back."
@@ -5900,7 +5916,7 @@ class StudioWindow(QMainWindow):
 
     def _mods_rows(self):
         """The Mods page rows: packs on this PC and on the target,
-        and Replace a song, the pack made here. Graffiti packs are
+        and the packs made here: Replace a song and Character stats. Graffiti packs are
         made on the Graffiti tab. Stock names come from the game
         folder by name only."""
         rows = [section("Mod packs")]
@@ -5911,6 +5927,12 @@ class StudioWindow(QMainWindow):
                    if ff_ok else "Needs FFmpeg. Set up tools first.")
         song.setEnabled(bool(self.layout and not self.busy and ff_ok))
         tb.addWidget(song)
+        stats = Btn("Character stats…", icon="pulse",
+                    on_click=lambda: self.go("stats"),
+                    desc="Speed, cans, stamina, turning and damage, for "
+                         "each character, into a pack on this PC.")
+        stats.setEnabled(bool(self.layout and not self.busy))
+        tb.addWidget(stats)
         if not ff_ok:
             tb.addWidget(Btn("Set up tools", "ghost", icon="search",
                              on_click=lambda: self.go("about_tools"),
@@ -5949,9 +5971,9 @@ class StudioWindow(QMainWindow):
         if not packs:
             rows.append(empty_box(
                 "No mod packs yet",
-                "Replace a stock song with your own here, or make "
-                "graffiti from a design on the Graffiti tab. Packs are "
-                "built on this PC first."))
+                "Replace a stock song with your own or change a "
+                "character's stats here, or make graffiti from a design "
+                "on the Graffiti tab. Packs are built on this PC first."))
         kinds = {"on": "ok", "off": "mute", "changed": "warn", "card_only": "info"}
         for pack in packs:
             row = panel(PANEL, TBORD); rb = hbox(row, (12, 8, 12, 8), 10)
@@ -6132,6 +6154,289 @@ class StudioWindow(QMainWindow):
             warn="Conversion writes a checked scratch file beside the target "
                  "in your library, then keeps it. Your song is never changed.",
             progress_kind="fraction", cancel_event=cancel)
+
+    # --------------------------------------------------- character stats
+    def _stats_load(self):
+        """Read the characters in a worker: the start of some fifty
+        files, off a card. Renders only ever use what it left."""
+        if self._stats_for is not self.layout:
+            was = self._stats_for
+            if was is None or (was.game_dir, was.library_dir) != (
+                    self.layout.game_dir, self.layout.library_dir):
+                self.stats_edits = {}; self.stats_pick = ""
+            self._stats_for = self.layout
+            self._stats_again()  # Check again keeps what was typed
+        if (self._stats_list is not None or self._stats_error
+                or self._stats_thread is not None or self.busy):
+            return
+        layout, gen = self.layout, self._stats_gen
+
+        def over(result=None, error=""):
+            if (self._closing or not _still_alive(self)
+                    or gen != self._stats_gen):
+                return  # for a folder or a state already gone
+            self._stats_thread = None
+            self._stats_list = result; self._stats_error = error
+            if self.page == "stats":
+                self.render()
+
+        self._stats_thread = self._run_job(
+            lambda emit: list_characters(layout), over,
+            lambda message: over(error=message))
+
+    def _stats_again(self):
+        """Forget what was read, not what was typed."""
+        self._stats_list = None; self._stats_error = ""
+        self._stats_thread = None; self._stats_gen += 1
+
+    def _stats_values(self, who):
+        """The typed numbers for a character, checked: (values, problem).
+        An emptied field means the game's own number."""
+        values, problem = {}, ""
+        by_place = {s.at: s for s in STATS}
+        for at, text in self.stats_edits.get(who.file, {}).items():
+            stat = by_place[at]
+            try:
+                value = (parse_value(text, stat) if text.strip()
+                         else get_stat(who.stock, stat))
+                edited_block(who, {at: value})
+                values[at] = value
+            except Refusal as exc:
+                problem = problem or str(exc)
+        return values, problem
+
+    def _stats_unsaved(self, who):
+        values, problem = self._stats_values(who)
+        return bool(problem) or edited_block(who, values) != who.block
+
+    def _stats_pick(self, file):
+        self.stats_pick = file; self.render()
+
+    def _stats_scrolled(self, value):
+        self._stats_scroll = value
+
+    def _stats_part(self, part):
+        self.stats_part = part; self.render()
+
+    def _stats_reset(self, who):
+        """Every number here as in the game. Typed, not saved, so it
+        can still be dropped with the rest."""
+        self.stats_edits[who.file] = {
+            s.at: "" for s in STATS
+            if not same_shown(get_stat(who.block, s), get_stat(who.stock, s))}
+        self.render()
+
+    def _stats_drop(self):
+        self.stats_edits = {}; self.render()
+
+    def _stats(self):
+        """Character stats: who on the left, their numbers on the right.
+        Typing keeps the text; Save writes the pack in the library."""
+        sub = [self._stepbar("Back to Mods", "mods",
+                             ["Change", "Working", "Done"], 1)]
+        if self.layout:
+            self._stats_load()
+        rail = help_rail("Character stats", [
+            "Type a number, or empty the box for the game's own. What you "
+            "changed is <b>yellow</b>, with the game's number beside it.",
+            "<b>Save to my pack</b> writes a changed copy of the character's "
+            "file into <b>My characters</b> on this PC. Your game folder is "
+            f"only read. Put the pack {self._tw.on_low} under Mods.",
+            "The height of a jump and how long a boost lasts are in the "
+            "game's program, the same for everyone, so they aren't here.",
+            "The pack holds files from your own game, so keep it for "
+            "yourself.",
+            esc(STATS_NOTE)])
+        if not self.layout:
+            return sub, self._main([note("Choose your folder on Folder "
+                                         "first.", 13, DIM)]), rail
+        if self._stats_error:
+            again = Btn("Try again", on_click=lambda: (
+                self._stats_again(), self.render()))
+            return sub, self._main([empty_box(
+                "Studio could not read the characters",
+                self._stats_error), again]), rail
+        if self._stats_list is None:
+            return sub, self._main([
+                note("Studio is reading your characters. They appear here "
+                     "by themselves.", 13, DIM), busy_bar()]), rail
+        people = self._stats_list.characters
+        if not people:
+            return sub, self._main([empty_box(
+                "No characters found", "Studio looks for them in your own "
+                "game folder, under Media/Player. Copy your game there, and "
+                "if it is a single disc image, start Encore once so it "
+                "unpacks it.")]), rail
+        who = next((p for p in people if p.file == self.stats_pick), None)
+        if who is None:
+            who = next((p for p in people if p.name == "Beat"), people[0])
+            self.stats_pick = who.file
+
+        names = []
+        for i, person in enumerate(people):
+            sel = person is who
+            row = Row(sel, seed=i, name=person.name, min_h=34,
+                      on_click=lambda f=person.file: self._stats_pick(f))
+            row.box.addWidget(elide(person.name, 13.5, INK if sel else W,
+                                    800 if sel else 600), 1)
+            state = ("not saved" if self._stats_unsaved(person)
+                     else "changed" if person.changed else "")
+            if state:
+                row.box.addWidget(L(state, 11.5, INK if sel else DIM2, 600))
+                row.setAccessibleDescription(state)
+            names.append(row)
+        left = self._main(names); left.setMinimumWidth(190)
+        left.setMaximumWidth(260)
+        # Every pick rebuilds the page; the list stays where it was.
+        bar = left.findChild(QScrollArea).verticalScrollBar()
+        at = self._stats_scroll
+
+        def put_back(_low, high):
+            if high >= at > 0:
+                bar.rangeChanged.disconnect(put_back)
+                bar.setValue(at)
+        bar.rangeChanged.connect(put_back)
+        bar.sliderMoved.connect(self._stats_scrolled)
+        bar.valueChanged.connect(
+            lambda value: value and self._stats_scrolled(value))
+
+        rows = [L(who.name, 19, W, 900, True)]
+        chips = QWidget(); cb = hbox(chips, spacing=6)
+        for part in ("Main", "Advanced"):
+            cb.addWidget(SkewChip(part, part == self.stats_part,
+                                  on_click=lambda p=part: self._stats_part(p),
+                                  focus_id=f"stats:{part}"))
+        cb.addStretch(1)
+        cb.addWidget(Btn("All as in the game", "ghost", icon="undo",
+                         on_click=lambda: self._stats_reset(who),
+                         desc=f"Puts every number of {who.name} back to the "
+                              "game's own."))
+        rows.append(chips)
+        rows += [note(text, 12.5, DIM)
+                 for text in self._stats_list.problems[:3]]
+        save = Btn("Save to my pack", "primary", "ok",
+                   on_click=self._stats_save,
+                   desc="Writes the changed characters into My characters "
+                        "on this PC.")
+        drop = Btn("Drop changes", "ghost", on_click=self._stats_drop,
+                   desc="Forgets every number typed and not saved.")
+        said = note("", 12.5)
+
+        def settle():
+            waiting = [p for p in people if self._stats_unsaved(p)]
+            problem = next((f"{p.name}: {t}" for p, t in (
+                (p, self._stats_values(p)[1]) for p in waiting) if t), "")
+            save.setEnabled(bool(waiting) and not problem and not self.busy)
+            drop.setEnabled(bool(waiting) and not self.busy)
+            said.setText(problem or (
+                "Not saved yet: " + ", ".join(p.name for p in waiting[:4])
+                + (f" and {len(waiting) - 4} more" if len(waiting) > 4 else "")
+                if waiting else "Nothing to save."))
+
+        for group in (MAIN_GROUPS if self.stats_part == "Main"
+                      else ADVANCED_GROUPS):
+            rows.append(section(GROUPS[group]))
+            rows += [self._stat_row(who, s, settle)
+                     for s in STATS if s.group == group]
+        settle()
+        both = QWidget(); bb = hbox(both, spacing=12)
+        bb.addWidget(left, 1)
+        bb.addWidget(self._main(rows, actionbar(said, drop, save)), 3)
+        return sub, both, rail
+
+    def _stat_row(self, who, stat, settle):
+        w = QWidget(); b = hbox(w, (0, 2, 0, 2), 12)
+        col = vbox(spacing=1)
+        name = L(stat.name, 13.5, W, 600, wrap=True); col.addWidget(name)
+        if stat.hint:
+            col.addWidget(L(stat.hint, 11.5, DIM2, wrap=True))
+        b.addLayout(col, 1)
+        typed = self.stats_edits.get(who.file, {}).get(stat.at)
+        edit = field(show(get_stat(who.block, stat)) if typed is None else typed,
+                     show(get_stat(who.stock, stat)), width=92, mono=True,
+                     name=f"{stat.name}, {GROUPS[stat.group]}"
+                          + (f", {stat.unit}" if stat.unit else ""))
+        edit.setMinimumHeight(30)
+        b.addWidget(edit)
+        beside = L("", 12, DIM2); beside.setFixedWidth(168)
+        beside.setWordWrap(True); b.addWidget(beside)
+
+        def look():
+            text = self.stats_edits.get(who.file, {}).get(stat.at)
+            stock = get_stat(who.stock, stat)
+            problem = ""
+            value = get_stat(who.block, stat)
+            if text is not None:
+                try:
+                    value = parse_value(text, stat) if text.strip() else stock
+                    edited_block(who, {stat.at: value})
+                except Refusal as exc:
+                    problem = str(exc)
+            differs = bool(problem) or not same_shown(value, stock)
+            color = RED if problem else Y1 if differs else W
+            name.setStyleSheet(f"color:{color.name()};background:transparent;"
+                               "border:0;")
+            if problem:
+                beside.setText(f"{show(stat.low)} to {show(stat.high)}")
+            else:
+                beside.setText(", ".join(t for t in (
+                    stat.unit, f"game has {show(stock)}" if differs else "")
+                    if t))
+
+        def typing(text):
+            mine = self.stats_edits.setdefault(who.file, {})
+            if text.strip() == show(get_stat(who.block, stat)):
+                mine.pop(stat.at, None)   # as it was: not an edit
+            else:
+                mine[stat.at] = text
+            if not mine:
+                self.stats_edits.pop(who.file, None)
+            look(); settle()
+
+        edit.textEdited.connect(typing)
+        look()
+        return w
+
+    def _stats_save(self):
+        if not self.layout or self.busy or self._stats_list is None:
+            return
+        edits = {}
+        for person in self._stats_list.characters:
+            if not self._stats_unsaved(person):
+                continue
+            values, problem = self._stats_values(person)
+            if problem:
+                return  # the button is off, and the bar says which
+            edits[person.file] = values
+        if not edits:
+            return
+        layout = self.layout
+
+        def on_ok(result):
+            self.stats_edits = {}; self._stats_again()
+            parts = []
+            if result.saved:
+                parts.append(f"{', '.join(result.saved)} saved in the pack "
+                             f"{result.pack}.")
+            if result.restored:
+                parts.append(f"{', '.join(result.restored)} back to the "
+                             "game's own numbers.")
+            self.done_text = (" ".join(parts) + " This is on this PC only; "
+                              f"put the pack {self._tw.on_low} under Mods. "
+                              + STATS_NOTE)
+            self.done_title = "STATS SAVED"; self.done_undo = False
+            self.plan_back = "mods"; self.go("done")
+
+        self.plan_back = "mods"
+        self._start_work(
+            "Saving your characters",
+            lambda emit: save_characters(layout, edits, emit=emit),
+            on_ok, "stats", ["Change", "Working", "Done"],
+            warn_title=self._tw.not_touched_title,
+            warn="Studio reads each character's file from your game folder "
+                 "and writes a changed copy into the pack in your library. "
+                 "Your game folder is never changed.",
+            progress_kind="fraction")
 
     def _import_png(self):
         picked, _ = QFileDialog.getOpenFileNames(
@@ -6813,6 +7118,8 @@ class StudioWindow(QMainWindow):
                 "Looping ADX: Studio writes the loop points itself, in its "
                 "own code, on top of FFmpeg's ADX audio. No VGAudio, radx "
                 "or CRI SDK tools are used or included.",
+                "Character stats · ported from JSRF Blackbook by Miggas, "
+                "MIT. The licence text is in the licences folder.",
                 "Inter and Sedgwick Ave Display · OFL-1.1, bundled with "
                 "their licence texts. The app downloads no fonts."):
             rb.addWidget(L(text, 13, W, wrap=True))
@@ -6988,7 +7295,14 @@ class StudioWindow(QMainWindow):
              "card copies the pack to the card's mods folder behind Review, "
              "with backups and undo, and Take off card removes it. "
              + UNTESTED_NOTE + " Studio lists stock names from your game "
-             "folder by name only and never reads or copies game files."),
+             "folder by name only."),
+            ("How do I change a character's stats?",
+             "Character stats, on Mods, reads each character's file in your "
+             "own game folder and writes a changed copy into the pack My "
+             "characters on this PC. Your game folder is never written. Put "
+             "the pack on like any other. To go back, press All as in the "
+             "game, save, and put the pack on again, or take it off. "
+             + STATS_NOTE),
             ("Graffiti shelves",
              PREP_LABEL + " Designs stay in your library, originals are "
              "never changed, shelves show relative size only, and file "

@@ -10,6 +10,7 @@ beside Studio's own LICENSE (GPL-3.0-only):
 - PyInstaller's bootloader: PyInstaller's own COPYING.txt
 - THIRD-PARTY.txt: the exact versions in this build and where each
   component's source is published
+- JSRF Blackbook: its MIT text, for the parts Studio ports from it
 
 Everything is read from the environment that ran the build, so the
 versions written down are the versions that were bundled. Run it with
@@ -61,9 +62,13 @@ def main(argv=None) -> int:
     lgpl = HERE / "licences" / "LGPL-3.0.txt"
     if not lgpl.is_file():
         raise SystemExit(f"refusing: {lgpl} missing")
+    blackbook = HERE / "licences" / "JSRF-Blackbook-MIT.txt"
+    if not blackbook.is_file():
+        raise SystemExit(f"refusing: {blackbook} missing")
 
     shutil.copyfile(python_licence(), dest / "Python-LICENSE.txt")
     shutil.copyfile(lgpl, dest / "LGPL-3.0.txt")
+    shutil.copyfile(blackbook, dest / "JSRF-Blackbook-MIT.txt")
     shutil.copyfile(pyinstaller_copying(), dest / "PyInstaller-COPYING.txt")
 
     from PySide6 import __version__ as pyside_version
@@ -99,6 +104,10 @@ PyInstaller {pyinstaller} bootloader
   Licence: GPL-2.0-or-later with the PyInstaller bootloader exception;
   see PyInstaller-COPYING.txt.
   Source: https://github.com/pyinstaller/pyinstaller (tag v{pyinstaller})
+
+JSRF Blackbook by Miggas, parts ported into Studio's own code
+  Licence: MIT; see JSRF-Blackbook-MIT.txt.
+  Source: https://github.com/Miggas/JSRF-Blackbook
 
 Not bundled: FFmpeg and vgmstream-cli. Studio downloads them only when
 you ask it to, into its own tools folder, and each download carries its
